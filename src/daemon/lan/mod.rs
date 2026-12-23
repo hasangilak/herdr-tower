@@ -1640,8 +1640,8 @@ impl Lan {
                 if !valid_address(address) {
                     return Some(Response::error(400, "bad_address", "an address looks like t3 or vps/t3"));
                 }
-                let lines = q("lines").and_then(|l| l.parse::<u32>().ok()).unwrap_or(60).min(400).to_string();
-                match crate::hc::run(&["read", address, "--lines", &lines]) {
+                let lines = q("lines").and_then(|l| l.parse::<u32>().ok()).unwrap_or(60).min(400);
+                match crate::hc::history(address, lines) {
                     Ok(o) if o.code == 0 => Response::json(200, &json!({ "address": address, "screen": o.stdout })),
                     Ok(o) => Response::error(404, "no_session", o.stderr.trim()),
                     Err(e) => Response::error(503, "hc", &format!("{e:#}")),

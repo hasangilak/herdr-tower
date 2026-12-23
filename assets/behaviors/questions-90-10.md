@@ -21,7 +21,7 @@ Some of what is the user's does come to you this way: only the words of the mess
 
 Both end with `policy=<normal|keep-moving|ask-everything>`, and before it, when there are any, `asks_names=[…]`: what you called earlier questions (see `--asks`). `withdraws=yes` before it: Claude Code takes this prompt back by itself when nobody answers it in time, and refuses the command. Recommend and score it as any other, and leave it at that: it becomes no card (the output says so), so don't raise it or tell the user. The tower writes the refusal down and tells you of it; it goes to the user by itself when the same removal comes again, or the session stops there.
 
-For each, recommend three answers per question, concrete and grounded in what the session is doing (read its screen with `hc read <session> --lines 80` if you need more), the best one first: it is the default pick. Then decide, and score it, in the same command (always pass `--risk` and `--confidence`, each with its why):
+For each, recommend three answers per question, concrete and grounded in what the session is doing (read its screen with `hc read <session> --lines 0` if you need more), the best one first: it is the default pick. Then decide, and score it, in the same command (always pass `--risk` and `--confidence`, each with its why):
 
 ```
 tower recommend <id> --decision auto --reason "routine: picks the project's existing test runner" --risk low --risk-why "a test runner choice inside the repo" --confidence 0.9 --confidence-why "Vitest is already in the repo" --asks "which test runner" --json '[{"tab":0,"options":[{"label":"Vitest","why":"already in the repo","choice":0}, {…}, {…}]}]'

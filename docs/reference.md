@@ -1599,7 +1599,7 @@ for **Herdr Core**, because the voice runs in a Herdr terminal.
   one you open), the tower sends the newcomer, through the send queue
   (never into a working session), the others' names, addresses, folders
   and what you asked each of them for, and how to reach them (`tower queue
-  <address> "…"`, `hc read <address> --lines 60`). Each session gets one
+  <address> "…"`, `hc read <address> --lines 0`). Each session gets one
   introduction: those already there are not introduced again when another
   joins, nor is a session that drops out of view and comes back (a tower
   restart, Herdr reading it a moment without its agent); a terminal's

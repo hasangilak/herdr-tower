@@ -62,7 +62,7 @@ struct Asked {
     /// Its Esc: noted before the key goes, and never a second one, unless Herdr refused the first.
     #[serde(skip_serializing_if = "Option::is_none")]
     pressed_ms: Option<u64>,
-    /// Herdr refused the last one: nobody knows when it closes.
+    /// Herdr refused the last one, or its terminal wasn't free for it: nobody knows when it closes.
     refused: bool,
     /// How it ended was told; only its panel stands there still.
     told: bool,
@@ -137,6 +137,8 @@ struct End {
 struct Hands<'a> {
     /// None: it can't be read now, which says nothing about a panel.
     screen: &'a dyn Fn() -> Option<String>,
+    /// Waits until a key goes in at once (`hc::free`). False: it doesn't.
+    free: &'a dyn Fn() -> bool,
     /// False: Herdr refused it. (One that wasn't heard of again may have gone in.)
     esc: &'a dyn Fn() -> bool,
     /// Between two looks whether it is gone.
@@ -251,10 +253,12 @@ fn visit(book: &Mutex<Book>, address: &str, at_ms: u64, now_please: bool, h: &Ha
         b.save();
         asked
     };
-    // Exactly its panel, this very moment: an Esc without it stops the session's turn.
+    // Exactly its panel, this very moment: an Esc without it stops the session's turn, or says no to a request
+    // that shows by then. So first the terminal, which may keep a key back, and then the look the Esc is for.
     let stands = || Some(panel(&(h.screen)()?).is_some_and(|p| asked.owns(&p)));
-    let there = stands() == Some(true);
-    if !there || !(h.esc)() {
+    let free = (h.free)();
+    let there = !free || stands() == Some(true);
+    if !free || !there || !(h.esc)() {
         let mut b = held(book);
         let a = b.entry(address, at_ms)?;
         (a.pressed_ms, a.refused) = (None, there);
@@ -314,6 +318,14 @@ pub fn screen_of(address: &str) -> Option<String> {
     shown.filter(|s| !s.trim().is_empty())
 }
 
+/// How long the terminal of a panel may take for a key, before it is left for the next look.
+const KEY_WITHIN: Duration = Duration::from_secs(10);
+
+/// Whether a key goes into `address` at once.
+fn free_in(address: &str) -> bool {
+    cfg!(test) || hc::free_within(address, KEY_WITHIN).inspect_err(|e| eprintln!("[progress] {address}: its side question's panel isn't closed yet: {e:#}")).is_ok()
+}
+
 /// Esc, typed into `address`. False: refused. A call that was cut off may have pressed it.
 fn esc_in(address: &str) -> bool {
     #[cfg(test)]
@@ -325,14 +337,14 @@ fn esc_in(address: &str) -> bool {
         true
     }
     #[cfg(not(test))]
-    hc_plain(&["keys", address, "esc"], Duration::from_secs(10)).map_or(true, |o| o.code <= 0)
+    hc_plain(&["keys", address, "esc"], KEY_WITHIN).map_or(true, |o| o.code <= 0)
 }
 
 /// `visit`, with `address`'s screen and its Esc, while nothing else is typed there.
 fn look(address: &str, at_ms: u64, now_please: bool) -> Option<(Asked, End)> {
     let _typing = hc::typing(address);
     let every = Duration::from_millis(if cfg!(test) { 2 } else { 300 });
-    visit(shelf(), address, at_ms, now_please, &Hands { screen: &|| screen_of(address), esc: &|| esc_in(address), every }, crate::history::now_ms())
+    visit(shelf(), address, at_ms, now_please, &Hands { screen: &|| screen_of(address), free: &|| free_in(address), esc: &|| esc_in(address), every }, crate::history::now_ms())
 }
 
 /// Asks a working Claude Code session `question` with `/btw`, and closes its
@@ -600,7 +612,7 @@ pub mod tests {
         let mut over = None;
         for i in 0..screens.len() + 8 {
             n.set(i);
-            if let Some((_, end)) = visit(&book, "t5", 1_000, false, &Hands { screen: &screen, esc: &esc, every: Duration::ZERO }, now) {
+            if let Some((_, end)) = visit(&book, "t5", 1_000, false, &Hands { screen: &screen, free: &|| true, esc: &esc, every: Duration::ZERO }, now) {
                 assert_eq!(over.replace(end), None, "told once");
             }
         }
@@ -655,7 +667,7 @@ pub mod tests {
         let at = |screen: String, now: u64| {
             let shown = || Some(screen.clone()).filter(|s| !s.is_empty());
             let esc = || panic!("nothing to close");
-            visit(&book, "t5", 1_000, false, &Hands { screen: &shown, esc: &esc, every: Duration::ZERO }, now)
+            visit(&book, "t5", 1_000, false, &Hands { screen: &shown, free: &|| true, esc: &esc, every: Duration::ZERO }, now)
         };
         assert!((0..BLIND).all(|_| at(unread(), 2_000).is_none()));
         assert!(at(writing(), 2_000).is_none() && at(unread(), 2_000 + GIVE_UP_MS).is_none());
@@ -664,7 +676,7 @@ pub mod tests {
         let book = shelved("unread", Asked { shown: true, answer: "The roof is.".into(), same: 1, ..asked(Q) });
         let screen = || None;
         let esc = || panic!("nobody sees its panel");
-        let hands = Hands { screen: &screen, esc: &esc, every: Duration::ZERO };
+        let hands = Hands { screen: &screen, free: &|| true, esc: &esc, every: Duration::ZERO };
         let ends: Vec<_> = (0..2 * BLIND).filter_map(|_| visit(&book, "t5", 1_000, false, &hands, 2_000 + GIVE_UP_MS)).map(|(_, e)| e).collect();
         assert_eq!((ends, held(&book).asked.len()), (vec![end("The roof is.").unwrap()], 0));
         std::fs::remove_file(&held(&book).path).unwrap();
@@ -686,7 +698,7 @@ pub mod tests {
                 pressed.set(pressed.get() + 1);
                 true
             };
-            let told = visit(&book, "t5", 1_000, false, &Hands { screen: &screen, esc: &esc, every: Duration::ZERO }, 2_000);
+            let told = visit(&book, "t5", 1_000, false, &Hands { screen: &screen, free: &|| true, esc: &esc, every: Duration::ZERO }, 2_000);
             assert_eq!((pressed.get(), told.is_some()), (escs, escs == 1), "{then:?}");
             assert_eq!(held(&book).asked["t5"].pressed_ms.is_some(), escs == 1, "{then:?}");
             let _ = std::fs::remove_file(&held(&book).path);
@@ -708,7 +720,7 @@ pub mod tests {
                 goes
             };
             let screen = || Some(behind());
-            let hands = Hands { screen: &screen, esc: &esc, every: Duration::ZERO };
+            let hands = Hands { screen: &screen, free: &|| true, esc: &esc, every: Duration::ZERO };
             let told: Vec<_> = (0..3).filter_map(|i| visit(&book, "t5", 1_000, false, &hands, 2_000 + i)).collect();
             assert_eq!((pressed.get(), told.len()), (escs, usize::from(goes)));
             assert_eq!(Book::at(path.clone()).asked["t5"].pressed_ms.is_some(), goes);
@@ -722,6 +734,44 @@ pub mod tests {
         }
     }
 
+    /// A look above the screen that began while the session was at rest keeps a key back. The Esc is only pressed
+    /// once a key goes in at once, and on what shows then: with the panel closed by then and a request in its
+    /// place, or a turn at work, it would say no to that, or stop it.
+    #[test]
+    fn an_esc_that_would_wait_is_not_pressed() {
+        let book = shelved("kept-back", asked(Q));
+        let (goes, pressed, shows) = (Cell::new(false), Cell::new(0), std::cell::RefCell::new(behind()));
+        let esc = || {
+            pressed.set(pressed.get() + 1);
+            *shows.borrow_mut() = none();
+            true
+        };
+        let screen = || Some(shows.borrow().clone());
+        let free = || goes.get();
+        let hands = Hands { screen: &screen, free: &free, esc: &esc, every: Duration::ZERO };
+        let look = |now: u64| visit(&book, "t5", 1_000, false, &hands, now);
+        assert!(look(2_000).is_none() && look(3_000).is_none());
+        let kept = held(&book).asked["t5"].clone();
+        assert_eq!((pressed.get(), kept.pressed_ms, kept.refused), (0, None, true), "nobody pressed it, and it is tried again");
+        // It is free now, and the user closed the panel while that was found out: what it hid shows.
+        let free = || {
+            *shows.borrow_mut() = "Do you want to proceed?\n❯ 1. Yes\n  2. No\n".into();
+            true
+        };
+        let hands = Hands { screen: &screen, free: &free, esc: &esc, every: Duration::ZERO };
+        visit(&book, "t5", 1_000, false, &hands, 4_000);
+        assert_eq!(pressed.get(), 0, "not at a request");
+        // Free, and it stands there still: closed.
+        *shows.borrow_mut() = behind();
+        goes.set(true);
+        let free = || goes.get();
+        let hands = Hands { screen: &screen, free: &free, esc: &esc, every: Duration::ZERO };
+        let end = visit(&book, "t5", 1_000, false, &hands, 5_000);
+        assert_eq!((pressed.get(), end.is_some_and(|(_, e)| !e.stands)), (1, true));
+        let path = held(&book).path.clone();
+        std::fs::remove_file(path).unwrap();
+    }
+
     /// An earlier run pressed it and ended before it saw the panel go: no
     /// second one, and it is said that it stands there.
     #[test]
@@ -729,7 +779,7 @@ pub mod tests {
         let book = shelved("earlier", Asked { shown: true, pressed_ms: Some(1_500), ..asked(Q) });
         let screen = || Some(behind());
         let esc = || panic!("pressed twice");
-        let hands = Hands { screen: &screen, esc: &esc, every: Duration::ZERO };
+        let hands = Hands { screen: &screen, free: &|| true, esc: &esc, every: Duration::ZERO };
         let told: Vec<_> = (0..3).filter_map(|_| visit(&book, "t5", 1_000, false, &hands, 2_000)).map(|(_, e)| e).collect();
         assert_eq!(told, [End { request: true, stands: true, ..Default::default() }]);
         std::fs::remove_file(&held(&book).path).unwrap();
@@ -743,7 +793,7 @@ pub mod tests {
         let book = shelved("told", told);
         let screen = || Some(none());
         let esc = || panic!("nothing to close");
-        let hands = Hands { screen: &screen, esc: &esc, every: Duration::ZERO };
+        let hands = Hands { screen: &screen, free: &|| true, esc: &esc, every: Duration::ZERO };
         let ends: Vec<_> = (0..4).filter_map(|_| visit(&book, "t5", 1_000, false, &hands, 2_000)).map(|(_, e)| e.answer).collect();
         assert_eq!((ends, held(&book).asked.len()), (vec![String::new()], 0));
         std::fs::remove_file(&held(&book).path).unwrap();
@@ -761,7 +811,7 @@ pub mod tests {
                 pressed.set(pressed.get() + 1);
                 true
             };
-            let hands = Hands { screen: &screen, esc: &esc, every: Duration::ZERO };
+            let hands = Hands { screen: &screen, free: &|| true, esc: &esc, every: Duration::ZERO };
             for _ in 0..looks {
                 assert!(visit(&book, "t5", 1_000, false, &hands, 2_000).is_none());
             }
@@ -778,7 +828,7 @@ pub mod tests {
         let book = shelved("next", Asked { at_ms: 5_000, ..asked(Q) });
         let screen = || Some(whole());
         let esc = || panic!("not its panel");
-        let hands = Hands { screen: &screen, esc: &esc, every: Duration::ZERO };
+        let hands = Hands { screen: &screen, free: &|| true, esc: &esc, every: Duration::ZERO };
         for _ in 0..4 {
             assert!(visit(&book, "t5", 1_000, true, &hands, 6_000).is_none());
         }

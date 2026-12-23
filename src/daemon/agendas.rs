@@ -638,7 +638,7 @@ fn gather(ctx: &Ctx, probes: &[Probe]) -> BTreeMap<String, Facts> {
         });
         let working = matches!(&live, Live::Here { status: hc::SessionStatus::Working, .. });
         let screen = (p.look && working)
-            .then(|| hc::run(&["read", &session, "--lines", "30"]).ok().filter(|o| o.code == 0).map(|o| agenda::screen_hash(&o.stdout)))
+            .then(|| hc::screen(&session).ok().filter(|o| o.code == 0).map(|o| agenda::screen_hash(&o.stdout)))
             .flatten();
         out.insert(p.task.clone(), Facts { queue, live: Some(live), hook, question, screen, ..Default::default() });
     }

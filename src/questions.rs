@@ -1232,6 +1232,10 @@ pub trait Term {
     fn paste(&mut self, text: &str) -> Result<()>;
     /// Time for the dialog to redraw.
     fn settle(&mut self) {}
+    /// Waits until a key goes in at once (`hc::free`): what was on the screen before is looked at anew.
+    fn free(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// The real terminal, through `hc`.
@@ -1270,6 +1274,9 @@ impl Term for Hc {
     }
     fn settle(&mut self) {
         std::thread::sleep(Duration::from_millis(350));
+    }
+    fn free(&mut self) -> Result<()> {
+        crate::hc::free(&self.address)
     }
 }
 
@@ -1477,6 +1484,8 @@ pub fn drive(term: &mut dyn Term, set: &QuestionSet, answers: &[Answer], submit:
         picks.push((a.tab, pick_of(a, tab).map_err(|e| bad(e.to_string()))?));
     }
     picks.sort_by_key(|(t, _)| *t);
+    // Before the first look: the keys are for what shows after it.
+    term.free().map_err(|e| Stopped { step: "the prompt".into(), message: format!("{e:#}; nothing pressed") })?;
     if set.kind != "claude-ask" {
         // A menu: one choice, Enter confirms.
         let Some((_, p)) = picks.first() else { return Err(bad("no answer".into())) };
@@ -1629,6 +1638,28 @@ pub fn last_assistant_text(jsonl: &str) -> Option<String> {
     last
 }
 
+/// What the user did at Claude Code's prompt without a turn of its own
+/// (`/model`, a `!` command), as its transcript has it.
+const AT_ITS_PROMPT: [&str; 3] = ["<local-command", "<command-", "<bash-"];
+
+/// The words of a transcript's user entry.
+fn user_words(v: &Value) -> &str {
+    let c = &v["message"]["content"];
+    c.as_str().or_else(|| c.as_array().into_iter().flatten().find_map(|b| b["text"].as_str())).unwrap_or("").trim_start()
+}
+
+/// The last thing the assistant wrote, also with something done at its
+/// prompt since, if its end is on the `screen`: then the rest of it is what
+/// is above that. (Letters and digits only: the screen shows it set and wrapped.)
+pub fn text_shown(jsonl: &str, screen: &str) -> Option<String> {
+    let at_prompt = |l: &&str| serde_json::from_str::<Value>(l).is_ok_and(|v| v["type"] == "user" && AT_ITS_PROMPT.iter().any(|t| user_words(&v).starts_with(t)));
+    let text = last_assistant_text(&jsonl.lines().filter(|l| !at_prompt(l)).collect::<Vec<_>>().join("\n"))?;
+    let letters = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<Vec<char>>();
+    let all = letters(&text);
+    let end: String = all[all.len().checked_sub(40)?..].iter().collect();
+    letters(screen).into_iter().collect::<String>().contains(&end).then_some(text)
+}
+
 /// Whether the user stopped this turn themselves (Esc): Claude Code writes
 /// "[Request interrupted by user]" as the turn's last entry, and only what
 /// they typed at its prompt since (`/model`, a `!` command) after it.
@@ -1642,11 +1673,10 @@ pub fn stopped_by_user(jsonl: &str) -> bool {
         match v["type"].as_str() {
             Some("assistant") => stopped = false,
             Some("user") => {
-                let c = &v["message"]["content"];
-                let text = c.as_str().or_else(|| c.as_array().into_iter().flatten().find_map(|b| b["text"].as_str())).unwrap_or("").trim_start();
+                let text = user_words(&v);
                 if text.starts_with("[Request interrupted by user") {
                     stopped = true;
-                } else if !["<local-command", "<command-", "<bash-"].iter().any(|t| text.starts_with(t)) {
+                } else if !AT_ITS_PROMPT.iter().any(|t| text.starts_with(t)) {
                     stopped = false;
                 }
             }
@@ -1663,15 +1693,25 @@ fn says_stopped(line: &str) -> bool {
     l.starts_with("interrupted") && l.contains("what should claude do instead")
 }
 
+/// Where the input box begins on a screen: the last rule, or Codex's prompt line.
+fn input_at(lines: &[&str]) -> usize {
+    lines.iter().rposition(|l| is_rule(l) || l.trim_start().starts_with("› ")).unwrap_or(lines.len())
+}
+
+/// Whether the turn a screen ends with was stopped by the user.
+pub fn stopped_on_screen(screen: &str) -> bool {
+    let lines: Vec<&str> = screen.lines().map(|l| l.trim_end()).collect();
+    // Right above the box: only the prompt (empty), rules and empty lines between.
+    lines[..input_at(&lines)].iter().rev().find(|l| !matches!(l.trim(), "" | "❯") && !is_rule(l)).is_some_and(|l| says_stopped(l))
+}
+
 /// The last message on a Claude Code or Codex screen, without the
 /// interface around it (the prompt box, the status lines, tool calls).
 /// None on a turn the user stopped.
 pub fn message_from_screen(screen: &str) -> Option<String> {
     let lines: Vec<&str> = screen.lines().map(|l| l.trim_end()).collect();
-    // Where the input box begins: the last rule, or Codex's prompt line.
-    let end = lines.iter().rposition(|l| is_rule(l) || l.trim_start().starts_with("› ")).unwrap_or(lines.len());
-    // Right above it: only the prompt (empty), rules and empty lines between.
-    if lines[..end].iter().rev().find(|l| !matches!(l.trim(), "" | "❯") && !is_rule(l)).is_some_and(|l| says_stopped(l)) {
+    let end = input_at(&lines);
+    if stopped_on_screen(screen) {
         return None;
     }
     // The last message bullet above it (Claude ⏺, Codex •), skipping tool calls.
@@ -1689,6 +1729,20 @@ pub fn message_from_screen(screen: &str) -> Option<String> {
         .collect();
     let t = text.join("\n").trim().to_string();
     (!t.is_empty()).then_some(t)
+}
+
+/// The end of a message that is longer than the screen: a turn ended there
+/// ("✻ Worked for 2m 3s"), and nothing above that begins on this screen.
+pub fn end_of_message(screen: &str) -> Option<String> {
+    let lines: Vec<&str> = screen.lines().map(|l| l.trim_end()).collect();
+    let box_at = lines.iter().rposition(|l| is_rule(l))?;
+    let done = lines[..box_at].iter().rposition(|l| !matches!(l.trim(), "" | "❯") && !is_rule(l))?;
+    let above = &lines[..done];
+    if !lines[done].starts_with('✻') || above.iter().any(|l| l.trim_start().starts_with(['⏺', '•', '⎿', '✻', '❯', '›'])) {
+        return None;
+    }
+    let text = above.iter().map(|l| l.trim()).collect::<Vec<_>>().join("\n").trim().to_string();
+    (!text.is_empty()).then_some(text)
 }
 
 /// What the user chose in a dialog they answered in the session's own
@@ -6078,6 +6132,25 @@ mod tests {
         assert!(!t(&[]));
     }
 
+    /// The end of a long message is on the screen: the transcript has all of it, also with a `/model` after
+    /// it. Not of one whose end isn't there, nor of an earlier turn's.
+    #[test]
+    fn a_text_is_told_by_its_end_on_the_screen() {
+        let wrote = |t: &str| json!({"type": "assistant", "message": {"content": [{"type": "text", "text": t}]}}).to_string();
+        let user = |t: &str| json!({"type": "user", "message": {"content": t}}).to_string();
+        let long = "The list:\n\n- **Row 1** is sorted.\n- `Row 2` is sorted.\n\nWhich colour does the fence get, **blue** or green?";
+        let screen = "  - Row 2 is sorted.\n\n  Which colour does the fence\n  get, blue or green?\n\n✻ Worked for 2m 3s\n";
+        let t = |lines: &[String], screen: &str| text_shown(&lines.join("\n"), screen);
+        let model = user("<command-name>/model</command-name>");
+        assert_eq!(t(&[user("Sort."), wrote(long)], screen).as_deref(), Some(long));
+        assert_eq!(t(&[user("Sort."), wrote(long), model.clone(), user("<local-command-stdout>Set</local-command-stdout>")], screen).as_deref(), Some(long));
+        assert_eq!(last_assistant_text(&[wrote(long), model].join("\n")), None, "why it is asked for this way");
+        assert_eq!(t(&[user("Sort."), wrote("I sort the rows now, one after the other, and tell you when they are done.")], screen), None, "its last words aren't in yet");
+        assert_eq!(t(&[wrote(long), user("Blue."), wrote("Done.")], screen), None);
+        assert_eq!(t(&[wrote(long), user("Blue.")], screen), None, "a turn that said nothing");
+        assert_eq!(t(&[], screen), None);
+    }
+
     #[test]
     fn messages_from_screens_and_transcripts() {
         let screen = "❯ do it\n⏺ Bash(npm test)\n  ⎿  ok\n⏺ The tests pass.\n  Want me to open the PR?\n✻ Worked for 9s\n──────────\n❯ \n──────────\n";
@@ -7778,6 +7851,39 @@ mod countdown {
         fn paste(&mut self, _: &str) -> Result<()> {
             bail!("nothing to paste")
         }
+    }
+
+    /// A key waited behind a look above the screen: by the time it would go in, that prompt had run out and
+    /// another one stood there. It is looked at only then, and nothing is pressed; nor when it can't be told
+    /// that the terminal is free.
+    #[test]
+    fn a_key_that_had_to_wait_is_for_what_shows_then() {
+        struct Waits(Ticking, Option<&'static str>, bool);
+        impl Term for Waits {
+            fn read(&mut self) -> String {
+                assert!(self.2, "looked before the terminal was free");
+                self.1.map_or_else(|| self.0.read(), |next| screen(119).replace("count.js", next))
+            }
+            fn keys(&mut self, keys: &[&str]) -> Result<()> {
+                self.0.keys(keys)
+            }
+            fn paste(&mut self, _: &str) -> Result<()> {
+                bail!("nothing to paste")
+            }
+            fn free(&mut self) -> Result<()> {
+                self.2 = self.0.secs > 0;
+                if self.2 { Ok(()) } else { bail!("hc keys took longer than 60s") }
+            }
+        }
+        let set = set_at(120);
+        let press = |secs: u32, next: Option<&'static str>| {
+            let mut term = Waits(Ticking { secs, gone: false, keys: vec![] }, next, false);
+            let end = drive(&mut term, &set, &[Answer { tab: 0, choice: json!(0), attachments: vec![] }], true);
+            (end.map_err(|e| e.message), term.0.keys)
+        };
+        assert_eq!(press(119, None), (Ok(()), vec!["1".to_string()]));
+        assert_eq!(press(119, Some("other.js")), (Err("the prompt on screen isn't this one; nothing pressed".into()), vec![]));
+        assert_eq!(press(0, None), (Err("hc keys took longer than 60s; nothing pressed".into()), vec![]));
     }
 
     #[test]

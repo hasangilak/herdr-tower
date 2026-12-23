@@ -1054,7 +1054,7 @@ impl Asks {
             brain,
             towers: Arc::new(|tower: &str, text: &str| super::brains::note_named(tower, text)),
             decisions: Arc::default(),
-            screen: Arc::new(|address: &str| hc::run(&["read", address, "--lines", "60"]).ok().filter(|o| o.code == 0).map(|o| o.stdout)),
+            screen: Arc::new(|address: &str| hc::screen(address).ok().filter(|o| o.code == 0).map(|o| o.stdout)),
             looks: Arc::new(look),
             finds: Arc::new(hc::lookup),
             types: Arc::new(type_into),
@@ -3991,6 +3991,10 @@ impl<T: questions::Term> questions::Term for Guarded<'_, T> {
     fn settle(&mut self) {
         self.term.settle()
     }
+    fn free(&mut self) -> Result<()> {
+        self.still()?;
+        self.term.free()
+    }
 }
 
 /// `s` on one line, cut to `n` characters.
@@ -4359,11 +4363,9 @@ fn last_message(address: &str, t: &Value) -> Option<String> {
     // A row of `hc ls` (the radar's look) has no foreground process: the terminal itself has.
     let full = if t["foreground"]["pid"].is_null() && !address.contains('/') { hc::get(address) } else { None };
     let t = full.as_ref().unwrap_or(t);
-    if hc::agent_app(t).as_deref() == Some("claude-code")
-        && !address.contains('/')
-        && let Some(pid) = t["foreground"]["pid"].as_u64()
-        && let Some(j) = questions::transcript_of(pid as u32)
-    {
+    let claude_here = hc::agent_app(t).as_deref() == Some("claude-code") && !address.contains('/');
+    let transcript = || questions::transcript_of(t["foreground"]["pid"].as_u64().filter(|_| claude_here)? as u32);
+    if let Some(j) = transcript() {
         // Esc: the user is at its prompt, and it asked nothing. What its screen says then
         // ("Interrupted · What should Claude do instead?") was twice a card for them, 22 Dec.
         if questions::stopped_by_user(&j) {
@@ -4373,8 +4375,25 @@ fn last_message(address: &str, t: &Value) -> Option<String> {
             return Some(text);
         }
     }
-    let screen = hc::run(&["read", address, "--lines", "60"]).ok()?.stdout;
-    questions::message_from_screen(&screen)
+    let shown = |o: Result<hc::Output>| o.ok().filter(|o| o.code == 0).map(|o| o.stdout);
+    said_on_screen(shown(hc::screen(address)), |screen| {
+        if claude_here {
+            // (Read again: it may have been a moment behind.)
+            questions::text_shown(&transcript()?, screen)
+        } else {
+            questions::message_from_screen(&shown(hc::history(address, 60))?)
+        }
+    })
+}
+
+/// What a session said at the end of its turn, from its `screen`. Does its
+/// message begin above that: the whole of it (`whole`), else what of it shows.
+fn said_on_screen(screen: Option<String>, whole: impl FnOnce(&str) -> Option<String>) -> Option<String> {
+    let screen = screen?;
+    if questions::stopped_on_screen(&screen) {
+        return None;
+    }
+    questions::message_from_screen(&screen).or_else(|| whole(&screen)).or_else(|| questions::end_of_message(&screen))
 }
 
 /// A Bash prompt whose whole command is known: what speaks against a yes
@@ -9527,6 +9546,42 @@ pub(super) mod tests {
         a.finished(session, &json!({ "address": session, "name": "harbour", "state": "live" }), Arc::default());
     }
 
+    /// Only the screen says what a session said (no hook, nothing at the transcript's end). A message that
+    /// begins on it is all there, and nothing else is asked. One longer than the screen is asked for as a
+    /// whole; where that isn't to be had, its end counts: the question is there. A turn that said nothing
+    /// has no message.
+    #[test]
+    fn a_message_longer_than_the_screen_is_a_message() {
+        let rule = "─".repeat(40);
+        let claude = |above: &str| format!("{above}\n\n✻ Worked for 2m 3s\n\n{rule}\n❯ \n{rule}\n  ? for shortcuts\n");
+        let rows = |n: std::ops::Range<u32>| n.map(|i| format!("  Row {i} is sorted.\n")).collect::<String>();
+        let ask = "\n  Which colour does the fence get, blue or green?";
+        let short = claude(&format!("❯ Paint the gate.\n\n⏺ The gate is painted.\n{ask}"));
+        let long = claude(&format!("{}{ask}", rows(20..40)));
+        let asked = std::cell::Cell::new(0);
+        let said = |screen: &str, whole: Option<&str>| {
+            asked.set(0);
+            let s = said_on_screen(Some(screen.to_string()), |on| {
+                assert_eq!(on, screen);
+                asked.set(asked.get() + 1);
+                whole.map(String::from)
+            });
+            (s.map(|s| (s.lines().next().unwrap().to_string(), s.ends_with("blue or green?"))), asked.get())
+        };
+        let is = |first: &str, asked: i32| (Some((first.to_string(), true)), asked);
+        assert_eq!(said(&short, None), is("The gate is painted.", 0));
+        assert_eq!(said(&long, Some(&format!("The list:\n{ask}"))), is("The list:", 1));
+        assert_eq!(said(&long, None), is("Row 20 is sorted.", 1));
+        // Nothing said: tool calls only, or no turn that ended.
+        for quiet in [claude("⏺ Bash(cargo test)\n  ⎿  ok"), format!("{}\n{rule}\n❯ \n{rule}\n", rows(1..30))] {
+            assert_eq!(said(&quiet, None), (None, 1), "{quiet}");
+        }
+        // Stopped by the user: nobody asks for the whole of what it was at.
+        let stopped = format!("{}\n  ⎿  Interrupted · What should Claude do instead?\n\n{rule}\n❯ \n{rule}\n", rows(1..30));
+        assert_eq!(said(&stopped, Some("The list:")), (None, 0));
+        assert_eq!(said_on_screen(None, |_| panic!("no screen, and it asks on")), None);
+    }
+
     const TWO_POINTS: &str = "The boat list is sorted. Once you have settled both points, I test the label printer again: A4 or A5? And with the number of the pier?";
 
     /// A session ends its turn on a question to the tower whose instruction had started it: that
@@ -11025,6 +11080,24 @@ pub(super) mod tests {
         let mut term = Guarded { term: Fake { screen: fixture("claude-permission.txt"), keys: vec![] }, open: &open };
         questions::drive(&mut term, &set, &ans0(), true).unwrap();
         assert_eq!(term.term.keys, ["1"], "while it is open, its answer goes in");
+        // Its terminal isn't free (a look above its screen that goes on): the answer waits for that, or says so.
+        struct Never;
+        impl questions::Term for Never {
+            fn read(&mut self) -> String {
+                fixture("claude-permission.txt")
+            }
+            fn keys(&mut self, keys: &[&str]) -> Result<()> {
+                panic!("{keys:?} pressed")
+            }
+            fn paste(&mut self, text: &str) -> Result<()> {
+                panic!("{text} pasted")
+            }
+            fn free(&mut self) -> Result<()> {
+                bail!("not free")
+            }
+        }
+        let stop = questions::drive(&mut Guarded { term: Never, open: &open }, &set, &ans0(), true).unwrap_err();
+        assert_eq!(stop.message, "not free; nothing pressed");
 
         // The next permission prompt (another command) is no redraw of this one: what was
         // decided for the first never goes into it.
