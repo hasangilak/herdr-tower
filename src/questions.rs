@@ -228,6 +228,15 @@ pub fn redrawn(old: &QuestionSet, new: &QuestionSet) -> bool {
         && (old.kind == "claude-ask" || old.detail.trim() == new.detail.trim())
 }
 
+/// `new` is `old`'s dialog read again and asks nothing else: what could be
+/// read of a question both times is the same. (`redrawn` goes by the tabs'
+/// titles, and the session's next dialog can have the same ones.)
+pub fn same_dialog(old: &QuestionSet, new: &QuestionSet) -> bool {
+    let unread = |a: &Tab, b: &Tab| a.question.trim().is_empty() || b.question.trim().is_empty();
+    let no_options = |a: &Tab, b: &Tab| (a.options.is_empty() || b.options.is_empty()) && same_question(&a.question, &b.question);
+    redrawn(old, new) && (old.kind != "claude-ask" || old.tabs.iter().zip(&new.tabs).all(|(a, b)| unread(a, b) || no_options(a, b) || same_tab(a, b)))
+}
+
 /// Answers given to `old` are good for `new`: it is the same dialog and every
 /// tab they answer asks just what it asked (so nobody answers a question
 /// they didn't see).

@@ -159,6 +159,61 @@ fn a_dismissed_question_can_be_asked_again(cx: &mut TestAppContext) {
     }
 }
 
+/// Dismissed, and the session's next dialog has the same tab titles and asks something else, on a card of
+/// its own or still on the same one: it shows, and takes its answer. The tower may know of the dismissal
+/// by then or not. The press says which question it was for.
+#[gpui::test]
+fn a_dismissal_doesnt_hide_the_next_dialog_with_the_same_titles(cx: &mut TestAppContext) {
+    let two = |id: &str, replaces: Option<&str>, questions: [&str; 2]| {
+        let mut s = set("d1", "claude-ask", 2, false);
+        s["recommendations"] = Value::Null;
+        (s["id"], s["replaces"]) = (json!(id), json!(replaces));
+        for (t, q) in questions.iter().enumerate() {
+            s["tabs"][t]["question"] = json!(q);
+            if q.is_empty() {
+                s["tabs"][t]["options"] = json!([]);
+            }
+        }
+        s
+    };
+    let card = |id: &str, q: &str| {
+        let mut d = asked("d1", "choice");
+        (d["id"], d["question_id"], d["title"]) = (json!(id), json!(q), json!(format!("Asked by {q}")));
+        d
+    };
+    let ids = |w: &mut Win| -> Vec<String> { w.panel.read_with(w.cx, |p, cx| p.decisions(cx).into_iter().map(|d| d.id).collect()) };
+    let first = ["Which boat?", "Which shed?"];
+    for (look, full) in EVERY {
+        for next in ["d1", "d2"] {
+            for noted in [true, false] {
+                let what = format!("{look:?} {full}: on card {next}, noted {noted}");
+                let mut w = Win::open(cx, "titles", look, full, vec![question("d0")], vec![]);
+                w.asks(card("d1", "q-1"), two("q-1", None, first));
+                crate::protocol::SENT.set(Some(vec![]));
+                w.panel.update(w.cx, |p, cx| {
+                    let d = p.decisions(cx).remove(0);
+                    p.dismiss_card(&d, cx);
+                });
+                w.cx.run_until_parked();
+                let sent = crate::protocol::SENT.with_borrow(|s| s.iter().flatten().filter(|r| r["cmd"] == "dismiss").map(|r| r["shown"].clone()).collect::<Vec<_>>());
+                assert_eq!(sent, [json!(["q-1"])], "{what}");
+                if noted {
+                    w.now_has(vec![], vec![]);
+                } else {
+                    // Read again, only half of it: the same dialog still, and what this read missed is known.
+                    w.asks(card("d1", "q-1b"), two("q-1b", Some("q-1"), ["Which boat?", ""]));
+                    assert!(ids(&mut w).is_empty(), "{what}: the dismissed dialog is back");
+                }
+                for _ in 0..2 {
+                    w.asks(card(next, "q-2"), two("q-2", Some(if noted { "q-1" } else { "q-1b" }), ["Which boat?", "Which colour?"]));
+                    assert_eq!(ids(&mut w), [next], "{what}: the other question is hidden");
+                }
+                crate::protocol::SENT.set(None);
+            }
+        }
+    }
+}
+
 /// A view without the queue in it: a number key answers nothing there, whatever card was open before. Back on the queue it answers again.
 #[gpui::test]
 fn a_card_that_isnt_drawn_takes_no_number_key(cx: &mut TestAppContext) {

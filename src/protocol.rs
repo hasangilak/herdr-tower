@@ -406,6 +406,9 @@ pub enum Request {
         from: Option<String>,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         said: String,
+        /// The question sets its card showed (empty: whatever it has now).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        shown: Vec<String>,
     },
     /// An answer that is still on its way (to a question set, or a decision
     /// `d…`) taken back: it never goes in, and its card is open again.

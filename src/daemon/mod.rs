@@ -1410,7 +1410,7 @@ impl Daemon {
             }
             // A decision's id: its question sets, its sessions or its task get the answer.
             Request::Answer { target, answers, submit, .. } if crate::decisions::is_id(&target) => return self.answer_decision(&target, &answers, submit),
-            Request::Dismiss { id, .. } if crate::decisions::is_id(&id) => return self.dismiss_decision(&id),
+            Request::Dismiss { id, shown, .. } if crate::decisions::is_id(&id) => return self.dismiss_decision(&id, &shown),
             // With a reason: a tower's own raise that is moot. Else an answer that is still on its way.
             Request::TakeBack { id, why, from, .. } if !why.trim().is_empty() => return self.take_back_raise(&id, &why, from.as_deref()),
             Request::TakeBack { id, said, by, from, .. } => return self.take_back_said(&id, &said, &by, from.as_deref()),
@@ -2072,8 +2072,8 @@ impl Daemon {
         }
     }
 
-    fn dismiss_decision(&self, id: &str) -> Response {
-        match self.decisions.dismiss_with(id, &self.asks) {
+    fn dismiss_decision(&self, id: &str, shown: &[String]) -> Response {
+        match self.decisions.dismiss_shown(id, shown, &self.asks) {
             Ok(v) => Response { ok: true, error: None, state: Some(v) },
             Err(e) => Response::err(e),
         }

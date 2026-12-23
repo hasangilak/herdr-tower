@@ -2853,6 +2853,18 @@ impl Asks {
         }
     }
 
+    /// The open set `id` asks something else than the sets `shown` did (as
+    /// far as they are known still; none: nobody says what was shown).
+    pub fn another_than(&self, shown: &[String], id: &str) -> bool {
+        if shown.is_empty() || shown.iter().any(|s| s == id) {
+            return false;
+        }
+        let Some(now) = self.get(id) else { return false };
+        let of_its = shown.iter().filter_map(|s| self.get(s).or_else(|| self.past(s))).filter(|s| s.session == now.session);
+        let mut fit = of_its.map(|s| questions::same_dialog(&s, &now)).peekable();
+        fit.peek().is_some() && !fit.any(|same| same)
+    }
+
     /// The user dismissed a question set (a text question that isn't one, or one they'll answer in the terminal).
     pub fn dismiss(&self, id: &str) -> Result<()> {
         let Some(set) = self.get(id) else {
@@ -6140,6 +6152,42 @@ pub(super) mod tests {
         assert_eq!((card.len(), said()), (1, 1));
         let shown = a.upsert(last.clone());
         assert_eq!((shown.replaces.as_deref(), d.for_question(&last.id), said()), (Some(then.id.as_str()), card, 1));
+    }
+
+    /// The x is for what its card showed. The session's next dialog has the same tab titles and comes
+    /// onto the same card: when it asks something else, it stays the user's. The same dialog only read
+    /// again (whole this time) goes with it.
+    #[test]
+    fn a_dismissal_is_for_the_dialog_its_card_showed() {
+        let (half, whole) = gutter_sets();
+        let mut other = whole.clone();
+        (other.id, other.tabs[0].question) = ("qother".into(), "Which of the two boats goes into the shed first?".into());
+        for (what, first, next, goes) in [("another", &whole, &other, false), ("read again", &half, &whole, true), ("another, half read before", &half, &other, false)] {
+            for named in [true, false] {
+                let (a, d, _) = deciding(|| crate::tell::Level::Decisions);
+                a.upsert(first.clone());
+                let _ = a.recommend(&first.id, &json!([]), Some("escalate"), "the user decides", false);
+                let [card] = &d.for_question(&first.id)[..] else { panic!("{what}: no card") };
+                assert_eq!(a.upsert(next.clone()).replaces.as_deref(), Some(first.id.as_str()), "{what}: this test shows nothing");
+                assert_eq!(d.for_question(&next.id), [card.clone()], "{what}: this test shows nothing");
+                let shown = if named { vec![first.id.clone()] } else { vec![] };
+                let said = d.dismiss_shown(card, &shown, &a).unwrap();
+                let gone = goes || !named;
+                assert_eq!((said["state"].as_str(), a.get(&next.id).is_none()), (Some(if gone { "dismissed" } else { "open" }), gone), "{what}, named {named}");
+                if !gone {
+                    assert!(d.get(card).unwrap().closed_ms.is_none(), "{what}");
+                    assert_eq!(d.dismiss_shown(card, &[next.id.clone()], &a).unwrap()["state"], "dismissed", "{what}");
+                }
+            }
+        }
+        // What was shown of another session's dialog says nothing of this one's.
+        let a = deciding(|| crate::tell::Level::Decisions).0;
+        other.session = "t-elsewhere".into();
+        a.upsert(whole.clone());
+        a.upsert(other.clone());
+        assert!(!a.another_than(&[whole.id.clone()], &other.id));
+        a.upsert(QuestionSet { id: "qthird".into(), session: whole.session.clone(), ..other });
+        assert!(a.another_than(&[whole.id.clone()], "qthird"), "this shows nothing");
     }
 
     #[test]

@@ -1577,11 +1577,23 @@ impl Decisions {
     /// question's sets are dismissed with it. One that is over already
     /// says how it ended.
     pub fn dismiss_with(&self, id: &str, asks: &Asks) -> Result<Value, Refused> {
+        self.dismiss_shown(id, &[], asks)
+    }
+
+    /// `dismiss_with`, pressed on a card that showed the question sets
+    /// `shown` (empty: it doesn't say). It keeps its id while its session's
+    /// dialog changes under it: one the user hasn't seen stays open.
+    pub fn dismiss_shown(&self, id: &str, shown: &[String], asks: &Asks) -> Result<Value, Refused> {
         let Some(d) = self.get(id) else { return Err(Refused::Unknown(id.to_string())) };
         if d.closed_ms.is_some() {
             return Ok(json!({ "id": id, "state": d.state.word() }));
         }
         if d.kind.asks() {
+            let unseen = d.sessions.iter().filter_map(|w| w.question_id.as_deref()).any(|q| asks.another_than(shown, q));
+            if unseen {
+                eprintln!("[decisions] {id} asks something else than its card showed: not dismissed");
+                return Ok(json!({ "id": id, "state": d.state.word() }));
+            }
             let errors: Vec<String> = d
                 .sessions
                 .iter()
