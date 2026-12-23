@@ -66,7 +66,39 @@ impl Merges {
     }
 
     pub fn start(&self) {
+        self.follow_holds();
         let _ = RUNNING.set(self.clone());
+    }
+
+    /// From now on a merge card put on hold holds its merges.
+    pub(super) fn follow_holds(&self) {
+        let me = self.clone();
+        self.decisions.on_hold(move |d| me.held(d));
+    }
+
+    /// The user put the merge card `d` on hold: nothing of it is merged until they let it go or press for it, by the
+    /// tower itself or by a "Merge all" under way. Or they let it go: all is as it was before.
+    fn held(&self, d: &crate::decisions::Decision) {
+        if d.kind != crate::decisions::Kind::Merge {
+            return;
+        }
+        let keys: Vec<String> = d.prs.iter().map(|p| p.key.clone()).collect();
+        let Some(h) = &d.hold else {
+            let at = crate::history::now_ms();
+            keys.iter().for_each(|k| self.prs.let_go(k, at));
+            return;
+        };
+        // (On the PRs first, as `stop` does.)
+        self.prs.hold_merging(&keys, h.since_ms);
+        let running = {
+            let mut l = lock(&self.chains);
+            let has = |c: &Chain| c.card == d.id || c.links.iter().any(|x| !x.step.done() && keys.contains(&x.key));
+            l.iter_mut().filter(|c| !c.over() && has(c)).map(|c| c.stopped = true).count()
+        };
+        if running > 0 {
+            self.publish();
+        }
+        eprintln!("[merges] {}: on hold, so {} wait for the user", d.id, keys.join(", "));
     }
 
     /// `start` (what `press` names of the merge card `card`, as `by`
@@ -116,7 +148,7 @@ impl Merges {
         if keys.is_empty() {
             bail!("no pull requests to merge");
         }
-        let until = Instant::now() + self.answers;
+        let (pressed, until) = (crate::history::now_ms(), Instant::now() + self.answers);
         let mut prs = vec![];
         for k in keys {
             let pr = self.prs.known(k).map_err(|e| anyhow::anyhow!("Not merged: {e:#}"))?;
@@ -163,8 +195,16 @@ impl Merges {
             l.push(chain.clone());
             chain
         };
+        // Put on hold while GitHub was asked: that is the newer word. (Asked with the chain there: a hold from here on stops it.)
+        if let Some(k) = keys.iter().find(|k| self.prs.get(k).is_some_and(|p| p.held_ms.is_some_and(|at| at > pressed))) {
+            lock(&self.chains).retain(|c| c.id != chain.id);
+            bail!("Not merged: {} was put on hold meanwhile. Press once more when it is to go in.", number(k));
+        }
         // This press is the newer word than a stop before it. (After the chain has them: the tower's own merges leave them to it.)
         keys.iter().for_each(|k| self.prs.press_again(k));
+        // And than a hold before it: the card is on hold no longer.
+        self.decisions.pressed(keys, pressed);
+        keys.iter().for_each(|k| self.prs.let_go(k, pressed));
         eprintln!("[merges] {}: merging {} in order, as {by} confirmed", chain.id, keys.join(", "));
         self.publish();
         let (me, id) = (self.clone(), chain.id.clone());
@@ -422,9 +462,13 @@ impl merges::World for Real {
     fn merge(&self, pr: &Pr, sha: &str) -> Result<Pr, Refusal> {
         eprintln!("[merges] merging {} at {sha}", pr.key());
         // (Its chain's own stop too: the user may have pressed again since, and then it is the new chain's.)
-        let last = || match lock(&self.chains).iter().any(|c| c.id == self.chain && c.stopped) {
-            true => Err("you stopped the merging".into()),
-            false => self.prs.stopped(&pr.key()),
+        let last = || {
+            let over = lock(&self.chains).iter().any(|c| c.id == self.chain && c.stopped);
+            match over {
+                true => Err("you stopped the merging".into()),
+                false if self.decisions.holds_merge(&pr.key()) => Err("you put its merge on hold".into()),
+                false => self.prs.stopped(&pr.key()),
+            }
         };
         crate::prs::merge_unless_stopped(self.prs.gh(), &pr.repo, pr.number, sha, &pr.base, &last)
     }
@@ -1425,5 +1469,163 @@ print("fake gh: " + " ".join(a), file=sys.stderr); sys.exit(1)
         stop("", "d1").unwrap();
         assert_eq!(keys.iter().map(|k| m.prs.get(k).unwrap().stopped_ms.is_some()).collect::<Vec<_>>(), [false, true, false]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const ON_HOLD: &str = "you put its merge on hold, so it waits for your press";
+
+    /// Each change on a PR looks at the cards and the chains, as in the daemon.
+    fn as_in_the_daemon(m: &Merges, also: impl Fn(&Pr) + Send + Sync + 'static) {
+        m.follow_holds();
+        let (me, all) = (m.clone(), m.prs.clone());
+        m.prs.on_change(Box::new(move |_, pr| {
+            also(pr);
+            me.holding();
+            super::super::sync_merges_as(&me.decisions, &all, true);
+        }));
+        super::super::sync_merges_as(&m.decisions, &m.prs, true);
+    }
+
+    fn of_three(tag: &str) -> (std::path::PathBuf, Merges, Vec<String>, Shown) {
+        card_of_three(tag, [("seen1", "dev"), ("seen2", "dev"), ("seen3", "dev")])
+    }
+
+    fn lines(m: &Merges, keys: &[String]) -> Vec<String> {
+        keys.iter().filter_map(|k| m.prs.get(k).unwrap().held_line()).collect()
+    }
+
+    /// "Not now" on the card while its press still asks GitHub, or while an older hold is lifted for the press: it is
+    /// the newer word. Nothing is merged, and the card is on hold, until the next press.
+    #[test]
+    fn a_hold_during_the_press_is_the_newer_word() {
+        for when in ["asking", "lifting"] {
+            let (dir, m, keys, shown) = of_three(&format!("press-{when}"));
+            let press = Press { prs: &keys, shown: &shown, now: keys.clone() };
+            let hold = {
+                let m = m.clone();
+                move || drop(m.decisions.hold(&m.decisions.merge_card(), "after the boats are in", "mac").unwrap())
+            };
+            if when == "asking" {
+                as_in_the_daemon(&m, |_| ());
+                std::fs::write(dir.join("hold"), "pr view 1|1").unwrap();
+                let (asked, go) = (dir.join("asked"), dir.join("hold"));
+                let other = thread::spawn(move || {
+                    while !asked.exists() {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    hold();
+                    std::fs::remove_file(go).unwrap();
+                });
+                let e = m.request("start", "", &m.decisions.merge_card(), &press, "mac").unwrap_err().to_string();
+                other.join().unwrap();
+                assert!(e.starts_with("Not merged: #1 was put on hold meanwhile.") && lock(&m.chains).is_empty(), "{e}");
+            } else {
+                // (Once the first one's older hold is lifted, before the next one's.)
+                let once = std::sync::atomic::AtomicBool::new(true);
+                let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let on = armed.clone();
+                let first = hold.clone();
+                as_in_the_daemon(&m, move |pr| {
+                    if on.load(std::sync::atomic::Ordering::SeqCst) && pr.number == 1 && pr.held_ms.is_none() && once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        hold();
+                    }
+                });
+                first();
+                thread::sleep(Duration::from_millis(3));
+                armed.store(true, std::sync::atomic::Ordering::SeqCst);
+                // (GitHub is slow to say anything to the merging itself.)
+                std::fs::write(dir.join("hold"), "pr view 1|2").unwrap();
+                m.request("start", "", &m.decisions.merge_card(), &press, "mac").unwrap();
+                assert!(lock(&m.chains)[0].stopped, "at once");
+                std::fs::remove_file(dir.join("hold")).unwrap();
+            }
+            assert_eq!(merged(&dir, &m), Vec::<String>::new(), "{when}");
+            assert_eq!((lines(&m, &keys), m.decisions.held_merge_prs().len()), (vec![ON_HOLD.to_string(); 3], 3), "{when}");
+            thread::sleep(Duration::from_millis(3));
+            m.request("start", "", "", &press, "mac").unwrap();
+            assert_eq!((merged(&dir, &m), m.decisions.held_merge_prs().len()), (["1", "2", "3"].map(String::from).to_vec(), 0), "{when}: the next press");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Pressed for two of the three on a card on hold: those go in, the card is on hold no longer, and the third stays the user's.
+    #[test]
+    fn a_press_on_a_card_on_hold_ends_the_hold_for_what_it_names() {
+        let (dir, m, keys, shown) = of_three("held-pressed");
+        as_in_the_daemon(&m, |_| ());
+        let card = m.decisions.merge_card();
+        m.decisions.hold(&card, "after the boats are in", "mac").unwrap();
+        assert_eq!(lines(&m, &keys).len(), 3);
+        thread::sleep(Duration::from_millis(3));
+        m.request("start", "", &card, &Press { prs: &keys[..2], shown: &shown, now: keys.clone() }, "mac").unwrap();
+        assert_eq!(merged(&dir, &m), ["1", "2"]);
+        assert!(!m.decisions.get(&card).unwrap().held());
+        assert_eq!(lines(&m, &keys), [ON_HOLD]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stop is a word of its own: the hold after it is let go, and the stop stands.
+    #[test]
+    fn letting_go_of_a_hold_leaves_an_older_stop() {
+        let (dir, m, keys, _) = of_three("held-stopped");
+        as_in_the_daemon(&m, |_| ());
+        m.prs.stop_merging(&keys[..1]);
+        let card = m.decisions.merge_card();
+        m.decisions.hold_with(&card, "not now", false, "mac").unwrap();
+        assert!(keys.iter().all(|k| m.prs.stopped(k) == Err(ON_HOLD.into())));
+        m.decisions.hold_with(&card, "", true, "mac").unwrap();
+        assert_eq!(keys.iter().map(|k| m.prs.stopped(k)).collect::<Vec<_>>(), [Err("you stopped the merging".into()), Ok(()), Ok(())]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The card was on hold as an older tower ran, or a PR of it wasn't known for a while: its PRs are held all the same.
+    #[test]
+    fn what_a_card_on_hold_has_is_held_whenever_it_is_known() {
+        let (dir, m, keys, _) = of_three("held-before");
+        m.decisions.sync_prs(&m.prs.list());
+        let card = m.decisions.merge_card();
+        m.decisions.hold(&card, "after the boats are in", "mac").unwrap();
+        assert!(lines(&m, &keys).is_empty(), "nobody hears of it yet");
+        let some: Vec<Pr> = m.prs.list().into_iter().filter(|p| p.number != 2).collect();
+        m.decisions.sync_prs(&some);
+        assert_eq!(m.decisions.held_merge_prs().len(), 3);
+        as_in_the_daemon(&m, |_| ());
+        assert_eq!(lines(&m, &keys), [ON_HOLD; 3]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// "Not now" on a card whose PRs are being merged stops that: nothing more of it goes in. So it does when the press
+    /// named another card of these, or the card says it only a moment before the PRs do.
+    #[test]
+    fn a_hold_on_a_card_that_is_being_merged_stops_it() {
+        for (n, how) in ["its card", "another card", "the card alone"].into_iter().enumerate() {
+            let (dir, m, keys, shown) = of_three(&format!("held-running-{n}"));
+            if how == "the card alone" {
+                super::super::sync_merges_as(&m.decisions, &m.prs, true);
+            } else {
+                as_in_the_daemon(&m, |_| ());
+            }
+            let card = m.decisions.merge_card();
+            // (The look right before the merge: the press asks first, then the chain does.)
+            std::fs::write(dir.join("hold"), "pr view 1|3").unwrap();
+            m.request("start", "", if how == "another card" { "d0" } else { &card }, &Press { prs: &keys, shown: &shown, now: keys.clone() }, "mac").unwrap();
+            for _ in 0..1000 {
+                if dir.join("asked").exists() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            m.decisions.hold(&card, "after the boats are in", "mac").unwrap();
+            let stopped = lock(&m.chains)[0].stopped;
+            std::fs::remove_file(dir.join("hold")).unwrap();
+            if how == "the card alone" {
+                thread::sleep(Duration::from_millis(300));
+                lock(&m.chains).iter_mut().for_each(|c| c.stopped = true);
+            } else {
+                assert!(stopped, "{how}");
+                assert_eq!(lines(&m, &keys), [ON_HOLD; 3], "{how}");
+            }
+            assert_eq!(merged(&dir, &m), Vec::<String>::new(), "{how}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

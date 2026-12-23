@@ -47,6 +47,8 @@ pub struct AutoMerger {
     on: Arc<dyn Fn() -> bool + Send + Sync>,
     /// Where a PR's dependents are looked for (`crate::impact::roots`).
     roots: Arc<dyn Fn() -> Vec<std::path::PathBuf> + Send + Sync>,
+    /// The user's cards: whether they have a merge on hold (`Decisions::holds_merge`).
+    cards: Option<super::decisions::Decisions>,
     /// The newest commit of each base, by repo and branch, and when GitHub was asked.
     tips: Arc<Mutex<HashMap<(String, String), (u64, Option<String>)>>>,
     /// The PRs GitHub can't describe, by key.
@@ -83,12 +85,18 @@ const AGAIN: usize = 3;
 
 impl AutoMerger {
     pub fn new(prs: Prs, on: impl Fn() -> bool + Send + Sync + 'static) -> AutoMerger {
-        AutoMerger { prs, on: Arc::new(on), roots: Arc::new(Vec::new), tips: Arc::default(), unsaid: Arc::default(), asked: Arc::default() }
+        AutoMerger { prs, on: Arc::new(on), roots: Arc::new(Vec::new), cards: None, tips: Arc::default(), unsaid: Arc::default(), asked: Arc::default() }
     }
 
     /// Where its dependents are looked for (the daemon's: `[prs] impact_roots`).
     pub fn with_roots(mut self, roots: impl Fn() -> Vec<std::path::PathBuf> + Send + Sync + 'static) -> AutoMerger {
         self.roots = Arc::new(roots);
+        self
+    }
+
+    /// What the user has on hold is asked there.
+    pub fn with_cards(mut self, cards: super::decisions::Decisions) -> AutoMerger {
+        self.cards = Some(cards);
         self
     }
 
@@ -233,6 +241,7 @@ impl AutoMerger {
             return Err(format!("a new commit ({}) since it was looked at", now.head_sha));
         }
         match auto_path(&now, self.on()) {
+            Path::Ready if self.cards.as_ref().is_some_and(|c| c.holds_lost() || c.holds_merge(k)) => Err("you put its merge on hold".into()),
             Path::Ready => Ok(()),
             Path::Yours(why) | Path::Waits(why) => Err(why),
             Path::Off => Err("the setting is off".into()),
@@ -1858,5 +1867,157 @@ mod tests {
         // Pressed for again (it is what the new "Merge all" does): the tower's again.
         prs.press_again(&k);
         assert!(prs.get(&k).unwrap().stopped_ms.is_none() && prscore::auto_path(&prs.get(&k).unwrap(), true) != Path::Yours("you stopped its merge".into()));
+    }
+
+    /// The user's cards over `prs`, as in the daemon, in a file beside `gh`; what merges on their press; and the tower's own merges.
+    fn with_cards(gh: &std::path::Path, prs: &Prs) -> (super::super::decisions::Decisions, super::super::merges::Merges, AutoMerger) {
+        let shared = super::super::Shared::new(crate::daemon::state::State::new("off", "test", "test"));
+        let cards = super::super::decisions::Decisions::at(shared.clone(), gh.with_file_name("decisions.json"));
+        let merges = super::super::merges::Merges::new(shared, prs.clone(), super::super::sendq::SendQueue::at(gh.with_file_name("queue.json")), cards.clone());
+        merges.follow_holds();
+        let (all, d) = (prs.clone(), cards.clone());
+        prs.on_change(Box::new(move |_, _| super::super::sync_merges_as(&d, &all, true)));
+        super::super::sync_merges_as(&cards, prs, true);
+        (cards.clone(), merges, AutoMerger::new(prs.clone(), || true).with_cards(cards))
+    }
+
+    const HELD: &str = "you put its merge on hold, so it waits for your press";
+
+    /// "Not now" on its merge card is a word to the tower's own merges too. The PR was the user's as its checks failed.
+    /// They pass, it gets a commit, its reviewer agrees, the tower starts anew: it stays theirs, until they let it go or
+    /// press. Not when the card is back from hold by itself.
+    #[test]
+    fn a_pr_whose_merge_is_on_hold_isnt_merged_by_itself() {
+        for (n, (end, held)) in [("none", false), ("let go", true), ("press", true), ("by itself", true)].into_iter().enumerate() {
+            let gh = fake_gh(&format!("auto-held-{n}"));
+            let k = "o/app#61".to_string();
+            serve(&gh, 61, "dev", &["src/Cart.tsx"], "s1");
+            let checks = |how: &str| github_says_of(&gh, 61, |v| v["statusCheckRollup"][0]["conclusion"] = how.into());
+            checks("FAILURE");
+            let prs = found(&gh, 61, &ui(), true);
+            let (cards, _, m) = with_cards(&gh, &prs);
+            let id = cards.merge_card();
+            if held {
+                cards.hold_with(&id, "not before Jo has seen it", false, "mac").unwrap();
+            }
+            // What made it theirs goes.
+            checks("SUCCESS");
+            prs.poll(&k);
+            pass_all(&prs, &k);
+            if !held {
+                assert_eq!(m.tick(), [k], "nothing held it");
+                continue;
+            }
+            let stays = |prs: &Prs, m: &AutoMerger, what: &str| {
+                assert_eq!((m.tick(), prscore::auto_path(&prs.get(&k).unwrap(), true)), (vec![], Path::Yours(HELD.into())), "{end}: {what}");
+            };
+            stays(&prs, &m, "green");
+            // (Its checks changed, which brings the card back, as ever: on hold once more.)
+            let _ = cards.hold_with(&id, "not before Jo has seen it", false, "mac");
+            serve(&gh, 61, "dev", &["src/Cart.tsx"], "s2");
+            prs.poll(&k);
+            prs.set_review(&k, Some(crate::reviews::Brief { status: "agreed".into(), sha: "s2".into(), base: base_of(&prs, 61), ..Default::default() }));
+            pass_all(&prs, &k);
+            assert_eq!(prs.get(&k).unwrap().head_sha, "s2");
+            stays(&prs, &m, "a push, and agreed");
+            drop((prs, cards, m));
+            let prs = Prs::at(gh.with_file_name("prs-61.json"), gh.clone());
+            let (cards, merges, m) = with_cards(&gh, &prs);
+            assert_eq!(cards.merge_card(), id);
+            stays(&prs, &m, "started anew");
+            match end {
+                "let go" => {
+                    let _ = cards.hold_with(&id, "", false, "mac");
+                    cards.hold_with(&id, "", true, "mac").unwrap();
+                    assert_eq!(m.tick(), [k], "all is as it was before the hold");
+                }
+                "press" => {
+                    let pr = prs.get(&k).unwrap();
+                    let shown = [(k.clone(), crate::merges::As { head: pr.head_sha.clone(), base: pr.base.clone() })].into();
+                    merges.request("start", "", &id, &super::super::merges::Press { prs: std::slice::from_ref(&k), shown: &shown, now: vec![k.clone()] }, "mac").unwrap();
+                    assert!(!cards.holds_merge(&k) && prs.get(&k).unwrap().held_ms.is_none());
+                    let t = std::time::Instant::now();
+                    while !calls(&gh).contains("pr merge") {
+                        assert!(t.elapsed().as_secs() < 20, "{}", calls(&gh));
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
+                _ => {
+                    let _ = cards.hold_with(&id, "", false, "mac");
+                    cards.hold_with(&id, "Jo has seen it", true, "tower-shop").unwrap();
+                    assert!(!cards.holds_merge(&k));
+                    stays(&prs, &m, "back by itself");
+                    assert!(!calls(&gh).contains("pr merge"), "{}", calls(&gh));
+                }
+            }
+        }
+    }
+
+    /// The last moment there is: the hold comes while GitHub answers the merge's own look. It is seen in the user's
+    /// cards, and on the PR.
+    #[test]
+    fn a_hold_right_before_the_merge_stops_it_too() {
+        for (n, what) in ["the card", "the PR"].into_iter().enumerate() {
+            let gh = fake_gh(&format!("auto-held-last-{n}"));
+            let script = std::fs::read_to_string(&gh).unwrap();
+            let (view, repo) = ("  \"pr view\") ", "  \"repo view\") ");
+            assert!(script.contains(view) && script.contains(repo));
+            let script = script
+                .replace(view, &format!("{view}[ -f \"$D/next\" ] && touch \"$D/asked\" && while [ -f \"$D/last\" ]; do sleep 0.02; done; "))
+                .replace(repo, &format!("{repo}touch \"$D/next\"; "));
+            std::fs::write(&gh, script).unwrap();
+            serve(&gh, 12, "dev", &["src/Cart.tsx"], "abc");
+            let prs = found(&gh, 12, &ui(), true);
+            pass_all(&prs, "o/app#12");
+            let shared = super::super::Shared::new(crate::daemon::state::State::new("off", "test", "test"));
+            let cards = super::super::decisions::Decisions::new(shared);
+            cards.sync_prs(&prs.list());
+            let (last, asked) = (gh.with_file_name("last"), gh.with_file_name("asked"));
+            std::fs::write(&last, "").unwrap();
+            let m = AutoMerger::new(prs.clone(), || true).with_cards(cards.clone());
+            std::thread::scope(|scope| {
+                let merging = scope.spawn(|| m.tick());
+                let t = std::time::Instant::now();
+                while !asked.exists() {
+                    assert!(t.elapsed().as_secs() < 20 && !merging.is_finished(), "it never came to the merge: {}", calls(&gh));
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                match what {
+                    "the card" => drop(cards.hold(&cards.merge_card(), "not now", "mac").unwrap()),
+                    _ => assert_eq!(prs.hold_merging(&["o/app#12".into()], crate::history::now_ms()).len(), 1),
+                }
+                std::fs::remove_file(&last).unwrap();
+                assert!(merging.join().unwrap().is_empty(), "{what}");
+            });
+            let pr = prs.get("o/app#12").unwrap();
+            assert!(!calls(&gh).contains("pr merge") && pr.open() && pr.auto.is_none(), "{what}: {}", calls(&gh));
+        }
+    }
+
+    /// The cards can't be read at the start: every open PR may be on hold, so none is merged by itself, before that is on
+    /// them and after. One found later isn't touched by it.
+    #[test]
+    fn a_book_that_cant_be_read_counts_as_on_hold() {
+        let gh = fake_gh("auto-held-unread");
+        for n in [61, 62] {
+            serve(&gh, n, "dev", &["src/Cart.tsx"], "s1");
+        }
+        let k = "o/app#61".to_string();
+        let prs = found(&gh, 61, &ui(), true);
+        pass_all(&prs, &k);
+        std::fs::write(gh.with_file_name("decisions.json"), "{\"open\": [{").unwrap();
+        let shared = super::super::Shared::new(crate::daemon::state::State::new("off", "test", "test"));
+        let unread = super::super::decisions::Decisions::at(shared, gh.with_file_name("decisions.json"));
+        assert_eq!(prscore::auto_path(&prs.get(&k).unwrap(), true), Path::Ready);
+        assert!(AutoMerger::new(prs.clone(), || true).with_cards(unread).tick().is_empty());
+        let (cards, _, m) = with_cards(&gh, &prs);
+        assert!(!cards.holds_lost());
+        assert_eq!((m.tick(), prscore::auto_path(&prs.get(&k).unwrap(), true)), (vec![], Path::Yours(crate::prs::HOLDS_LOST.into())));
+        assert!(!calls(&gh).contains("pr merge"), "{}", calls(&gh));
+        assert!(!cards.get(&cards.merge_card()).unwrap().held(), "in front of the user");
+        prs.found(&[("o/app".into(), 62)], "t7", "web", Some("shop"), true);
+        assert_eq!(prs.get("o/app#62").unwrap().held_ms, None);
+        prs.let_go(&k, crate::history::now_ms());
+        assert_eq!(m.tick(), [k]);
     }
 }

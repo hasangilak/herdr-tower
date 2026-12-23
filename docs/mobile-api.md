@@ -794,6 +794,9 @@ space's sessions that names it ("#786" or its link). A PR:
                                      // by itself until they press for it again; absent otherwise. Its Merge button works as ever.
   "stopped_behind": "#12",           // with `stopped_ms`: not stopped by the user, #12 came back to them and this one was after it
                                      // in the same "Merge all"; absent otherwise
+  "held_ms": 1794238400000,          // the user put its merge card on hold, and hasn't let go or pressed since: the tower doesn't
+                                     // merge it by itself either; absent otherwise
+  "held_unknown": true,              // with `held_ms`: whether they had it on hold isn't known any more; absent otherwise
   "merged_by": null,                 // mac | phone:<device> | tower (auto-merge) | github, once merged
   "merge": {                         // whether the Merge button works now
     "can": true,

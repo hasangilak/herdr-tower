@@ -872,6 +872,26 @@ card, means the card is still the user's but not now. Holding it
   --reason "…"`; the phone's `POST /v1/decisions/{id}/hold`; or a tower,
   told so in chat: its instructions say to hold, never dismiss, with the
   user's words (`assets/tower-core.md`, "On hold, not dismissed").
+- **A merge card on hold holds its merges**, all of the card's:
+  - The tower merges none of them by itself, whatever is pushed, agreed or
+    turns green, and a "Merge all" that is under way stops. Asked right before
+    `gh pr merge` goes out: the card (`Decisions::holds_merge`), and the PR,
+    which carries it too (`Prs::hold_merging`: `held_ms` in `prs.json`), so it
+    stands over a restart. A press that was still asking GitHub as the card
+    went on hold merges nothing and says so.
+  - It ends when the user lets go (themselves, or a tower on their word: all
+    is as before, a stop of theirs included) or presses to merge (the card is
+    on hold no longer). A card that is back by itself (it was updated, what it
+    waited for is done, a tower's `unhold --why`) leaves its PRs the user's to
+    merge.
+  - The card stays while a PR of it is open, as a draft or under review again
+    too, and also when its space is closed. It comes back by itself once one is
+    ready for the user (`Hold::resting`, and `Hold::due` for what brought it).
+    Its PRs merged or closed elsewhere: it is over, says how, and that is said
+    once ("No longer on hold: …").
+  - `decisions.json` can't be read: every PR open then may be on hold, so they
+    are all the user's to merge, and say why (`Book::holds_lost`,
+    `Pr::held_unknown`).
 - **Held**: still open, still listed, but out of the queue and every count
   (the state has it in `decisions_held`, not `decisions`; not in
   `decisions_count`, the orb's badge, the phone's `count`, a mission's

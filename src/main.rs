@@ -2767,7 +2767,9 @@ fn hold_cmd(id: &str, words: &str, unhold: bool) -> Result<()> {
     }
     let v = r.state.unwrap_or_default();
     let title = v["title"].as_str().unwrap_or("");
-    if unhold {
+    if unhold && !v["hold"].is_null() {
+        println!("{id} comes back once a pull request on it is ready: {title}. Until then it stays on hold.");
+    } else if unhold {
         println!("{id} waits for you again: {title}. It is counted and said once.");
     } else {
         let reason = v["hold"]["reason"].as_str().filter(|r| !r.is_empty()).map(|r| format!(" (\"{r}\")")).unwrap_or_default();

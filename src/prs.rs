@@ -137,6 +137,8 @@ fn no_checks(pr: &Pr) -> bool {
 /// how it validated it. Of the 58 answers from 25 Nov to 21 Dec, half came
 /// within 46 seconds and 51 within this.
 pub const VALIDATION_WAIT_MS: u64 = 10 * 60_000;
+/// Why a PR waits for the user when it can't be told whether they had its merge on hold (`Prs::holds_unknown`).
+pub const HOLDS_LOST: &str = "whether you had its merge on hold isn't known any more, so it waits for your press";
 
 fn is_zero(n: &u64) -> bool {
     *n == 0
@@ -222,6 +224,13 @@ pub struct Pr {
     /// the "Merge all" that had this one after it (`Prs::stop_behind`).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub stopped_behind: String,
+    /// The user put its merge card on hold, and when (`Prs::hold_merging`): theirs to merge until they
+    /// let that go or press for it, also when the card is back from hold by itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held_ms: Option<u64>,
+    /// `held_ms`, and not known to be so: the cards on hold couldn't be read (`Decisions::holds_lost`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub held_unknown: bool,
     /// Its session was told once to report how it validated it (a low-risk PR
     /// into dev that no plan predicted: `prscore::unvalidated_note`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -267,6 +276,11 @@ impl Pr {
             "" => "you stopped its merge".into(),
             n => format!("it was to go in after {n}, which came back to you"),
         }
+    }
+
+    /// Why it isn't merged by itself, when its merge card was put on hold (`held_ms`).
+    pub fn held_line(&self) -> Option<String> {
+        self.held_ms.map(|_| if self.held_unknown { HOLDS_LOST.into() } else { "you put its merge on hold, so it waits for your press".into() })
     }
 
     /// What a merge card's step on it was taken against: its commit, its
@@ -1943,6 +1957,43 @@ impl Prs {
         keys.iter().filter(|k| self.change(k, stop).is_some()).cloned().collect()
     }
 
+    /// The user put the merge card of these PRs on hold at `since_ms`: none of them is merged by the tower
+    /// itself, whatever is pushed, agreed or turns green, until they let that go (`let_go`) or press for it.
+    /// It stands over a restart. Their keys, as marked. (Said again of the same hold it changes nothing.)
+    pub fn hold_merging(&self, keys: &[String], since_ms: u64) -> Vec<String> {
+        self.hold_for(keys, since_ms, false)
+    }
+
+    /// The same for every open PR when the cards on hold couldn't be read: what isn't known counts as held.
+    pub fn holds_unknown(&self, now: u64) -> Vec<String> {
+        let new: Vec<String> = self.list().iter().filter(|p| p.held_ms.is_none()).map(Pr::key).collect();
+        self.hold_for(&new, now, true)
+    }
+
+    fn hold_for(&self, keys: &[String], since_ms: u64, unknown: bool) -> Vec<String> {
+        let mark = |pr: &mut Pr| {
+            let known = pr.held_ms.is_some() && pr.held_unknown == unknown;
+            if !pr.open() || known && pr.held_ms >= Some(since_ms) {
+                return Change::None;
+            }
+            (pr.held_ms, pr.held_unknown) = (Some(since_ms), unknown);
+            if known { Change::Quiet } else { Change::Told("update") }
+        };
+        keys.iter().filter(|k| self.change(k, mark).is_some()).cloned().collect()
+    }
+
+    /// The hold on the merge of `k` is over: the user let it go, or pressed for it, at `at_ms`. All is as it
+    /// was before it; a stop of theirs stands. (A hold since then is the newer word: it stands as well.)
+    pub fn let_go(&self, k: &str, at_ms: u64) {
+        self.change(k, |pr| {
+            if pr.held_ms.is_none_or(|at| at > at_ms) {
+                return Change::None;
+            }
+            (pr.held_ms, pr.held_unknown) = (None, false);
+            Change::Told("update")
+        });
+    }
+
     /// The user pressed for `k` again: what they stopped before is over.
     pub fn press_again(&self, k: &str) {
         self.change(k, |pr| {
@@ -1951,9 +2002,10 @@ impl Prs {
         });
     }
 
-    /// Whether the user stopped its merge. Not known any more: as if they had.
+    /// Whether the user stopped its merge, or holds it. Not known any more: as if they had.
     pub fn stopped(&self, k: &str) -> Result<(), String> {
         match self.get(k) {
+            Some(pr) if pr.held_ms.is_some() => Err(pr.held_line().unwrap_or_default()),
             Some(pr) if pr.stopped_ms.is_none() => Ok(()),
             Some(pr) if pr.stopped_behind.is_empty() => Err("you stopped the merging".into()),
             Some(pr) => Err(pr.stopped_line()),
@@ -2903,6 +2955,7 @@ fn keep_own(pr: &mut Pr, old: &Pr) {
     pr.score = old.score.clone();
     pr.auto = old.auto.clone();
     (pr.stopped_ms, pr.stopped_behind) = (old.stopped_ms, old.stopped_behind.clone());
+    (pr.held_ms, pr.held_unknown) = (old.held_ms, old.held_unknown);
     pr.validation = old.validation.clone();
     pr.impact = old.impact.clone();
     pr.described = old.described.clone();
@@ -4176,6 +4229,29 @@ remote:   https://github.com/acme/shop/pull/new/feat/titles", "2026-12-11T10:55:
         assert_eq!(load_from(&ui).len(), 1);
         std::fs::write(path_in(&ui), "{").unwrap();
         assert_eq!(load_from(&ui).keys().collect::<Vec<_>>(), ["o/app#1"]);
+    }
+
+    /// A hold is on what is open, told once however often it is said, and lifted by a newer word only.
+    #[test]
+    fn a_hold_is_on_what_is_open_until_a_newer_word() {
+        let gh = fake_gh("held-once");
+        let file = gh.with_file_name("prs.json");
+        let pr = |n: u64, state: &str| Pr { repo: "o/app".into(), number: n, state: state.into(), waiting: true, ..Default::default() };
+        std::fs::write(&file, json!({ "prs": [pr(1, "open"), pr(2, "closed")] }).to_string()).unwrap();
+        let prs = Prs::at(file.clone(), gh);
+        let told: Arc<Mutex<usize>> = Arc::default();
+        let t = told.clone();
+        prs.on_change(Box::new(move |_, _| *t.lock().unwrap() += 1));
+        let keys = ["o/app#1", "o/app#2"].map(String::from);
+        let now = |k: &str| (prs.get(k).unwrap().held_ms, prs.get(k).unwrap().held_unknown, *told.lock().unwrap());
+        assert_eq!((prs.holds_unknown(3), now(&keys[0])), (keys[..1].to_vec(), (Some(3), true, 1)));
+        assert_eq!((prs.hold_merging(&keys, 5), now(&keys[0])), (keys[..1].to_vec(), (Some(5), false, 2)), "known by now");
+        assert!(prs.hold_merging(&keys, 5).is_empty() && prs.hold_merging(&keys, 4).is_empty() && prs.holds_unknown(9).is_empty());
+        assert_eq!((prs.hold_merging(&keys, 7), now(&keys[0])), (keys[..1].to_vec(), (Some(7), false, 2)), "held once more: newer, and nobody is told");
+        prs.let_go(&keys[0], 6);
+        assert_eq!(now(&keys[0]), (Some(7), false, 2));
+        prs.let_go(&keys[0], 7);
+        assert_eq!((now(&keys[0]), now(&keys[1])), ((None, false, 3), (None, false, 3)));
     }
 
     /// A stop is the time of its first press, only for what can still be merged; and a PR the store
