@@ -5208,6 +5208,24 @@ mod tests {
         assert_eq!(crate::brain::trust_keys(trust, true), Some(vec!["down", "enter"]));
     }
 
+    /// A card's question is the session's when it was taken from its message, wherever it stood there.
+    #[test]
+    fn a_question_is_in_the_sessions_own_words_or_a_towers() {
+        let asks = "The wood is dry. Should I paint the gate, or oil it?";
+        let waits = "Please confirm how I paint the gate. The wood is dry, and both colours are here.";
+        let may = "You don't need to merge #12, but #13 waits for your yes. Its picture is in the folder.";
+        for (message, set) in [
+            (asks, text_set("t1", "gate", asks, "")),
+            (waits, wait_set("t1", "gate", waits, &waits_for_user(waits).unwrap(), "")),
+            (may, doubt_set("t1", "gate", may, &may_wait(may).unwrap(), "")),
+        ] {
+            let own = &set.tabs[0].question;
+            assert!(in_its_own_words(message, own), "{own}");
+            assert!(message == asks || last_question(message) != *own, "not its last words: {own}");
+            assert!(!in_its_own_words(message, "Paint the gate blue?"));
+        }
+    }
+
     #[test]
     fn the_users_own_words_in_an_answer_are_what_they_typed_or_said_not_what_they_picked() {
         let a = |choice: Value| Answer { tab: 0, choice, attachments: vec![] };
