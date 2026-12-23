@@ -1299,18 +1299,26 @@ fn picked(set: &QuestionSet, t: usize, r: &crate::questions::Rec) -> Option<(Vec
     Some((p.options.iter().map(|i| tab.options[*i].label.trim().to_string()).collect(), p.other))
 }
 
-/// What the tower's answers to a question send where that isn't their label
-/// (`Sends::more`): the words they type, or what they pick in its dialog. Of
+/// What the tower's answers to a question or a prompt send where that isn't
+/// their label (`Sends::more`): the words they type, or what they pick in its
+/// dialog, as a button with its own words says it (`questions::own_button`).
+/// In the order of the questions, whatever order the tower answered them in. Of
 /// each question's every answer, as the card shows them (`options_of` keeps
 /// only those all its questions have).
 fn sends_of(set: &QuestionSet) -> Vec<Sends> {
     let of = |t: usize, n: usize, r: &crate::questions::Rec| {
-        let (picks, typed) = picked(set, t, r)?;
-        let sent = picks.into_iter().chain(typed).collect::<Vec<_>>().join(" · ");
-        let more = Sends::more(if set.tabs.len() > 1 { &set.tabs[t].question } else { "" }, &r.label, sent, "")?;
-        Some(Sends { tab: Some(t), choice: Some(n), ..more })
+        let tab = set.tabs.get(t)?;
+        let answer = crate::questions::Answer { tab: t, choice: r.choice.clone(), attachments: vec![] };
+        let p = crate::questions::pick_of(&answer, tab).ok()?;
+        let says = |l: &str| crate::questions::says_there(set, tab, l).to_string();
+        let picks = p.options.iter().map(|i| says(&crate::questions::own_button(set, tab, *i).0));
+        let sent = picks.chain(p.other).collect::<Vec<_>>().join(" · ");
+        let more = Sends::more(if set.tabs.len() > 1 { &tab.question } else { "" }, &says(&r.label), sent, "")?;
+        Some(Sends { tab: Some(t), choice: Some(n), label: r.label.trim().into(), ..more })
     };
-    set.recommendations.iter().flatten().flat_map(|r| r.options.iter().enumerate().filter_map(move |(n, o)| of(r.tab, n, o))).collect()
+    let recs = set.recommendations.as_deref().unwrap_or_default();
+    let by_question = (0..set.tabs.len()).filter_map(|t| recs.iter().find(|r| r.tab == t));
+    by_question.flat_map(|r| r.options.iter().enumerate().filter_map(move |(n, o)| of(r.tab, n, o))).collect()
 }
 
 /// A question decision's title: what its dialog asks now. With several
@@ -1387,7 +1395,7 @@ pub fn asked(set: &QuestionSet) -> Option<Asked> {
         reading: set.reading,
         why: set.reason.clone(),
         options: options_of(set),
-        sends: if kind == Kind::Question { sends_of(set) } else { vec![] },
+        sends: sends_of(set),
         tabs: set.tabs.len(),
         answering: matches!(set.state.phase, Phase::Answering { .. } | Phase::Answered | Phase::Queued),
         at_ms: set.at_ms,
@@ -4116,6 +4124,10 @@ mod tests {
         ] {
             assert_eq!(d.sends_still(n, &shown), same, "{n}: {shown}");
         }
+        // In the order of the questions, whatever order the tower answered them in: an app goes by the questions.
+        let mut other = set.clone();
+        other.recommendations.as_mut().unwrap().reverse();
+        assert_eq!(card(&other), card(&set));
         // In a session's dialog: what it picks there, in the dialog's words.
         let dialog = |choice: Value| {
             let options = ["Keep the page", "Delete the page"].map(|l| questions::Opt { label: l.into(), ..Default::default() }).to_vec();
@@ -4141,6 +4153,42 @@ mod tests {
             assert_eq!(card(&set), json!([entry(0, 0, "", "Keep the page", sends)]), "{choice}");
             assert_eq!(options_of(&set)[0].picks, if sends == "Delete the page" { sends } else { "" }, "{choice}");
         }
+        // A prompt's as well: a plain yes or no behind other words. One that is more than that has its own words,
+        // whole, on the button already.
+        let prompt = |label: &str, choice: usize| {
+            let own = [("Yes", ""), ("Yes, and don't ask again", "for touch in /yard"), ("No", "")];
+            let options = own.map(|(l, d)| questions::Opt { label: l.into(), description: d.into(), ..Default::default() }).to_vec();
+            let bare = QuestionSet {
+                kind: "claude-permission".into(),
+                tabs: vec![questions::Tab { question: "Do you want to proceed?".into(), options, ..Default::default() }],
+                recommendations: None,
+                ..set.clone()
+            };
+            let recs = json!([{ "tab": 0, "options": [{ "label": "Yes", "choice": 0 }, { "label": label, "choice": choice }] }]);
+            let recs = questions::plainly(&bare, questions::parse_recs(&recs, &bare).unwrap());
+            QuestionSet { recommendations: Some(recs), ..bare }
+        };
+        for (label, choice, sends) in [("Leave the archive alone", 0, Some("Yes")), ("Clear the archive", 2, Some("No")), ("No", 2, None), ("Go on", 1, None)] {
+            let set = prompt(label, choice);
+            assert_eq!(card(&set), json!(sends.map(|s| entry(0, 1, "", label, s)).into_iter().collect::<Vec<_>>()), "{label}");
+        }
+        assert!(options_of(&prompt("Go on", 1))[1].label.contains("/yard"));
+        // The key behind an option says nothing more, nor does what stands beside the prompt. (A question's
+        // "Plan (B)" is no key.)
+        for (label, own, sends) in [
+            ("Yes, proceed", "Yes, proceed (y)", None),
+            ("Yes, proceed (y)", "Yes, proceed (y)", None),
+            ("Yes", "Yes      │   ↓ 18 more", None),
+            ("Clear the archive", "Yes, proceed (y)", Some("Yes, proceed")),
+        ] {
+            let mut set = prompt(label, 0);
+            (set.kind, set.tabs[0].options[0].label) = ("codex-exec".into(), own.into());
+            set.recommendations.as_mut().unwrap()[0].options.remove(0);
+            assert_eq!(card(&set), json!(sends.map(|s| entry(0, 0, "", label, s)).into_iter().collect::<Vec<_>>()), "{label}, {own}");
+        }
+        let mut plan = dialog(json!(0));
+        plan.tabs[0].options[0].label = "Keep the page (B)".into();
+        assert_eq!(card(&plan), json!([entry(0, 0, "", "Keep the page", "Keep the page (B)")]));
         let mut several = dialog(json!({ "options": [0, 1], "other": "and the old list" }));
         several.tabs[0].multi = true;
         assert_eq!(card(&several), json!([entry(0, 0, "", "Keep the page", "Keep the page · Delete the page · and the old list")]));

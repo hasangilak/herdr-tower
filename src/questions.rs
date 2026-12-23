@@ -4532,10 +4532,19 @@ const WITH_WORDS: &str = "tell claude what to change";
 /// What a prompt's option says, without the key behind it ("(y)", "(esc)")
 /// and without what a panel beside the prompt shows on its line.
 fn option_words(o: &Opt) -> String {
+    norm(without_key(&o.label))
+}
+
+fn without_key(label: &str) -> &str {
     let is_key = |k: &str| k.chars().count() == 1 || ["esc", "tab", "enter"].contains(&k) || k.contains('+') && !k.contains(' ');
-    let l = o.label.split('│').next().unwrap_or("").trim();
+    let l = label.split('│').next().unwrap_or("").trim();
     let key = l.strip_suffix(')').and_then(|l| l.rsplit_once('(')).filter(|(_, k)| is_key(k));
-    norm(key.map_or(l, |(l, _)| l))
+    key.map_or(l, |(l, _)| l.trim_end())
+}
+
+/// What `label`, a button's or an option's of `tab`, says: a prompt's without the key behind it.
+pub fn says_there<'a>(set: &QuestionSet, tab: &Tab, label: &'a str) -> &'a str {
+    if asks_leave(set, tab) { without_key(label) } else { label.trim() }
 }
 
 /// A plain one-time yes of a prompt: "Yes", "Yes, proceed (y)", "Yes, manually approve edits".

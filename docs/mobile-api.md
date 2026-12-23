@@ -1230,9 +1230,11 @@ way gets an answer nobody chose. So send with every tapped answer
   (`shown`, the question set's id, with `answers`).
 - `sends` with `choice`: the `text` of that answer's entry in the card's
   `sends`, as it was shown, and `""` when it had none (with several
-  questions, a list with each question's). `409 changed` when another text
-  would go in by now. The press on a PR's own button takes it too
-  (`/v1/prs/{owner}/{repo}/{number}/resolve`). Left out, only `label` is compared.
+  questions, a list with each question's, in the order of the questions).
+  `409 changed` when another text would go in by now. The press on a PR's own
+  button takes it too (`/v1/prs/{owner}/{repo}/{number}/resolve`), from the PR's
+  entry on its `merge` card. Leave it out where no card showed that entry, as in
+  the list of PRs: `""` is refused there. Left out, only `label` is compared.
 - `shown_ms`: how long the card, with these answers in these places, had
   stood still in view when the finger went **down**, by a clock that only
   goes forward. From 0 again when another card or question takes its place,
@@ -1357,9 +1359,14 @@ On a `merge` card, offer a text field under its PRs ("Ask for a change to this P
     PR. `""`: nothing. Show it under the text, as the tower's words and apart
     from it.
 
-  In a session's own dialog nothing is typed when an option is picked:
-  `text` is what is picked there, in the dialog's words, where the button
-  calls it something else. A button without an entry sends its label, word
+  In a session's own dialog, a question's or a prompt's, nothing is typed when
+  an option is picked: `text` is what is picked there, in the dialog's words,
+  where the button calls it something else. Three things can go in around a
+  text, and no entry says so: an answer that waits until its session's turn is
+  over has its question in front (`About "…": `); the user's own words
+  (`other`) on a card for a whole account take the same sentence along as its
+  options; and a word the tower has for that session, such as its rule on
+  reporting bugs, can follow the text once. A button without an entry sends its label, word
   for word (from a raised card with what it is about in front: `About "…":
   the user decided: Blue.`), or nothing: "Drop it", and the tower's own cards
   whose options say what they do. On a card for a whole account (`key` starts

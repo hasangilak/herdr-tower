@@ -1680,11 +1680,8 @@ impl Daemon {
     /// line, and whether someone was asked now (false: one is on it already).
     /// `shown`: what the card showed that button to send, when its sender says so.
     pub fn resolve_pr(&self, key: &str, shown: Option<&str>, by: &str) -> anyhow::Result<serde_json::Value> {
-        if let Some(pr) = self.prs.get(key) {
-            crate::fixes::still(&pr, shown)?;
-        }
         let hands = fixes::Real { sendq: self.sendq.clone(), gh: self.prs.gh().to_path_buf(), decisions: self.decisions.clone() };
-        let (pr, asked) = fixes::resolve(&self.prs, &hands, key, by, crate::history::now_ms())?;
+        let (pr, asked) = fixes::resolve(&self.prs, &hands, key, shown, by, crate::history::now_ms())?;
         Ok(serde_json::json!({ "pr": pr.view(), "fix": pr.fix, "line": crate::fixes::line(&pr), "asked": asked }))
     }
 
