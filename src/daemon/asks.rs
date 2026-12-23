@@ -252,7 +252,7 @@ const REPLACED: &str = "it has ended, and another session is in its place";
 
 impl Reply {
     /// An answer pressed before an update that still waits for its session: what
-    /// goes in is what its button said, as with its card (`choices::labelled`).
+    /// goes in is what it sends on its card by now (`choices::labelled`).
     /// What the user typed themselves, a tower's own answer, and one whose
     /// label was cut (its button has all of it now) go in as they are.
     fn labelled(&mut self) {
@@ -264,8 +264,8 @@ impl Reply {
         if let Some((was, now)) = pressed.filter(|(was, now)| !self.own && was.label == now.label)
             && was.choice != now.choice
         {
-            self.request = self.request.take().map(|_| now.label.clone());
-            self.text = now.label.clone();
+            self.text = now.choice["other"].as_str().unwrap_or(&now.label).to_string();
+            self.request = self.request.take().map(|_| self.text.clone());
         }
     }
 
@@ -630,11 +630,13 @@ impl SavedSet {
         SavedSet { set: s.clone(), created_ms: s.created_ms, space: s.space.clone(), coming: s.coming.clone() }
     }
 
-    /// Its answers send what their labels say (`choices::labelled`).
+    /// Its answers send what the card says (`choices::labelled`).
     fn labelled(&mut self) {
         if self.set.kind == "text" {
+            let own = questions::in_its_own_words(&self.set.reason);
             for t in self.set.recommendations.iter_mut().flatten() {
-                t.options = crate::choices::labelled(std::mem::take(&mut t.options));
+                let question = self.set.tabs.get(t.tab).map(|q| q.question.as_str()).filter(|_| !own);
+                t.options = crate::choices::labelled(std::mem::take(&mut t.options), question);
             }
         }
     }
@@ -5491,7 +5493,10 @@ pub(super) mod tests {
         ];
         let new = vec![one("Paint the gate blue…", "Paint the gate blue…"), one("Not yet", "Not yet")];
         let go = "Go ahead with what you proposed.";
+        // A tower put the question in its own words: its session never saw them.
+        let towers = "Is the gate to be blue?";
         for (what, recs, older, sends) in [
+            ("a tower's question", hidden(), true, "Is the gate to be blue? Paint the gate blue"),
             ("hidden words", hidden(), true, "Paint the gate blue"),
             ("this tower's own file", hidden(), false, "Paint the gate blue, and only if it is dry the fence as well."),
             ("cut", cut, true, "Paint both blue, and send the bill."),
@@ -5502,7 +5507,8 @@ pub(super) mod tests {
             // Its card is there again, or its session went on meanwhile and asks the same once more. A
             // tower's own scores say nothing about who wrote the answers: one may pass a question on
             // without any, and it gets its buttons then.
-            for (again, scored) in [(false, false), (false, true), (true, false)] {
+            let by_tower = what == "a tower's question";
+            for (again, scored) in [(false, false), (false, true), (true, false)].into_iter().filter(|(again, _)| !(by_tower && *again)) {
                 let what = format!("{what}, asked again: {again}, scored: {scored}");
                 let dir = tmp("labels");
                 let (questions_at, decisions_at) = (dir.0.join("questions.json"), dir.0.join("decisions.json"));
@@ -5517,6 +5523,9 @@ pub(super) mod tests {
                     set.created_ms = Some(1);
                     set.recommendations = Some(vec![questions::TabRecs { tab: 0, options: recs.clone() }]);
                     set.scores = scored.then(Default::default);
+                    if by_tower {
+                        (set.reason, set.tabs[0].question) = ("it is a matter of taste".into(), towers.into());
+                    }
                     a.upsert(set);
                 }
                 for path in [&questions_at, &decisions_at].into_iter().filter(|_| older) {
@@ -5547,7 +5556,8 @@ pub(super) mod tests {
                 let shown = d.get(&card).unwrap().options;
                 assert_eq!(shown.iter().map(|o| (o.pick, o.why.as_str())).collect::<Vec<_>>(), recs.iter().enumerate().map(|(i, r)| (i == 0, r.why.as_str())).collect::<Vec<_>>(), "{what}");
                 if older && recs != crate::choices::generic() {
-                    assert!(on_card.iter().all(|o| o[0] == o[1]), "{what}: each sends what stands on it: {on_card:?}");
+                    let says = |label: &Value| if by_tower { json!(format!("{towers} {}", label.as_str().unwrap())) } else { label.clone() };
+                    assert!(on_card.iter().all(|o| says(&o[0]) == o[1]), "{what}: each sends what stands on the card: {on_card:?}");
                 }
                 let send = |_: &str, _: &str| -> Result<Value> { panic!("it is typed") };
                 super::super::decisions::tests::answered_with(&d, &a, &card, &json!({ "choice": 0 }), &send);
@@ -5587,7 +5597,34 @@ pub(super) mod tests {
                 assert_eq!(sends[0], if older { "Paint the gate blue" } else { hidden }, "{what}: its card, if it is taken back");
             }
         }
-        // Several questions, files, the generic ones: as they were.
+        // A tower's own questions, which the session never saw: each stands in front of its answer.
+        let mut set = questions::text_set("tw-l2", "yard", "Should I keep the old gate, or take it down?", "");
+        set.reason = "it deletes or overwrites".into();
+        set.tabs = ["Take the old gate down?", "Its hinges as well"].map(|q| questions::Tab { question: q.into(), ..Default::default() }).to_vec();
+        let of = |tab, label: &str, sends: &str| questions::TabRecs { tab, options: vec![one(label, sends)] };
+        set.recommendations = Some(vec![of(0, "Yes", "Take the old gate down."), of(1, "No", "Leave the hinges.")]);
+        let mut kept = SavedSet::of(&set);
+        kept.labelled();
+        let pick = |tab: usize| questions::Answer { tab, choice: kept.set.recommendations.as_ref().unwrap()[tab].options[0].choice.clone(), ..Default::default() };
+        assert_eq!(questions::compose_reply(&kept.set, &[pick(0), pick(1)]).unwrap(), "1. Take the old gate down? Yes\n2. Its hinges as well: No");
+        set.tabs.truncate(1);
+        set.recommendations.as_mut().unwrap().truncate(1);
+        let mut r = Reply { card: Some(Box::new(SavedSet::of(&set))), request: Some("Take the old gate down.".into()), ..Reply::to(&set, "Take the old gate down.", None, &SessionStatus::Working, true, 1_000) };
+        r.labelled();
+        assert_eq!((r.text.as_str(), r.request.as_deref()), ("Take the old gate down? Yes", Some("Take the old gate down? Yes")));
+        // A label that is a whole sentence already, and a question of the session's own.
+        let sends = |reason: &str, label: &str| {
+            let mut set = set.clone();
+            set.reason = reason.into();
+            set.recommendations = Some(vec![of(0, label, "Take it down, and carry the wood to the shed.")]);
+            let mut kept = SavedSet::of(&set);
+            kept.labelled();
+            kept.set.recommendations.unwrap()[0].options[0].choice["other"].as_str().unwrap().to_string()
+        };
+        assert_eq!(sends("it deletes or overwrites", "Take the old gate down."), "Take the old gate down? Take the old gate down.");
+        assert_eq!(sends(questions::TYPED_THERE, "Take the old gate down."), "Take the old gate down.");
+        assert_eq!(sends(&format!("{}: the wood is wet", questions::WAITS), "Take it down"), "Take it down");
+        // The generic ones: as they were.
         let mut set = questions::wait_set("tw-l2", "yard", GATE, GATE_ASK, "");
         set.recommendations = Some(vec![questions::TabRecs { tab: 0, options: crate::choices::generic() }]);
         let mut r = Reply { card: Some(Box::new(SavedSet::of(&set))), ..Reply::to(&set, "Go ahead with what you proposed.", None, &SessionStatus::Working, true, 1_000) };

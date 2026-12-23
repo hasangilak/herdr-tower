@@ -2322,6 +2322,12 @@ pub fn is_wait(reason: &str) -> bool {
 /// the session's own terminal: theirs, as it is, with no note to the brain.
 pub const TYPED_THERE: &str = "asked at the end of a turn you typed in its terminal";
 
+/// The question on the card of a turn's end is in the session's own words (its `reason` says so): the brain
+/// wasn't asked. Any other may be in a tower's, and then its session never saw it.
+pub fn in_its_own_words(reason: &str) -> bool {
+    is_wait(reason) || reason == TYPED_THERE
+}
+
 /// All a turn's end said, as far as it is kept.
 fn message_of(set: &QuestionSet) -> &str {
     if set.message.is_empty() { &set.detail } else { &set.message }
