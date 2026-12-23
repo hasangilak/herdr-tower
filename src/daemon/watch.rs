@@ -150,6 +150,12 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Watches {
+    /// Nothing of the disk in it.
+    #[cfg(test)]
+    pub fn for_test() -> Watches {
+        Watches { book: Default::default(), radar: Arc::default(), sending: Arc::default(), kick: Arc::new((Mutex::new(false), Condvar::new())) }
+    }
+
     fn save(book: &Book) {
         book.save_to(&Book::path());
     }
@@ -1643,17 +1649,12 @@ mod tests {
 
     /// A radar of a test's own: what the user is shown (its state), and what is said.
     fn radar() -> (super::Radar, std::sync::mpsc::Receiver<crate::daemon::tts::Msg>) {
-        use std::sync::{Arc, Condvar, Mutex, OnceLock};
+        use std::sync::Arc;
         let (asks, decisions, _) = crate::daemon::asks::tests::deciding(|| crate::tell::Level::Decisions);
         let shared = crate::daemon::state::Shared::new(crate::daemon::state::State::new("ptt", "test", "test"));
         let mute = crate::config::state_dir().join("no-mute-here");
         let (mouth, said) = crate::daemon::tts::Mouth::for_test(Arc::new(crate::daemon::lan::hub::Hub::default()), mute);
-        let watches = super::Watches {
-            book: Arc::new(Mutex::new(super::Book::default())),
-            radar: Arc::new(OnceLock::new()),
-            sending: Arc::default(),
-            kick: Arc::new((Mutex::new(false), Condvar::new())),
-        };
+        let watches = super::Watches::for_test();
         (super::Radar { shared, mouth, alerts: Default::default(), watches, asks, decisions, seen: Arc::default(), waiting: Arc::default(), written: Arc::default(), prompts: Arc::default() }, said)
     }
 

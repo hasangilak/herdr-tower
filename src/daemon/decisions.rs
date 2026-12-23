@@ -1046,12 +1046,12 @@ fn rule_view(d: &Decision, answer: &str) -> Value {
     json!({ "can": text.is_some(), "text": text })
 }
 
-/// Where an answer went that the queue took (`Carry::send`'s word).
 /// What whoever looks into an update reads: its card, and what the user wrote on it, which may say more than yes.
 fn to_look_into(d: &Decision, body: &Value, label: &str) -> String {
     if body["choice"].is_u64() { d.read().to_string() } else { format!("{}\n\nThe user, on its card: {label}", d.read()) }
 }
 
+/// Where an answer went that the queue took (`Carry::send`'s word).
 fn queued_to(sent: &Value) -> Option<decisions::Via> {
     let s = |k: &str| sent[k].as_str().unwrap_or("").to_string();
     Some(decisions::Via { session: s("session"), name: s("name"), question: None, queue: Some(sent["queue_id"].as_u64().filter(|n| *n > 0)?) })
@@ -1253,7 +1253,7 @@ impl Decisions {
             }
             Act::Requeue { task, text } => {
                 // In the user's words: the queue takes the same instruction again for a retry of its own.
-                let words = if text.is_empty() { "The user says: try it once more.".to_string() } else { format!("The user says: {text}") };
+                let words = if text.is_empty() { decisions::ONCE_MORE.to_string() } else { format!("{}{text}", decisions::THEY_SAY) };
                 let r = (with.agenda)(&crate::agenda::Cmd { action: "requeue".into(), target: task.clone(), text: words, card: id.into(), asked_ms: d.asked_ms(), ..Default::default() });
                 if !r.ok {
                     return Err(Refused::Failed(r.error.unwrap_or_default()));

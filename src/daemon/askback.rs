@@ -477,7 +477,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// It can't be read: the card stays open. The tower can't be reached: the card says so.
     /// The four ways to answer a question's words with `words`: on its card, on the question's own
     /// page on the phone, in a window that knows no card of it, and by a command. What each names,
     /// what it sends, and whose the answer is.
@@ -605,6 +604,7 @@ pub(crate) mod tests {
         }
     }
 
+    /// It can't be read: the card stays open. The tower can't be reached: the card says so.
     #[test]
     fn in_doubt_the_card_stays_open_and_nothing_is_lost() {
         let r = rig();

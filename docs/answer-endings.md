@@ -115,6 +115,8 @@ at each moment, and what a stop of the tower right there does:
 | G6 | Two cards of one session are answered in the same words within ten minutes ("go on", or "try again" on two tasks that failed) | It gets both. So does a card that asks again after its answer went in and gets the same one. The same words twice on a card that asked once (a double click, a phone that sends twice, or the tower was killed before it could close the card) are one | `the_same_words_on_another_card_are_another_answer` |
 | G7 | A session, or a tower, wants it out of the queue, or sent to another session. (A terminal the tower knows nobody in counts as one: it may not have looked yet) | Refused while it goes in by itself: it is told how the user takes it back. With one that is parked it can do either, as it was told of it (G2) | `no_session_takes_the_users_answer_out_of_the_queue`, `a_terminal_nobody_knows_may_have_a_session_in_it` |
 | G8 | The user undoes a session or a space that the tower opened | What waits for that session goes with it, an answer of theirs too. On purpose: they ended it | |
+| G9 | It is parked (G2), and the user gives it again on its card, in the same words | It is sent again in its own place, behind what already waits for that session, and starts anew. When it had arrived late after the card asked again, it is that answer, and isn't typed once more | `a_parked_answer_given_again_goes_in` |
+| G10 | Its task is dropped, or closed with its request, while it waits ("try again, but …") | It isn't sent, and a note says so, with their words and a line in the record. Whoever dropped the task reads it too. Not when the user dropped it on its card, or undid the session (G8) | `the_users_words_that_go_with_a_dropped_task_are_said` |
 
 ## The list this table is held against
 
@@ -188,7 +190,9 @@ Undo. The window stopped in that time has sent nothing: A4.
 | `cancel_by`, `retarget` | Somebody takes it out, or sends it elsewhere | G7 |
 | `cancel`, for `take_back_with` in `src/daemon/decisions.rs` | Undo of a card's answer | The card is open again, with the words |
 | `cancel`, for `forget` in `src/daemon/acts.rs` (Undo of a session or space the tower opened) | All that waits for that session goes with it | G8 |
-| Agendas, merges, fixes | They take out only what they put in | |
+| `add_as`, on a parked one | Given again on its card | G9 |
+| `cancel`, for `done` in `src/daemon/agendas.rs` | A task is dropped, or closed with its request | G10 |
+| Merges, fixes | They take out only what they put in | |
 | **What an answer does** (`src/daemon/decisions.rs`, `answer_with`) | | |
 | To a session, to several, to nobody | | G1, G4, G5 |
 | "Try again" on a task that failed | The words go through the queue, as that card's | G6 |

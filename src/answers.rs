@@ -12,7 +12,8 @@ pub const POLICIES: [&str; 3] = ["normal", "keep-moving", "ask-everything"];
 
 /// Answers a question set (`target`: its id, or a session's address) with
 /// `answers` (`[{tab, choice, attachments?}]`); `submit` sends them (else
-/// they are only filled in). The set as it is now. Pressed in a window: the
+/// they are only filled in). What became of it: the set, or its card's reply
+/// (`reading`: its words are read first). Pressed in a window: the
 /// user's (`answer_as` for a command).
 pub fn answer(target: &str, answers: Value, submit: bool) -> Result<Value> {
     answer_as(target, answers, submit, Some(crate::peers::PRESSED.into()), "")

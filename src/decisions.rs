@@ -538,6 +538,10 @@ impl Nobodys {
     }
 }
 
+/// How the user's answer to a failed task's card goes to its session: their words, or a plain "Try again".
+pub const THEY_SAY: &str = "The user says: ";
+pub const ONCE_MORE: &str = "The user says: try it once more.";
+
 /// Words of the user's that nobody got and somebody is still to hear of: kept
 /// until that is said, so a stop in between loses none (`Decisions::change`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -550,6 +554,9 @@ pub struct Owed {
     /// They answer a card that names no session: a tower is to act on them.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub to_a_tower: bool,
+    /// A button they pressed, not words they typed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pressed: bool,
     /// This run is saying it.
     #[serde(skip)]
     pub saying: bool,
@@ -2665,6 +2672,13 @@ impl Book {
     /// No session is there for the answer `said` to `id`: a tower is to act on it.
     pub fn reached_nobody(&mut self, id: &str, said: &str, now: u64) {
         self.owed.push(Owed { card: id.to_string(), of: Nobodys { words: said.trim().to_string(), at_ms: now, ..Default::default() }, to_a_tower: true, ..Default::default() });
+    }
+
+    /// The user's answer to `id` waited in the queue as `sent`, and its task was dropped: they hear that it isn't sent.
+    pub fn dropped(&mut self, id: &str, sent: &str, now: u64) {
+        let pressed = sent == ONCE_MORE;
+        let words = if pressed { "Try again" } else { sent.strip_prefix(THEY_SAY).unwrap_or(sent) };
+        self.owed.push(Owed { card: id.to_string(), of: Nobodys { words: words.into(), at_ms: now, ..Default::default() }, why: "its task was dropped before it was sent".into(), pressed, ..Default::default() });
     }
 
     /// What is to be said now of words nobody got, each with its card. (To a

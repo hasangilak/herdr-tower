@@ -2235,7 +2235,7 @@ mod tests {
         assert_eq!((f.to.as_str(), s.told()), ("t7", 2));
         assert!(!p.base.is_empty() && f.base == p.base, "the branch its request names");
         // The one that is there now has it itself: a command says so, its transcript has the `gh pr create`
-        // (looked at every minute), or its turn ends on it.
+        // (looked at once as the tower starts), or its turn ends on it.
         let two = || crate::prs::Claimant { address: "t5".into(), name: "shop-two".into(), space: Some("menu".into()), created: Some(vec![("acme/shop".into(), 12)]), ..Default::default() };
         let track = |s: &Shop, space: Option<&str>| s.prs.track("acme/shop", 12, "t5", "shop-two", space).unwrap().1;
         type Way<'a> = &'a dyn Fn(&Shop);
