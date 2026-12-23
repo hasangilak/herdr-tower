@@ -218,6 +218,77 @@ sees no turn start on it and the session's transcript doesn't have it, it is
 typed once more; when the session takes neither, the card comes back
 (`until_in`).
 
+The turn Herdr saw may have been about something else, so the user's own
+answer is looked for in the transcript as well (`src/daemon/asks/landed.rs`),
+behind where that ended before the first key. Until it is there, nothing that hangs on it is done: its words are no request
+in that session yet, and no card beside it closes. When it still isn't there
+after 8 seconds:
+
+- its card is open again and says "Your answer didn't reach the session: …",
+  with that answer among its choices, and the user is told once. It isn't
+  typed again by itself. For another minute it may still turn up; the card
+  then closes with it. However long after that the user answers the card
+  again, the first answer is looked for once more (below). It closes as well
+  when the user gives the same answer in the session's own terminal;
+- no card comes back when the whole answer stands at the end of a longer
+  message: it went in behind something that stood in the input box already
+  (half a line, a stray key), and counts as in. The record says so. (One
+  word that only ends another one, or a number, isn't it: "1" in "#31". Right
+  behind half a word it can't be told from that, so the user hears of it);
+- none comes back either when its question is over for another reason: the
+  user typed there themselves, the session asks something else by now, or it
+  has ended. No card says so then, so the user has their words back in a note
+  ("Your reply to … didn't go in: …"), once, and the record has a line. The
+  words of another answer they gave meanwhile stand in it as well. The same
+  holds for an answer that waited for the turn's end and couldn't be typed
+  then. A line counts as typed by the user only when that is sure.
+  With a doubt their card comes back: a line that still waits in the
+  session's queue, one that waited there since before the answer, or one
+  from before the tower last started;
+- nobody can tell for Codex, another machine, a `/command`, a text Claude
+  Code writes down in other words, or a session that writes another
+  transcript by now (`/clear`, a move to another account). The answer counts
+  as in, and the record has a line that says so.
+
+One look that fails (Herdr doesn't answer) decides nothing: the next one
+does, and only when none of them worked can nobody tell. An answer that was
+typed and that the session didn't take is a lost answer like any other.
+
+One answer to a question goes in at a time. While the first is being typed
+and looked for, also right after a restart, a second one isn't typed. The
+same words count as answered; when the first then fails before anything was
+typed, the card says so, as whoever sent the second reads no error. Other
+words are refused as `changed` ("Not sent: your first answer is still on its
+way into …") and are among the card's choices in the moment it is open again,
+as soon as it is known what became of the first. After three minutes the
+first one holds nothing up any more. (`changed` comes only while the first is
+being typed, or after a restart. While it is looked for, the card is answered:
+another answer is refused as `answered`, and its words aren't kept.)
+
+A question the user's answer to went in is theirs, also while its card is open
+again: the word of a tower that was asked first isn't typed over it and
+doesn't close it, a restart leaves the card open while its session works, and
+it is on hold no longer. (One whose answer they took back is as it was.)
+
+The user answers a card that came back, and the first answer is there after
+all. The same answer: nothing is typed, the card closes, and it is an answer
+like any other. Another one: nothing is typed either. The card stays open,
+says "Your first answer reached … after all: …" and has the new answer among
+its choices; the answer itself is refused as `changed`, with a sentence that
+begins with "Not sent". Two seconds after that, their next answer is typed: it
+is their word, now that they know. That holds over a restart, and nothing but
+their answer, a dismissal, or the question being over closes that card. When
+nobody can tell whether the first is there, the second is typed.
+
+A dialog is answered with keys, so the result of its call tells. One that
+still stands there after 8 seconds without a result is open again; one that is
+gone and has none yet (its command runs) is left alone. While Herdr says
+nothing, neither is known: the next look decides, and after a minute without
+one the card is open again and says just that. All of this is kept in
+`questions.json` from before the first key, and looked at again after a
+restart. An answer the tower gave itself isn't looked for: that one is the
+tower's to notice.
+
 When the user replies in the session's own terminal instead (its
 `UserPromptSubmit` hook brings the words, and the tower didn't type them),
 the set closes as answered with those words, and a reply the tower held for

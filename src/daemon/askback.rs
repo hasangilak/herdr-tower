@@ -97,8 +97,11 @@ pub fn first(d: &Decisions, id: &str, body: &Value, submit: bool, reads: Reads, 
             eprintln!("[decisions] {id2}: the user asks something back on it");
             return hand_on(&me, &card, at, &then.ask);
         }
+        let line = card.again.clone();
         match (then.answer)() {
             Ok(_) | Err(Refused::Closed { .. } | Refused::Unknown(_)) => {}
+            // (What refused it says so on the card itself, with their words as one of its answers: `asks::FirstThere`.)
+            Err(Refused::Changed(_)) if me.get(&id2).is_some_and(|c| c.again != line) => {}
             // Its sender was told that it is being read: the card says that it didn't go in.
             Err(e) => {
                 let why = format!("Your answer \"{}\" didn't go in ({e}). Tried", crate::gist::cut_at_word(&words2, 160));

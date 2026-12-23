@@ -100,6 +100,8 @@ pub fn run() -> Result<()> {
         anyhow::bail!("the tower's voice is already running ({})", sock.display());
     }
     let _ = std::fs::remove_file(&sock);
+    // From here on it knows what it typed itself.
+    typed::remembers_since();
 
     let model_name = cfg.whisper_model.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let shared = Shared::new(State::new(&cfg.mode, &cfg.voice, &model_name));
@@ -519,6 +521,10 @@ impl Daemon {
             typed::Order::Same => {}
         }
         if whose != typed::Whose::User {
+            // The words of an answer that never arrived, its card open again: the user gives it there themselves (or it came late).
+            if self.asks.said_there(&whose, &ev.terminal, &ev.text, crate::hc::turn(t), ev.at_ms) {
+                return;
+            }
             eprintln!("[terminal] {}: a prompt from {whose:?}, not the user's", ev.terminal);
             self.asks.typed_by_tower(&ev.terminal, crate::hc::turn(t));
             return;
