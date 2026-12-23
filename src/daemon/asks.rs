@@ -1221,6 +1221,12 @@ impl Asks {
         crate::config::state_dir().join("questions.json")
     }
 
+    /// `path`, for the daemon's start: a file it can't read is put aside before the first look at it.
+    pub fn path_at_start() -> std::path::PathBuf {
+        crate::kept::or_aside::<Saved>(&Self::path(), "the questions that were open and your answers that waited");
+        Self::path()
+    }
+
     /// Tells no brain anything (tests outside this file: nothing reaches a real session).
     #[cfg(test)]
     pub fn telling_no_brain(mut self) -> Asks {

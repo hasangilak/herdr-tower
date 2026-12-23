@@ -112,7 +112,7 @@ pub fn run() -> Result<()> {
     let hub = std::sync::Arc::new(lan::hub::Hub::default());
     // What only the user can decide, one decision each, as the last run left them.
     let decisions = decisions::Decisions::open(shared.clone());
-    let asks = asks::Asks::new(shared.clone(), hub.clone(), &cfg.question_policy).stored_at(asks::Asks::path()).with_decisions(decisions.clone());
+    let asks = asks::Asks::new(shared.clone(), hub.clone(), &cfg.question_policy).stored_at(asks::Asks::path_at_start()).with_decisions(decisions.clone());
     // (Before any card closes: an answer that is noted there as going in isn't its card's to give back.)
     decisions.noted_there(&asks.noted());
     if !voiceless {
@@ -369,6 +369,10 @@ pub fn run() -> Result<()> {
     // A space's goal follows the user's requests there.
     goals::start();
     agendas.start(agendas::Ctx { sendq: sendq.clone(), watches: watches.clone(), asks: asks.clone(), shared: shared.clone(), decisions: decisions.clone() });
+    // (All that is read at the start only is read by now.)
+    for line in crate::kept::put_aside() {
+        watches.raise("", &line);
+    }
     // Claude sessions in one space are told who the others are, as they join.
     let introducer = introduce::Introducer::new(sendq.clone());
     introducer.start();

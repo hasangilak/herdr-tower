@@ -1015,7 +1015,9 @@ impl Book {
 
 impl SendQueue {
     pub fn open() -> SendQueue {
-        Self::at(config::state_dir().join("queue.json"))
+        let path = config::state_dir().join("queue.json");
+        crate::kept::or_aside::<Book>(&path, "the instructions that waited for their sessions");
+        Self::at(path)
     }
 
     pub(super) fn at(path: PathBuf) -> SendQueue {

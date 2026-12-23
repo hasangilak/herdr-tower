@@ -2186,6 +2186,13 @@ known** (`src/kept.rs`), and that is never taken for empty:
   tower merges none of them by itself until they press. (Those opened since
   are as any.)
 
+Four files are read once, as the tower starts: the cards
+(`decisions.json`), the questions with the answers that wait
+(`questions.json`), the queue (`queue.json`) and the tasks it follows
+(`agendas.json`). There is nothing to wait for with them: one that can't be
+read for half a second is put aside whole, beside its place, before the
+tower begins without it, and the user hears which one, why, and where it is.
+
 A write that fails (a full disk) is tried again until it is kept, and
 nothing of a failed try stays on the disk.
 

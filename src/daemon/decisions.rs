@@ -126,10 +126,20 @@ impl Decisions {
 
     /// The daemon's: `decisions.json` in the state folder, as the last run left it.
     pub fn open(shared: Shared) -> Decisions {
-        let mut d = Decisions::at(shared, Self::path());
+        let mut d = Decisions::or_aside(shared, Self::path());
         d.muted = Arc::new(|| crate::spaces::load().mute.into_iter().collect());
         d.judge = Some(judge_merged);
         d.refresh();
+        d
+    }
+
+    /// `at`, with a file that can't be read put aside whole. The new one says so at once: what was on hold isn't known.
+    fn or_aside(shared: Shared, path: PathBuf) -> Decisions {
+        let lost = crate::kept::or_aside::<Book>(&path, "the cards that were open");
+        let d = Decisions::at(shared, path);
+        if lost {
+            d.change(|b, _| b.holds_lost = true);
+        }
         d
     }
 
@@ -2704,6 +2714,16 @@ pub(super) mod tests {
             }
             let d = Decisions::at(shared(), path.clone());
             assert_eq!(d.holds_lost(), text.is_some(), "{what}");
+            // As the daemon opens it: put aside, and the one after it knows as well.
+            let other = dir.join(format!("{what}, aside.json"));
+            match text {
+                Some("") => std::fs::create_dir(&other).unwrap(),
+                Some(t) => std::fs::write(&other, t).unwrap(),
+                None => {}
+            }
+            for _ in 0..2 {
+                assert_eq!(Decisions::or_aside(shared(), other.clone()).holds_lost(), text.is_some(), "{what}");
+            }
             if what == "cut off" {
                 // Something else is written before the PRs are marked, and it stops there.
                 d.raise(raise("Shop", "t1", "Ship the release?"));

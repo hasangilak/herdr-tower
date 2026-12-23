@@ -134,6 +134,7 @@ fn now_ms() -> u64 {
 
 impl Agendas {
     pub fn open() -> Agendas {
+        crate::kept::or_aside::<Ledger>(&agenda::path(), "the tasks it follows for you");
         Self::at(agenda::path())
     }
 

@@ -13,6 +13,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// Why a file isn't known, in words for a person: "permission denied".
@@ -65,6 +66,31 @@ pub fn aside(path: &Path, folder: &Path) -> std::io::Result<PathBuf> {
     };
     std::fs::rename(path, &to)?;
     Ok(to)
+}
+
+/// What the user is still to hear of files put aside at this start (`or_aside`).
+static ASIDE: Mutex<Vec<String>> = Mutex::new(vec![]);
+
+/// For a file that is read once, as the tower starts, and written over from
+/// then on: it is tried for a moment, and one that isn't known even then is
+/// put aside whole, beside itself, before anything begins without it. The
+/// user hears of it (`put_aside`). `held`: what was in it, in their words.
+/// Whether it was so.
+pub fn or_aside<T: DeserializeOwned + Default>(path: &Path, held: &str) -> bool {
+    let Err(why) = read_patiently::<T>(path) else { return false };
+    let kept = match aside(path, path.parent().unwrap_or(Path::new("."))) {
+        Ok(to) => format!("Nothing of it is deleted: it is kept as {}.", to.display()),
+        Err(e) => format!("It couldn't be put aside either ({}): {}.", said(&e), path.display()),
+    };
+    let line = format!("The tower couldn't read {held} as it started ({why}), so it goes on without them. {kept}");
+    eprintln!("[tower] {line}");
+    ASIDE.lock().unwrap_or_else(|e| e.into_inner()).push(line);
+    true
+}
+
+/// The lines of `or_aside` nobody has said yet, once.
+pub fn put_aside() -> Vec<String> {
+    std::mem::take(&mut *ASIDE.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 fn said(e: &std::io::Error) -> String {
@@ -140,6 +166,29 @@ pub(crate) mod tests {
             assert!(e.starts_with(why), "{e}");
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A file that is read once, at the start: whatever is wrong with it, it is whole beside its place, nothing is
+    /// left there to be written over, and the user hears of it. One that reads, or isn't there, is left alone.
+    #[test]
+    fn a_file_that_is_read_at_the_start_only_is_put_aside_and_told() {
+        for how in WAYS {
+            let d = folder(&format!("start-{}", how.replace(' ', "-")));
+            let p = d.join("book.json");
+            or_aside::<Book>(&p, "the words");
+            std::fs::write(&p, r#"{"words": ["wait"]}"#).unwrap();
+            or_aside::<Book>(&p, "the words");
+            assert!(p.exists() && std::fs::read_dir(&d).unwrap().count() == 1, "{how}");
+            let was = spoil(&p, how);
+            or_aside::<Book>(&p, "the words");
+            assert!(!p.exists(), "{how}");
+            let kept = std::fs::read_dir(&d).unwrap().next().unwrap().unwrap().path();
+            assert_eq!(held(&kept), was, "{how}");
+            let told: Vec<String> = ASIDE.lock().unwrap().iter().filter(|l| l.contains(&*d.to_string_lossy())).cloned().collect();
+            assert_eq!(told.len(), 1, "{how}: {told:?}");
+            assert!(told[0].starts_with("The tower couldn't read the words as it started (") && told[0].ends_with(&format!("it is kept as {}.", kept.display())), "{told:?}");
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 
     #[test]
