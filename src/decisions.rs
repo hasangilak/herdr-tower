@@ -545,6 +545,16 @@ pub struct Owed {
     /// This run is saying it.
     #[serde(skip)]
     pub saying: bool,
+    /// Somebody began to say it: when it is said at a start, for the second time perhaps.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub begun: bool,
+}
+
+/// How a card was before the user answered it otherwise (`Book::answers_else`).
+pub struct Before {
+    else_ms: Option<u64>,
+    /// What was being read: when each was typed.
+    read: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -2227,9 +2237,15 @@ impl Book {
             }
             let mut d = self.closed.remove(i);
             (d.closed_ms, d.left) = (None, None);
-            // (Nobody has those, and they were given back: `unheard`.)
-            d.asked_back.retain(|a| !a.with_nobody());
-            d.nobodys.clear();
+            // (What nobody had was given back as it closed, but for what this answer took the place
+            // of: it is back with it, as this one isn't in. No tower was asked those meanwhile.)
+            let since = d.else_ms.take();
+            let given = |at_ms: u64| since.is_none_or(|t| at_ms > t);
+            d.asked_back.retain(|a| !(a.with_nobody() && given(a.at_ms)));
+            d.nobodys.retain(|n| !n.going && !given(n.at_ms));
+            for a in d.asked_back.iter_mut().filter(|a| a.with_nobody() && a.unreached.is_empty()) {
+                (a.unreached, a.unreached_ms) = ("you answered it meanwhile".into(), Some(a.at_ms + 1));
+            }
             d.sessions = who.to_vec();
             d.told = true;
             self.open.push(d);
@@ -2446,17 +2462,31 @@ impl Book {
     }
 
     /// The user answers `id` otherwise now: what they typed on it before is
-    /// over (not on a merge card). What it was before, for `answers_not_else`.
-    pub fn answers_else(&mut self, id: &str, now: u64) -> Option<u64> {
+    /// over, and what of it is still being read is read no longer (not on a
+    /// merge card). How it was, for `answers_not_else`.
+    pub fn answers_else(&mut self, id: &str, now: u64) -> Option<Before> {
         let d = self.open.iter_mut().find(|d| d.id == id && d.kind != Kind::Merge)?;
         let last = d.asked_back.iter().map(|a| a.at_ms).chain(d.nobodys.iter().map(|n| n.at_ms)).max().unwrap_or(0);
-        d.else_ms.replace(now.max(last))
+        let (read, asked): (Vec<AskedBack>, Vec<AskedBack>) = std::mem::take(&mut d.asked_back).into_iter().partition(|a| a.reading);
+        d.asked_back = asked;
+        let before = Before { else_ms: d.else_ms.replace(now.max(last)), read: read.iter().map(|a| a.at_ms).collect() };
+        if !read.is_empty() {
+            d.state = State::Open;
+        }
+        d.nobodys.extend(read.into_iter().map(|a| Nobodys { words: a.words, files: a.files, at_ms: a.at_ms, ..Default::default() }));
+        Some(before)
     }
 
-    /// That answer was refused: `id` is as it was.
-    pub fn answers_not_else(&mut self, id: &str, was: Option<u64>) {
-        if let Some(d) = self.open.iter_mut().find(|d| d.id == id && d.kind != Kind::Merge) {
-            d.else_ms = was;
+    /// That answer was refused: what they typed before counts again. Nobody
+    /// reads on what was being read, so the user has it back; all of it, when
+    /// the card is over by now.
+    pub fn answers_not_else(&mut self, id: &str, before: Before) {
+        let Some(d) = self.open.iter_mut().chain(self.closed.iter_mut().rev()).find(|d| d.id == id) else { return };
+        d.else_ms = before.else_ms;
+        if d.closed_ms.is_none() {
+            before.read.iter().for_each(|at| self.give_back(id, *at, "you gave another answer meanwhile, and that one couldn't go in either (its card is still open)"));
+        } else if d.state != State::Dismissed {
+            self.owed.extend(d.unheard().into_iter().map(|of| Owed { card: id.to_string(), of, why: OVER.into(), ..Default::default() }));
         }
     }
 
@@ -2505,7 +2535,7 @@ impl Book {
             }
             let card = self.find(&o.card).cloned().unwrap_or_else(|| Decision { id: o.card.clone(), title: o.card.clone(), ..Default::default() });
             all.push((card, o.clone()));
-            self.owed[i].saying = true;
+            (self.owed[i].saying, self.owed[i].begun) = (true, true);
         }
         all
     }

@@ -72,14 +72,7 @@ fn card(d: &Decision) -> String {
 /// answered so anyway; it is carried out (or refused) as ever.
 pub fn first(d: &Decisions, id: &str, body: &Value, submit: bool, reads: Reads, then: Then) -> Option<Value> {
     let it = d.get(id).filter(|it| it.closed_ms.is_none() && crate::decisions::act(it, body, submit).is_ok())?;
-    let Some(words) = asked_back::words(body).filter(|w| on_a_card(body) && asked_back::may_ask(w)) else {
-        // It takes the place of words still being read. (On a merge card each says something of its
-        // own. And a tower's answer isn't theirs: those come back to them when the card is over.)
-        if on_a_card(body) && it.kind != Kind::Merge {
-            d.change(|b, _| b.stop_reading(id));
-        }
-        return None;
-    };
+    let words = asked_back::words(body).filter(|w| on_a_card(body) && asked_back::may_ask(w))?;
     let at = d.change(|b, now| b.read_words(id, &words, &asked_back::files(body), now))?;
     let (me, id2, words2, merge) = (d.clone(), id.to_string(), words, it.kind == Kind::Merge);
     let work = move || {
@@ -126,15 +119,22 @@ pub fn first(d: &Decisions, id: &str, body: &Value, submit: bool, reads: Reads, 
     Some(json!({ "ok": true, "id": id, "state": state, "reading": true }))
 }
 
-/// Carries out an answer that wasn't read first (`answer`). The user's own
-/// takes the place of what they typed on the card before and nobody has;
-/// refused, it takes nobody's.
-pub fn instead<T>(d: &Decisions, id: &str, body: &Value, answer: impl FnOnce() -> Result<T, Refused>) -> Result<T, Refused> {
-    if !on_a_card(body) {
+/// Carries out an answer that isn't read first (`answer`). The user's own
+/// takes the place of what they typed on the card before and nobody has, also
+/// of words still being read; refused, it takes nobody's. (On a merge card
+/// each says something of its own. And a tower's answer isn't theirs: what
+/// they typed comes back to them when the card is over.)
+pub fn instead<T>(d: &Decisions, id: &str, body: &Value, submit: bool, answer: impl FnOnce() -> Result<T, Refused>) -> Result<T, Refused> {
+    let can = |it: Decision| it.closed_ms.is_none() && crate::decisions::act(&it, body, submit).is_ok();
+    if !on_a_card(body) || !d.get(id).is_some_and(can) {
         return answer();
     }
-    let was = d.change(|b, now| b.answers_else(id, now));
-    answer().inspect_err(|_| d.change(|b, _| b.answers_not_else(id, was)))
+    let before = d.change(|b, now| b.answers_else(id, now));
+    answer().inspect_err(|_| {
+        if let Some(before) = before {
+            d.change(|b, _| b.answers_not_else(id, before));
+        }
+    })
 }
 
 /// Asks the tower of the card's space what was typed on `card` at `at`. If it can't be reached, the card says so.
@@ -305,7 +305,7 @@ pub(crate) mod tests {
                 notes.lock().unwrap().push(format!("{}: {note}", space.unwrap_or("-")));
                 Ok(())
             });
-            first(&self.d, id, &body, true, self.reads.clone(), Then { answer: Box::new(now.clone()), ask }).map_or_else(|| instead(&self.d, id, &body, now), Ok)
+            first(&self.d, id, &body, true, self.reads.clone(), Then { answer: Box::new(now.clone()), ask }).map_or_else(|| instead(&self.d, id, &body, true, now), Ok)
         }
 
         fn state(&self, id: &str) -> State {
@@ -695,8 +695,10 @@ pub(crate) mod tests {
         assert!(r.decide(&id, json!({ "choice": 9, "by": "mac" })).is_err());
         assert!(r.d.get(&id).unwrap().asked_back[0].reading);
         let then = Then { answer: Box::new(|| panic!("nothing to read")), ask: Box::new(|_, _| panic!("nothing asked")) };
-        assert!(first(&r.d, &id, &json!({ "choice": 0 }), true, r.reads.clone(), then).is_none());
-        assert!(r.d.get(&id).unwrap().asked_back.is_empty());
+        let body = json!({ "choice": 0 });
+        assert!(first(&r.d, &id, &body, true, r.reads.clone(), then).is_none());
+        let on_its_way = || Ok(assert!(r.d.get(&id).unwrap().asked_back.is_empty()));
+        assert!(instead(&r.d, &id, &body, true, on_its_way).is_ok() && r.state(&id) == State::Open);
         r.says.send(Ok(false)).unwrap();
         until(|| Arc::strong_count(&r.reads) == 1);
         assert!(log(&r.notes).is_empty() && r.d.get(&id).unwrap().again.is_none());
@@ -1302,7 +1304,7 @@ pub(crate) mod tests {
     /// their words. Other words are theirs again.
     #[test]
     fn the_same_words_in_the_terminal_of_a_raised_card_are_not_given_back() {
-        for (typed, back) in [(WORDS, 0), ("Leave it for now.", 1)] {
+        for (typed, back) in [(WORDS, 0), ("Count the oars first.", 1)] {
             let r = rig();
             let id = r.raise();
             r.said.lock().unwrap().clear();
@@ -1416,6 +1418,90 @@ pub(crate) mod tests {
             }
             std::fs::remove_file(&path).unwrap();
             assert!(matches!(&told[..], [one] if one.contains(WORDS)), "to a tower {to_a_tower}: {told:?}");
+        }
+    }
+
+    /// It stops as a tower is told: the next start tells one again, and says that it may know.
+    #[test]
+    fn what_a_tower_was_told_at_a_stop_is_told_again_as_such() {
+        let path = std::env::temp_dir().join(format!("tower-owed-again-{}.json", std::process::id()));
+        let (d, said) = next_run(&path);
+        hears(&d, &said);
+        let id = d.raise(Raise { detail: String::new(), space: Some("Shop".into()), who: None, why: "design".into(), text: "Shall the boats go first?".into(), options: vec![], by_tower: true }).0.id;
+        let kept: Log = Arc::default();
+        let (k, p) = (kept.clone(), path.clone());
+        d.on_nobody(move |_, _, note| {
+            k.lock().unwrap().extend([std::fs::read_to_string(&p).unwrap(), note.to_string()]);
+            Ok(())
+        });
+        d.change(|b, now| b.reached_nobody(&id, WORDS, now));
+        until(|| lock_owed(&d) == 0);
+        std::fs::write(&path, &log(&kept)[0]).unwrap();
+        let (after, said) = next_run(&path);
+        hears(&after, &said);
+        let notes: Log = Arc::default();
+        let n = notes.clone();
+        after.on_nobody(move |_, _, note| {
+            n.lock().unwrap().push(note.to_string());
+            Ok(())
+        });
+        until(|| lock_owed(&after) == 0);
+        std::fs::remove_file(&path).unwrap();
+        let first = log(&kept)[1].clone();
+        assert!(first.contains("yours to act on") && !first.contains("already, leave it"), "{first}");
+        assert!(matches!(&log(&notes)[..], [one] if one.starts_with(&first) && one.contains("already, leave it")), "{:?}", log(&notes));
+    }
+
+    /// Another answer of theirs stops the reading, and is refused: what was read is theirs again,
+    /// once. One that can't be carried out at all leaves the reading alone.
+    #[test]
+    fn words_that_another_answer_stopped_come_back_when_that_is_refused() {
+        for (then, back) in [("refused", 1), ("over", 1), ("dismissed", 0), ("no such option", 0), ("in", 0)] {
+            let r = rig();
+            let raise = Raise { detail: String::new(), space: Some("Shop".into()), who: Some(Who::new("t5", "shop app")), why: "design".into(), text: "Shall I put it online?".into(), options: vec![Opt { label: "Yes".into(), ..Default::default() }], by_tower: false };
+            let id = r.d.raise(raise).0.id;
+            r.said.lock().unwrap().clear();
+            r.decide(&id, json!({ "other": WORDS, "by": "mac" })).unwrap();
+            let body = json!({ "choice": if then == "no such option" { 7 } else { 0 }, "by": "mac" });
+            let done = instead(&r.d, &id, &body, true, || {
+                let close = |state| r.d.change(|b, now| b.close(&id, state, now)).map(|_| Refused::Closed { id: id.clone(), state });
+                match then {
+                    "in" => return Ok(drop(r.d.answered(&id, "Yes"))),
+                    "over" => Err(close(State::Stopped).unwrap()),
+                    "dismissed" => Err(close(State::Dismissed).unwrap()),
+                    _ => Err(Refused::Failed("no such session".into())),
+                }
+            });
+            assert_eq!(done.is_ok(), then == "in", "{then}");
+            assert_eq!((whole_in(&r, WORDS), r.d.get(&id).unwrap().being_read().is_some()), (back, then == "no such option"), "{then}: {:?}", log(&r.said));
+            r.says.send(Ok(false)).unwrap();
+            until(|| Arc::strong_count(&r.reads) == 1);
+            assert_eq!(whole_in(&r, WORDS), back, "{then}: {:?}", log(&r.said));
+        }
+    }
+
+    /// A question no tower had, then a plain yes, and that isn't in: the card is back, with the
+    /// question on it. Over by itself after that, the question is theirs again.
+    #[test]
+    fn a_question_no_tower_has_is_on_the_card_that_comes_back() {
+        for tried in [true, false] {
+            let r = rig();
+            let id = r.raise();
+            r.said.lock().unwrap().clear();
+            let at = r.d.change(|b, now| b.read_words(&id, WORDS, &[], now)).unwrap();
+            r.d.change(|b, now| {
+                b.words_read(&id, at, false);
+                if tried {
+                    b.asked_nobody(&id, at, "it isn't running", now);
+                }
+            });
+            r.decide(&id, json!({ "choice": 0, "by": "mac" })).unwrap();
+            assert_eq!((r.state(&id), whole_in(&r, WORDS)), (State::Answered, 0));
+            r.d.change(|b, now| b.answer_back(&id, &[Who::new("t5", "shop app")], "Your answer didn't reach the session: \"Yes\"", now, crate::decisions::Reopened::Lost));
+            let v = r.d.get(&id).unwrap().view(false);
+            assert_eq!((v["state"].as_str(), v["asked_back"][0]["words"].as_str(), v["asked_back"][0]["unreached"].as_str()), (Some("open"), Some(WORDS), Some(if tried { "it isn't running" } else { "you answered it meanwhile" })), "{v:#}");
+            r.d.change(|b, now| b.close(&id, State::Stopped, now));
+            assert_eq!(whole_in(&r, WORDS), 1, "{:?}", log(&r.said));
         }
     }
 }

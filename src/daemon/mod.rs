@@ -1942,7 +1942,7 @@ impl Daemon {
         };
         match askback::first(&self.decisions, id, body, submit, askback::model(), then) {
             Some(v) => Ok(v),
-            None => askback::instead(&self.decisions, id, body, || self.decide_now(id, body, submit)),
+            None => askback::instead(&self.decisions, id, body, submit, || self.decide_now(id, body, submit)),
         }
     }
 

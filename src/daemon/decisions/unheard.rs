@@ -82,7 +82,7 @@ impl Decisions {
         if o.to_a_tower {
             let me = self.clone();
             thread::spawn(move || {
-                me.reached_nobody(&d, &o.of.words);
+                me.reached_nobody(&d, &o.of.words, o.begun);
                 me.change(|b, _| b.said(&o));
             });
             return;
@@ -130,14 +130,15 @@ impl Decisions {
     /// No session is there for the answer `said` to `d`: one tower that raised
     /// it hears that it is its to act on, the one that raised it last (else its
     /// space's), and the others hear who has it. The user only when none can take it.
-    fn reached_nobody(&self, d: &Decision, said: &str) {
+    /// `again`: the last run stopped as it told one, who may know it already.
+    fn reached_nobody(&self, d: &Decision, said: &str, again: bool) {
         let Some(hand) = self.unheard.tower.get() else { return };
         let answered = format!("[card] The user answered card {} (\"{}\"): \"{said}\".", d.id, title(d).split_whitespace().collect::<Vec<_>>().join(" "));
-        let note = format!("{answered} It names no session that is still there, so nobody has the answer: it is yours to act on. The user has done their part, and wasn't told that.");
+        let note = format!("{answered} It names no session that is still there, so nobody has the answer: it is yours to act on. The user has done their part, and wasn't told that.{}", if again { " (The tower stopped as this was handed over: if a tower has acted on it already, leave it.)" } else { "" });
         let mut has: Option<&str> = None;
         for name in d.raised_by.iter().rev() {
             match has {
-                Some(has) => drop(hand(Some(name), d, &format!("{answered} {has} raised it last and has it to act on: this is only news for you."))),
+                Some(has) => drop(hand(Some(name), d, &format!("{answered} {has} has it to act on: this is only news for you."))),
                 None => has = hand(Some(name), d, &note).is_ok().then_some(name),
             }
         }
