@@ -2183,6 +2183,12 @@ impl Deck {
         self.receipts.push(Receipt { id: id.to_string(), text, at_ms: now_ms, rule: None });
     }
 
+    /// The receipts there are now stay, however long a test takes to draw.
+    #[cfg(test)]
+    pub fn receipts_stay(&mut self) {
+        self.receipts.iter_mut().for_each(|r| r.at_ms = u64::MAX);
+    }
+
     /// Looks at the decisions again. One that left the queue (gone, or
     /// answered) leaves a receipt if it was answered here, or if the state
     /// says it was answered. One whose answer stopped half way (it was
