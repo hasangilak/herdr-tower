@@ -1570,7 +1570,7 @@ impl Daemon {
     fn queue(&self, action: &str, session: &str, text: &str, id: Option<u64>, after: &[u64], tag: Option<crate::agenda::Tag>, from: Option<&str>) -> Response {
         let ok = |v: serde_json::Value| Response { ok: true, error: None, state: Some(v) };
         match action {
-            "retarget" => match id.map(|id| self.sendq.retarget(id, session)) {
+            "retarget" => match id.map(|id| self.sendq.retarget(id, session, by_a_session(from))) {
                 Some(Ok(item)) => ok(serde_json::json!({ "retargeted": item })),
                 Some(Err(e)) => Response::err(format!("{e:#}")),
                 None => Response::err("retarget needs an id and a session"),
@@ -1666,7 +1666,7 @@ impl Daemon {
                 }
             }
             "list" => ok(serde_json::json!({ "items": self.sendq.items() })),
-            "cancel" => match id.map(|id| self.sendq.cancel(id)) {
+            "cancel" => match id.map(|id| self.sendq.cancel_by(id, by_a_session(from))) {
                 Some(Ok(item)) => ok(serde_json::json!({ "cancelled": item })),
                 Some(Err(e)) => Response::err(format!("{e:#}")),
                 None => Response::err("cancel needs an id"),
@@ -1674,6 +1674,13 @@ impl Daemon {
             _ => Response::err("queue is add, list, cancel, retarget or force"),
         }
     }
+}
+
+/// Whether a session (a tower too) asks, as far as anybody can tell: in a
+/// terminal of Herdr's one may run that the tower doesn't know (yet). A
+/// window's button and a plain shell are the user's.
+fn by_a_session(from: Option<&str>) -> bool {
+    from.is_some() && !crate::peers::by_button(from)
 }
 
 impl Daemon {
@@ -1931,15 +1938,16 @@ impl Daemon {
         let hands = askback::Hands {
             reads: askback::model(),
             ask: Box::new(|space, text| brains::note(space, text, true)),
+            carry: Arc::new(move |id, body| me.decide_now(id, body, submit)),
         };
         askback::given(&self.decisions, &self.asks, target, body, submit, hands)
     }
 
     /// Carries an answer out, as it stands.
     fn decide_now(&self, id: &str, body: &serde_json::Value, submit: bool) -> Result<serde_json::Value, decisions::Refused> {
+        let asked_ms = self.decisions.get(id).map_or(0, |d| d.asked_ms());
         let send = |session: &str, text: &str| -> Result<serde_json::Value> {
-            carry: Arc::new(move |id, body| me.decide_now(id, body, submit)),
-            let (added, address, name) = self.sendq.add(session, text, &[])?;
+            let (added, address, name) = self.sendq.add_for_card(session, text, id, asked_ms)?;
             let (queue_id, now) = match added {
                 sendq::Added::Sent { id } => (id, true),
                 sendq::Added::Queued { id, .. } => (id, false),
@@ -2163,6 +2171,13 @@ fn named(rows: &[crate::hc::Row], whole: &dyn Fn(&crate::hc::Row) -> Option<serd
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_terminal_nobody_knows_may_have_a_session_in_it() {
+        for (from, session) in [(None, false), (Some(crate::peers::PRESSED), false), (Some("t9"), true), (Some("tower-sandbox"), true)] {
+            assert_eq!(by_a_session(from), session, "{from:?}");
+        }
+    }
 
     /// `To menu: …` from a session of a space reaches the one called so
     /// there: its name is a label, which no row of `hc ls` has.

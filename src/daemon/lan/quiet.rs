@@ -744,7 +744,7 @@ mod tests {
         let agenda = |c: &crate::agenda::Cmd| crate::protocol::Response {
             ok: true,
             error: None,
-            state: Some(json!({ "action": c.action, "task": c.target })),
+            state: Some(json!({ "action": c.action, "task": c.target, "card": c.card, "asked_ms": c.asked_ms })),
         };
         let reopen = |_: &crate::reopen::Pick| -> Result<Value> { anyhow::bail!("nothing to reopen here") };
         let accounts = |_: bool| -> Result<Value> { anyhow::bail!("no sessions wait for an account here") };
@@ -1912,6 +1912,8 @@ mod tests {
             (200, Some("answered"), Some("a3.1"), Some("requeue")),
             "{v}"
         );
+        let asked = r.tower.decisions.get(&again).unwrap().first_ms;
+        assert_eq!((v["requeued"]["card"].as_str(), v["requeued"]["asked_ms"].as_u64()), (Some(again.as_str()), Some(asked)), "the queue knows whose words these are: {v}");
         let (st, v) = r.post(&format!("/v1/decisions/{drop}/answer"), r#"{"choice":1}"#);
         assert_eq!((st, v["abandoned"]["action"].as_str()), (200, Some("abandon")), "{v}");
         assert_eq!(r.get("/v1/decisions").1["count"], 0);

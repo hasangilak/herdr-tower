@@ -299,8 +299,8 @@ impl Decisions {
     /// answers, and since when it is on hold (else the same). None: it isn't open.
     pub fn asked_since(&self, id: &str) -> Option<(u64, u64)> {
         let d = self.get(id).filter(|d| d.closed_ms.is_none())?;
-        let before_this_run = d.first_ms.max(d.again.as_ref().map_or(0, |a| a.at_ms));
-        let since = lock(&self.asked).get(id).copied().unwrap_or(before_this_run);
+        // (One from before this run: as the card has it.)
+        let since = lock(&self.asked).get(id).copied().unwrap_or(d.asked_ms());
         Some((since, d.hold.as_ref().map_or(since, |h| h.since_ms)))
     }
 
@@ -1249,7 +1249,7 @@ impl Decisions {
             Act::Requeue { task, text } => {
                 // In the user's words: the queue takes the same instruction again for a retry of its own.
                 let words = if text.is_empty() { "The user says: try it once more.".to_string() } else { format!("The user says: {text}") };
-                let r = (with.agenda)(&crate::agenda::Cmd { action: "requeue".into(), target: task.clone(), text: words, ..Default::default() });
+                let r = (with.agenda)(&crate::agenda::Cmd { action: "requeue".into(), target: task.clone(), text: words, card: id.into(), asked_ms: d.asked_ms(), ..Default::default() });
                 if !r.ok {
                     return Err(Refused::Failed(r.error.unwrap_or_default()));
                 }

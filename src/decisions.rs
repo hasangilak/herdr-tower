@@ -894,6 +894,11 @@ impl Decision {
 
     /// In `space` (any case); a decision in no space is in none.
     pub fn in_space(&self, space: &str) -> bool {
+    /// When it asked last: as it came, or as it came back.
+    pub fn asked_ms(&self) -> u64 {
+        self.first_ms.max(self.again.as_ref().map_or(0, |a| a.at_ms))
+    }
+
         self.space.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(space.trim()))
     }
 
@@ -6567,6 +6572,7 @@ mod tests {
         let v = d.view(false);
         assert_eq!(v["title"], "Should the backend session turn the notification settings flag on in production for EYZMEDIA now?");
         assert!(v["detail"].as_str().unwrap().starts_with("#1562 and the dashboard") && v["detail"].as_str().unwrap().ends_with("\n\nMore below."));
+        assert!(d.first_ms < 2 * MIN && d.asked_ms() == 5 * MIN, "it asks since then: {} {}", d.first_ms, d.asked_ms());
         assert_eq!(v["title_full"], long);
     }
 

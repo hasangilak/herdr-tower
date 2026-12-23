@@ -564,7 +564,7 @@ impl Agendas {
             }
             (id, session, text)
         };
-        let (added, address, name) = ctx.sendq.add(&session, &text, &[])?;
+        let (added, address, name) = ctx.sendq.add_for_card(&session, &text, &c.card, c.asked_ms)?;
         let (id, sent) = match added {
             super::sendq::Added::Sent { id } => (id, true),
             super::sendq::Added::Queued { id, .. } => (id, false),
