@@ -893,7 +893,8 @@ card, means the card is still the user's but not now. Holding it
     that comes to nothing. With all of it merged or closed before, nothing is put
     on hold, and the answer says what became of each.
   - The card stays while a PR of it is open, as a draft or under review again
-    too, and also when its space is closed. It comes back by itself once one is
+    too, and also when its space is closed (so does a later card of such a PR,
+    `PrRef::held`: the tower doesn't merge it any more). It comes back by itself once one is
     ready for the user (`Hold::resting`, and `Hold::due` for what brought it).
     Its PRs merged or closed elsewhere: it is over, says how, and that is said
     once ("No longer on hold: …").

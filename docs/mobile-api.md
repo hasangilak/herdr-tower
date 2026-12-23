@@ -1497,7 +1497,8 @@ done. Each of the decision's `prs` has what the app needs:
  "checks": "pass",                 // pass | pending | fail | none (no checks ran)
  "note": "checks passing",         // the checks in words ("1 check failing: lint")
  "session": "t58",
- "merge": {"can": true, "blocked": null, "needs_override": null, "warnings": []}}
+ "merge": {"can": true, "blocked": null, "needs_override": null, "warnings": []},
+ "held": true}                     // its merge was on hold: only the user's press merges it since then (left out when not)
 ```
 
 `repo` is `owner/name`: call `POST /v1/prs/{owner}/{name}/{number}/confirm`,

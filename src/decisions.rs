@@ -258,6 +258,9 @@ pub struct PrRef {
     pub sha: String,
     /// Whether it can be merged now, and what to mind (`prs::Gate::view`).
     pub merge: Value,
+    /// Its merge was on hold, and only the user's press merges it since then (`Pr::held_ms`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
     /// Its review (`crate::reviews::Brief`), when it has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review: Option<crate::reviews::Brief>,
@@ -334,6 +337,7 @@ impl PrRef {
             session: p.session.clone(),
             sha: p.head_sha.clone(),
             merge: crate::prs::gate(p).view(),
+            held: p.held_ms.is_some(),
             review: p.review.clone(),
             score: p.score.clone(),
             validation: p.validation.clone(),
@@ -891,10 +895,11 @@ impl Decision {
     }
 
     /// Whether it is over once `space` has no session left, or (`merges`) is closed: not what a session asks,
-    /// nor a merge the user put on hold, back from it or not. The tower closes a space that has nothing else
-    /// open by itself, and their "not now" doesn't end with that.
+    /// nor a merge the user put on hold, back from it or not, nor another card of such a PR (`PrRef::held`). The
+    /// tower closes a space that has nothing else open by itself, and their "not now" doesn't end with that: the
+    /// tower doesn't merge it any more, so without a card nobody would.
     pub fn over_with(&self, space: &str, merges: bool) -> bool {
-        self.in_space(space) && !self.kind.asks() && (self.kind != Kind::Merge || merges && !self.held() && self.back.is_none())
+        self.in_space(space) && !self.kind.asks() && (self.kind != Kind::Merge || merges && !self.held() && self.back.is_none() && !self.prs.iter().any(|r| r.held))
     }
 
     /// On hold by the tower's own doing (it waits for its merge card, or a
@@ -7323,14 +7328,15 @@ mod tests {
         assert_eq!(looks(&mut b, &[ended(7, "merged", Some("github"))], 2 * MIN)[0].answer, "merged");
     }
 
-    /// The tower closes a space that has nothing else open. A merge on hold there, or back from it, stays the user's.
+    /// The tower closes a space that has nothing else open. A merge on hold there, or back from it, stays the user's,
+    /// and so does the new card of a PR that was on hold (something was pushed to it since, say).
     #[test]
     fn a_held_merge_outlives_its_space() {
-        for how in ["held", "back", "open"] {
+        for how in ["held", "back", "marked", "open"] {
             let mut b = Book::default();
-            let p = Pr { waiting: true, ..pr(7, "dev", "t1", "shop", "passing") };
+            let p = Pr { waiting: true, held_ms: (how == "marked").then_some(1), ..pr(7, "dev", "t1", "shop", "passing") };
             let id = b.sync_merges(std::slice::from_ref(&p), MIN).fresh[0].clone();
-            if how != "open" {
+            if ["held", "back"].contains(&how) {
                 b.hold(&id, "not before Monday", "mac", 2 * MIN).unwrap();
             }
             if how == "back" {
