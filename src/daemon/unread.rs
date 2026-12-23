@@ -78,7 +78,7 @@ impl Kept {
     fn without(self) -> &'static str {
         match self {
             Kept::Spaces => "the goals are gone from the tower, and so is which spaces are closed, kept or muted",
-            Kept::Prs => "your stops and what was reported on each are gone from the tower; the open ones of the last day are found again",
+            Kept::Prs => "your stops and what was reported on each are gone from the tower; the open ones of the last day and those with a review are found again, and each is yours to merge",
             Kept::Reviews => "the open pull requests lose their review and are yours to merge; new ones get a reviewer",
         }
     }
@@ -225,6 +225,7 @@ impl Files {
         };
         let aside = aside.map_err(|e| anyhow::anyhow!("{} couldn't be put aside ({e}), so nothing was changed", path.display()))?;
         if kept == Kept::Prs {
+            self.reviews.name_prs();
             self.reviews.tell_prs();
             (self.known)();
         }

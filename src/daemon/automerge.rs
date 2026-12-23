@@ -1872,6 +1872,62 @@ mod tests {
         assert!(prs.get(&k).unwrap().stopped_ms.is_none() && prscore::auto_path(&prs.get(&k).unwrap(), true) != Path::Yours("you stopped its merge".into()));
     }
 
+    /// The file with the user's stops can't be read, and they go on without it: the PRs that are found again are
+    /// theirs to merge, over a restart too, stopped before or not. One opened since is as any.
+    #[test]
+    fn a_pr_found_again_without_its_file_isnt_merged_by_itself() {
+        let gh = fake_gh("auto-anew");
+        let (k, later) = ("o/app#61".to_string(), "o/app#62".to_string());
+        serve(&gh, 61, "dev", &["src/Cart.tsx"], "s1");
+        serve(&gh, 62, "dev", &["src/Cart.tsx"], "s2");
+        let served = gh.with_file_name("pr-62.json");
+        std::fs::write(&served, std::fs::read_to_string(&served).unwrap().replacen('{', "{\"createdAt\":\"2099-01-01T00:00:00Z\",", 1)).unwrap();
+        let prs = found(&gh, 61, &ui(), true);
+        assert_eq!(prs.stop_merging(&[k.clone()]), [k.clone()]);
+        let file = gh.with_file_name("prs-61.json");
+        crate::kept::tests::spoil(&file, "cut off");
+        // (As the daemon starts: it can't be read, and the user goes on without it. Then it starts once more.)
+        assert!(Prs::at(file.clone(), gh.clone()).go_on_without().unwrap().is_some());
+        for start in [1, 2] {
+            let prs = found(&gh, 61, &ui(), true);
+            pass_all(&prs, &k);
+            let theirs = Path::Yours("whether you had stopped it isn't known any more, so it waits for your press".into());
+            assert_eq!(prscore::auto_path(&prs.get(&k).unwrap(), true), theirs, "start {start}");
+            assert_eq!(AutoMerger::new(prs.clone(), || true).tick(), Vec::<String>::new(), "start {start}");
+        }
+        let prs = found(&gh, 61, &ui(), true);
+        prs.found(&[("o/app".into(), 62)], "t7", "web", Some("shop"), true);
+        prs.set_review(&later, Some(crate::reviews::Brief { status: "agreed".into(), base: base_of(&prs, 62), ..Default::default() }));
+        pass_all(&prs, &later);
+        let m = AutoMerger::new(prs.clone(), || true);
+        assert_eq!(m.tick(), [later]);
+        prs.press_again(&k, crate::history::now_ms());
+        assert_eq!(m.tick(), [k]);
+    }
+
+    /// Closed on GitHub without a merge (the user may have done it, so that it doesn't go in) and opened again there:
+    /// its merge card is back, and the tower merges it only once they press.
+    #[test]
+    fn a_pr_closed_and_opened_again_isnt_merged_by_itself() {
+        let gh = fake_gh("auto-reopened");
+        let k = "o/app#61".to_string();
+        serve(&gh, 61, "dev", &["src/Cart.tsx"], "s1");
+        let prs = found(&gh, 61, &ui(), true);
+        let served = gh.with_file_name("pr-61.json");
+        let open = std::fs::read_to_string(&served).unwrap();
+        for state in ["CLOSED", "OPEN"] {
+            std::fs::write(&served, open.replace("\"OPEN\"", &format!("\"{state}\""))).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            prs.poll(&k);
+        }
+        pass_all(&prs, &k);
+        let m = AutoMerger::new(prs.clone(), || true);
+        assert_eq!((m.tick(), prscore::for_the_user(&prs.list(), true).len()), (vec![], 1));
+        assert_eq!(prscore::auto_path(&prs.get(&k).unwrap(), true), Path::Yours("it was closed and opened again, so it waits for your press".into()));
+        prs.press_again(&k, crate::history::now_ms());
+        assert_eq!(m.tick(), [k]);
+    }
+
     /// The user's cards over `prs`, as in the daemon, in a file beside `gh`; what merges on their press; and the tower's own merges.
     fn with_cards(gh: &std::path::Path, prs: &Prs) -> (super::super::decisions::Decisions, super::super::merges::Merges, AutoMerger) {
         let shared = super::super::Shared::new(crate::daemon::state::State::new("off", "test", "test"));

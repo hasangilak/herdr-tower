@@ -231,6 +231,9 @@ pub struct Pr {
     /// `held_ms`, and not known to be so: the cards on hold couldn't be read (`Decisions::holds_lost`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub held_unknown: bool,
+    /// What made it `stopped_ms`, when that isn't "Stop merging".
+    #[serde(skip_serializing_if = "StoppedAs::said")]
+    pub stopped_as: StoppedAs,
     /// Its session was told once to report how it validated it (a low-risk PR
     /// into dev that no plan predicted: `prscore::unvalidated_note`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -269,11 +272,37 @@ pub struct Pr {
     pub ticket: Option<crate::youtrack::Ticket>,
 }
 
+/// What holds the tower's own merge of a PR until the user presses (`Pr::stopped_ms`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StoppedAs {
+    /// They stopped a "Merge all" that had it (or it was behind one that came back: `stopped_behind`).
+    #[default]
+    Said,
+    /// It was closed without a merge, and opened again on GitHub.
+    Reopened,
+    /// Whether they stopped it isn't known: the file that said it was put aside (`Prs::go_on_without`).
+    /// (Or a later tower wrote a word for it that this one doesn't know: its file reads all the same.)
+    #[serde(other)]
+    Unknown,
+}
+
+impl StoppedAs {
+    fn said(&self) -> bool {
+        *self == StoppedAs::Said
+    }
+}
+
 impl Pr {
     /// Why the tower doesn't merge it by itself, when it is stopped (`stopped_ms`).
     pub fn stopped_line(&self) -> String {
         match self.stopped_behind.as_str() {
-            "" => "you stopped its merge".into(),
+            "" => match self.stopped_as {
+                StoppedAs::Said => "you stopped its merge",
+                StoppedAs::Unknown => "whether you had stopped it isn't known any more, so it waits for your press",
+                StoppedAs::Reopened => "it was closed and opened again, so it waits for your press",
+            }
+            .into(),
             n => format!("it was to go in after {n}, which came back to you"),
         }
     }
@@ -949,7 +978,7 @@ pub fn is_base_branch(b: &str) -> bool {
 // ---- what GitHub says ----
 
 /// The fields asked of `gh pr view`.
-pub const FIELDS: &str = "number,title,url,state,isDraft,mergeable,mergeStateStatus,statusCheckRollup,baseRefName,headRefName,headRefOid,mergedAt,closedAt,mergeCommit,body";
+pub const FIELDS: &str = "number,title,url,state,isDraft,mergeable,mergeStateStatus,statusCheckRollup,baseRefName,headRefName,headRefOid,mergedAt,closedAt,mergeCommit,body,createdAt";
 
 /// The PR as `gh pr view --json FIELDS` gives it, onto `pr` (keeping who
 /// made it and what the tower knows). For a copy: it asks GitHub which
@@ -1649,7 +1678,7 @@ fn stopped_by(pr: Option<&Pr>) -> Result<(), String> {
     match pr {
         Some(pr) if pr.held_ms.is_some() => Err(pr.held_line().unwrap_or_default()),
         Some(pr) if pr.stopped_ms.is_none() => Ok(()),
-        Some(pr) if pr.stopped_behind.is_empty() => Err("you stopped the merging".into()),
+        Some(pr) if pr.stopped_behind.is_empty() && pr.stopped_as.said() => Err("you stopped the merging".into()),
         Some(pr) => Err(pr.stopped_line()),
         None => Err("it went from the store".into()),
     }
@@ -1710,6 +1739,9 @@ fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, base: &str, overri
 #[serde(default)]
 struct File {
     prs: Vec<Pr>,
+    /// When the user went on without the file before this one (`Prs::go_on_without`; 0: they never did).
+    #[serde(skip_serializing_if = "is_zero")]
+    anew_ms: u64,
 }
 
 /// What changed, for whoever listens (the phones' `pr` event, the chat).
@@ -1752,6 +1784,25 @@ struct Missed {
     mention: bool,
 }
 
+/// A PR found while GitHub couldn't say what it is: asked about again (`Prs::take_missed`).
+#[derive(Debug, Clone, PartialEq)]
+struct Unanswered {
+    found: Missed,
+    /// How often it was asked, since when, and when it is next (unix ms).
+    tries: u32,
+    since_ms: u64,
+    next_ms: u64,
+}
+
+/// How long GitHub is asked about a PR it couldn't say anything about.
+const ASKED_FOR_MS: u64 = 24 * 60 * MIN;
+
+/// GitHub's word that there is no such PR: that is an answer.
+fn no_such_pr(e: &anyhow::Error) -> bool {
+    let e = format!("{e:#}");
+    ["Could not resolve to a", "no pull requests found"].iter().any(|s| e.contains(s))
+}
+
 /// Why no new PR is taken in now, when it isn't for this store (None: they are).
 pub type HoldNew = Box<dyn Fn() -> Option<String> + Send + Sync>;
 
@@ -1788,10 +1839,14 @@ pub struct Prs {
     hold_new: Arc<OnceLock<HoldNew>>,
     /// The PRs found meanwhile: looked at once they may (`take_missed`).
     missed: Arc<Mutex<Vec<Missed>>>,
+    /// Those GitHub said nothing about as they were found: asked again (`take_missed`).
+    unanswered: Arc<Mutex<Vec<Unanswered>>>,
     /// The last write failed: it is written again (`save_again`).
     unsaved: Arc<AtomicBool>,
     /// Those whose merge is out: GitHub is asked for it now (`sets_out`).
     out: Arc<Mutex<Vec<String>>>,
+    /// `File::anew_ms`.
+    anew_ms: Arc<AtomicU64>,
 }
 
 /// A merge that is out (`Prs::sets_out`), kept until it is known what came of it.
@@ -1832,14 +1887,19 @@ pub fn daemon() -> Option<&'static Prs> {
 
 const MIN: u64 = 60_000;
 
+/// How long after a PR was closed without a merge GitHub is asked whether it is open again.
+const REOPENED_WITHIN_MS: u64 = 24 * 60 * MIN;
+
 /// When a PR is due to be looked at again (None: never).
 pub fn next_check(pr: &Pr) -> Option<u64> {
     if pr.settled {
         return None;
     }
     if !pr.open() {
-        // Closed: once more, a minute on (GitHub's final word), then never.
-        return Some(pr.closed_ms.unwrap_or(pr.checked_ms) + MIN);
+        // Closed: once more, a minute on (GitHub's final word). Merged, then never; else it may be
+        // opened again: every quarter of an hour for a day (`Prs::poll`).
+        let closed = pr.closed_ms.unwrap_or(pr.checked_ms);
+        return Some(if pr.state == "merged" || pr.checked_ms <= closed { closed + MIN } else { pr.checked_ms + 15 * MIN });
     }
     let age = pr.checked_ms.saturating_sub(pr.found_ms);
     // One that waits for the user's merge is often merged on GitHub: looked at every 30 s, however old.
@@ -1869,6 +1929,7 @@ impl Prs {
         Prs {
             path,
             gh,
+            anew_ms: Arc::new(AtomicU64::new(f.anew_ms)),
             inner: Arc::new(Mutex::new(of_file(f))),
             version: Arc::default(),
             on_change: Arc::default(),
@@ -1883,6 +1944,7 @@ impl Prs {
             unread: Arc::new(Mutex::new(unread)),
             hold_new: Arc::default(),
             missed: Arc::default(),
+            unanswered: Arc::default(),
             unsaved: Arc::default(),
             out: Arc::default(),
         }
@@ -1905,7 +1967,10 @@ impl Prs {
         }
         let mut all = self.lock();
         match crate::kept::read::<File>(&self.path) {
-            Ok(f) => *all = of_file(f),
+            Ok(f) => {
+                self.anew_ms.fetch_max(f.anew_ms, Ordering::SeqCst);
+                *all = of_file(f);
+            }
             Err(e) => {
                 *self.unread.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
                 return false;
@@ -1928,7 +1993,10 @@ impl Prs {
         }
         let folder = self.path.parent().and_then(Path::parent).unwrap_or(Path::new("."));
         let to = crate::kept::aside(&self.path, folder)?;
+        // (Before any is taken in: what the user stopped was in that file.)
+        self.anew_ms.store(crate::history::now_ms(), Ordering::SeqCst);
         self.read_again();
+        self.save(&self.lock());
         Ok(Some(to))
     }
 
@@ -1944,11 +2012,44 @@ impl Prs {
 
     /// The PRs found while none was taken in, looked at now. The open ones.
     pub fn take_missed(&self) -> Vec<Pr> {
+        self.take_missed_at(crate::history::now_ms())
+    }
+
+    /// (And those GitHub couldn't say anything about when they were found, each after a longer while.)
+    fn take_missed_at(&self, now: u64) -> Vec<Pr> {
         if self.shut().is_some() {
             return vec![];
         }
+        let due: Vec<Unanswered> = {
+            let mut all = self.unanswered.lock().unwrap_or_else(|e| e.into_inner());
+            all.retain(|u| now.saturating_sub(u.since_ms) < ASKED_FOR_MS);
+            all.iter().filter(|u| u.next_ms <= now).cloned().collect()
+        };
+        let mut came = vec![];
+        for u in due {
+            let m = &u.found;
+            came.extend(self.found_as(std::slice::from_ref(&m.pr), &m.session, &m.name, m.space.as_deref(), m.waiting, m.mention));
+            // (Still nothing: it has its next time by now.)
+            self.unanswered.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x.found.pr != m.pr || x.found.session != m.session || x.tries != u.tries);
+        }
         let missed = std::mem::take(&mut *self.missed.lock().unwrap_or_else(|e| e.into_inner()));
-        missed.into_iter().flat_map(|m| self.found_as(&[m.pr], &m.session, &m.name, m.space.as_deref(), m.waiting, m.mention)).collect()
+        came.extend(missed.into_iter().flat_map(|m| self.found_as(&[m.pr], &m.session, &m.name, m.space.as_deref(), m.waiting, m.mention)));
+        came
+    }
+
+    /// GitHub couldn't say what this one is: asked again in a minute, then after twice as long each
+    /// time, an hour at most, for a day. (Nobody may name it again, and the sweep looks once.)
+    fn ask_later(&self, found: Missed) {
+        let now = crate::history::now_ms();
+        let mut all = self.unanswered.lock().unwrap_or_else(|e| e.into_inner());
+        match all.iter_mut().find(|u| u.found.pr == found.pr && u.found.session == found.session) {
+            Some(u) => {
+                (u.found.waiting, u.found.mention) = (u.found.waiting || found.waiting, u.found.mention && found.mention);
+                u.next_ms = now + (MIN << u.tries.min(6)).min(60 * MIN);
+                u.tries += 1;
+            }
+            None => all.push(Unanswered { found, tries: 1, since_ms: now, next_ms: now + MIN }),
+        }
     }
 
     /// The PR `k`, for what somebody asked to do with it. Err: it isn't
@@ -1964,25 +2065,25 @@ impl Prs {
     /// itself until the user presses for it again (`press_again`). It
     /// stands over a restart. Their keys, as marked.
     pub fn stop_merging(&self, keys: &[String]) -> Vec<String> {
-        self.stop_for(keys, "")
+        self.stop_for(keys, "", StoppedAs::Said)
     }
 
     /// The same for what a "Merge all" had after `number` ("#12"), which came
     /// back to the user: the order was theirs, so nothing goes in past it by itself.
     pub fn stop_behind(&self, keys: &[String], number: &str) -> Vec<String> {
-        self.stop_for(keys, number)
+        self.stop_for(keys, number, StoppedAs::Said)
     }
 
     /// (The user's own stop is the newer word than a chain's end; never the other way round.
     /// Said once more it counts from then: a press put in place just now is older than it.)
-    fn stop_for(&self, keys: &[String], behind: &str) -> Vec<String> {
+    fn stop_for(&self, keys: &[String], behind: &str, how: StoppedAs) -> Vec<String> {
         let now = crate::history::now_ms();
         let stop = |pr: &mut Pr| {
             if !pr.open() || !behind.is_empty() && pr.stopped_ms.is_some() {
                 return Change::None;
             }
-            let as_before = pr.stopped_ms.is_some() && pr.stopped_behind.is_empty();
-            (pr.stopped_ms, pr.stopped_behind) = (Some(now), behind.to_string());
+            let as_before = pr.stopped_ms.is_some() && pr.stopped_behind.is_empty() && pr.stopped_as == how;
+            (pr.stopped_ms, pr.stopped_behind, pr.stopped_as) = (Some(now), behind.to_string(), how);
             if as_before { Change::Quiet } else { Change::Told("update") }
         };
         keys.iter().filter(|k| self.change(k, stop).is_some()).cloned().collect()
@@ -2033,7 +2134,7 @@ impl Prs {
             if pr.stopped_ms.is_none_or(|at| at > pressed_ms) {
                 return Change::None;
             }
-            (pr.stopped_ms, pr.stopped_behind) = (None, String::new());
+            (pr.stopped_ms, pr.stopped_behind, pr.stopped_as) = (None, String::new(), StoppedAs::Said);
             Change::Told("update")
         });
     }
@@ -2374,7 +2475,7 @@ impl Prs {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let f = File { prs: all.values().cloned().collect() };
+        let f = File { prs: all.values().cloned().collect(), anew_ms: self.anew_ms.load(Ordering::SeqCst) };
         // Written beside the watched folder, then moved in: the orb wakes once.
         // Its own name each time: stores in one process (the tests') never move each other's in.
         static WRITES: AtomicU64 = AtomicU64::new(0);
@@ -2595,6 +2696,7 @@ impl Prs {
                 }
                 continue;
             }
+            let anew = self.anew_ms.load(Ordering::SeqCst);
             let mut pr = Pr {
                 repo: repo.clone(),
                 number: *n,
@@ -2607,9 +2709,19 @@ impl Prs {
                 ..Default::default()
             };
             match fetch(&self.gh, repo, *n) {
-                Ok(v) => apply_gh(&mut pr, &v),
+                Ok(v) => {
+                    apply_gh(&mut pr, &v);
+                    // From before the file with the user's stops was put aside: they may have stopped this one.
+                    if anew > 0 && v["createdAt"].as_str().and_then(crate::releases::ms_of_iso).is_none_or(|at| at <= anew) {
+                        (pr.stopped_ms, pr.stopped_as) = (Some(now), StoppedAs::Unknown);
+                    }
+                }
                 Err(e) => {
-                    eprintln!("[prs] {k}: gh can't say ({e:#}); not shown");
+                    let gone = no_such_pr(&e);
+                    eprintln!("[prs] {k}: gh can't say ({e:#}); not shown{}", if gone { "" } else { ", asked again later" });
+                    if !gone {
+                        self.ask_later(Missed { pr: (repo.clone(), *n), session: session.into(), name: name.into(), space: space.map(String::from), waiting, mention });
+                    }
                     continue;
                 }
             }
@@ -2855,8 +2967,17 @@ impl Prs {
                 return Change::Told("closed");
             }
             if !before.open() {
-                // The look once more after it closed. (Opened again on GitHub: looked at as any open one.)
-                pr.settled = !pr.open();
+                // The look once more after it closed. (Opened again on GitHub: looked at as any open one, and
+                // the user's to merge: its session had finished with it, and its review ended as it closed.)
+                pr.settled = !pr.open() && (pr.state == "merged" || pr.closed_ms.is_none_or(|at| now.saturating_sub(at) >= REOPENED_WITHIN_MS));
+                if pr.open() {
+                    eprintln!("[prs] {k}: opened again on GitHub");
+                    (pr.waiting, pr.closed_ms) = (true, None);
+                    // (Somebody closed it, perhaps the user, so that it doesn't go in: no merge of the tower's own.)
+                    if pr.stopped_ms.is_none() {
+                        (pr.stopped_ms, pr.stopped_as) = (Some(now), StoppedAs::Reopened);
+                    }
+                }
             }
             // Only when it was looked at changed: saved, nobody told.
             if strip(pr) != strip(&before) { Change::Told("update") } else { Change::Quiet }
@@ -3003,7 +3124,7 @@ fn keep_own(pr: &mut Pr, old: &Pr) {
     pr.review = old.review.clone();
     pr.score = old.score.clone();
     pr.auto = old.auto.clone();
-    (pr.stopped_ms, pr.stopped_behind) = (old.stopped_ms, old.stopped_behind.clone());
+    (pr.stopped_ms, pr.stopped_behind, pr.stopped_as) = (old.stopped_ms, old.stopped_behind.clone(), old.stopped_as);
     (pr.held_ms, pr.held_unknown) = (old.held_ms, old.held_unknown);
     pr.validation = old.validation.clone();
     pr.impact = old.impact.clone();
@@ -4423,5 +4544,93 @@ remote:   https://github.com/acme/shop/pull/new/feat/titles", "2026-12-11T10:55:
         std::fs::remove_file(path_in(&ui)).unwrap();
         prs.save_again();
         assert!(!path_in(&ui).exists());
+    }
+
+    /// GitHub says nothing at the moment a PR is found: it is asked again, less and less often, and the PR comes in
+    /// as it would have then, once. One GitHub says doesn't exist isn't asked about again, nor any for longer than a day.
+    #[test]
+    fn a_pr_github_said_nothing_about_as_it_was_found_comes_in_later() {
+        let gh = fake_gh("unanswered");
+        let prs = Prs::at(gh.with_file_name("prs.json"), gh.clone());
+        let script = std::fs::read_to_string(&gh).unwrap();
+        let down = |on: bool| {
+            let says = if on { "#!/bin/bash\necho \"$*\" >> \"$(dirname \"$0\")/calls.log\"\necho 'error connecting to api.github.com' >&2\nexit 1\n".to_string() } else { script.clone() };
+            std::fs::write(&gh, says).unwrap();
+        };
+        let asked = || std::fs::read_to_string(gh.with_file_name("calls.log")).unwrap_or_default().matches("pr view").count();
+        serve(&gh, 1, "OPEN", passing(), "sha1");
+        down(true);
+        for waiting in [false, true] {
+            assert!(prs.found(&[("o/app".into(), 1)], "t1", "cart", Some("Shop"), waiting).is_empty());
+        }
+        let (now, before) = (crate::history::now_ms(), asked());
+        assert!(prs.take_missed_at(now).is_empty() && asked() == before, "not at once");
+        assert!(prs.take_missed_at(now + 3 * MIN).is_empty() && asked() == before + 1, "still nothing");
+        assert!(prs.take_missed_at(now + 3 * MIN).is_empty() && asked() == before + 1, "and later again");
+        down(false);
+        assert_eq!(prs.take_missed_at(now + 10 * MIN).iter().map(Pr::key).collect::<Vec<_>>(), ["o/app#1"]);
+        let pr = prs.get("o/app#1").unwrap();
+        assert_eq!((pr.session.as_str(), pr.space.as_deref(), pr.waiting), ("t1", Some("Shop"), true), "its turn had ended on it");
+        let before = asked();
+        assert!(prs.take_missed_at(now + 90 * MIN).is_empty() && asked() == before, "once");
+        // No such PR: an answer.
+        assert!(prs.found(&[("o/app".into(), 9)], "t1", "cart", Some("Shop"), true).is_empty());
+        let before = asked();
+        assert!(prs.take_missed_at(now + 90 * MIN).is_empty() && asked() == before);
+        // Nothing for a day: no longer.
+        serve(&gh, 2, "OPEN", passing(), "sha2");
+        down(true);
+        prs.found(&[("o/app".into(), 2)], "t1", "cart", Some("Shop"), true);
+        down(false);
+        assert!(prs.take_missed_at(now + 25 * 60 * MIN).is_empty() && prs.take_missed_at(now + 3 * MIN).is_empty() && prs.get("o/app#2").is_none());
+    }
+
+    /// A stop of a kind this tower doesn't know (a later one wrote it) is a stop, and no reason not to read the file.
+    #[test]
+    fn a_stop_of_a_kind_a_later_tower_wrote_is_a_stop() {
+        let read = |how: &str| serde_json::from_value::<Pr>(json!({ "repo": "o/app", "number": 1, "stopped_ms": 7, "stopped_as": how })).unwrap();
+        for (how, is) in [("reopened", StoppedAs::Reopened), ("unknown", StoppedAs::Unknown), ("moonlit", StoppedAs::Unknown)] {
+            assert_eq!((read(how).stopped_ms, read(how).stopped_as), (Some(7), is), "{how}");
+        }
+        assert_eq!(serde_json::to_value(StoppedAs::Unknown).unwrap(), "unknown");
+        assert!(serde_json::to_value(Pr { stopped_ms: Some(7), ..Default::default() }).unwrap().get("stopped_as").is_none());
+    }
+
+    /// Closed on GitHub without a merge, then opened again there: it is looked at, and waits for the user, as before.
+    /// It is asked about for a day; a merged one never again.
+    #[test]
+    fn a_pr_opened_again_on_github_is_looked_at_again() {
+        for (looks, state) in [(1, "CLOSED"), (3, "CLOSED"), (2, "MERGED")] {
+            let gh = fake_gh(&format!("again-{looks}-{state}"));
+            let prs = Prs::at(gh.with_file_name("prs.json"), gh.clone());
+            serve(&gh, 1, "OPEN", passing(), "sha1");
+            prs.found(&[("o/app".into(), 1)], "t1", "cart", Some("Shop"), true);
+            let k = "o/app#1";
+            serve(&gh, 1, state, passing(), "sha1");
+            for _ in 0..looks {
+                std::thread::sleep(Duration::from_millis(3));
+                prs.poll(k);
+            }
+            let closed = prs.get(k).unwrap();
+            assert!(!closed.open() && !closed.waiting, "{closed:?}");
+            let due = next_check(&closed).map(|at| at.saturating_sub(closed.checked_ms) / MIN);
+            assert_eq!(due, [None, Some(1), None, Some(15)][if state == "MERGED" { 0 } else { looks }], "{looks} {state}");
+            if state == "MERGED" {
+                continue;
+            }
+            serve(&gh, 1, "OPEN", passing(), "sha1");
+            prs.poll(k);
+            let pr = prs.get(k).unwrap();
+            assert_eq!((pr.open(), pr.waiting, pr.settled, pr.closed_ms, next_check(&pr).is_some()), (true, true, false, None, true), "{looks}");
+            // Closed for good: a day later it is let be.
+            serve(&gh, 1, state, passing(), "sha1");
+            prs.poll(k);
+            prs.change(k, |p| {
+                p.closed_ms = Some(1);
+                Change::Quiet
+            });
+            prs.poll(k);
+            assert!(prs.get(k).unwrap().settled && next_check(&prs.get(k).unwrap()).is_none());
+        }
     }
 }

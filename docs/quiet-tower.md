@@ -2180,7 +2180,11 @@ known** (`src/kept.rs`), and that is never taken for empty:
   suggested: the file is put aside whole as `<name>.bad-<time>.json` beside
   the folder, never deleted, and a new one begins. Without the reviews the
   open PRs lose theirs and are the user's to merge; without the PRs those
-  of the last day are found again.
+  of the last day are found again, and those with a review that is open or
+  was over within the last two weeks, when they are open still. Whether the
+  user had stopped one isn't known any more, and that counts as said: the
+  tower merges none of them by itself until they press. (Those opened since
+  are as any.)
 
 A write that fails (a full disk) is tried again until it is kept, and
 nothing of a failed try stays on the disk.
@@ -2206,6 +2210,15 @@ reviewer for it (`Book::wants_reviewer`): never for a PR a reviewer opened
 (by the store, or its terminal's label `tower.role=reviewer`), never twice
 for one PR (a review is kept before its reviewer opens, and the record of
 one that is over still counts).
+
+No PR is left where nobody looks at it (`prs`). GitHub says nothing as one
+is found (it can't be reached, or it is over its limit): it is asked again
+after 1, 2, 4 … 60 minutes, for a day. "There is no such PR" is an answer.
+One closed without a merge is looked at every quarter of an hour for a day;
+opened again, it is looked at as any open one, and it is the user's to
+merge: whoever closed it may have meant that it doesn't go in. An open one
+that is under a review the book doesn't have (its file was put aside, or is
+an older one) gets a new review, or is the user's where no review is wanted.
 
 - **Who**: `tower start --no-act --no-watch --no-track --no-worktree --name
   <name> --cwd <folder> --space <space> [--account <the owner's>] "<its
