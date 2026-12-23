@@ -244,7 +244,8 @@ after 8 seconds:
   then. A line counts as typed by the user only when that is sure.
   With a doubt their card comes back: a line that still waits in the
   session's queue, one that waited there since before the answer, or one
-  from before the tower last started;
+  from before the tower last started. A session that is over is asked by the
+  transcript it left, also when the tower starts again only then;
 - nobody can tell for Codex, another machine, a `/command`, a text Claude
   Code writes down in other words, or a session that writes another
   transcript by now (`/clear`, a move to another account). The answer counts
