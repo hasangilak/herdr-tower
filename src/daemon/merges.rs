@@ -13,9 +13,9 @@
 //! - Back to the user: a line in the record and on the card; the merge
 //!   decision stays open with the PRs that are left.
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -40,6 +40,8 @@ pub struct Merges {
     prs: Prs,
     sendq: SendQueue,
     decisions: Decisions,
+    /// How long a press may take to be answered (`PRESS`).
+    answers: Duration,
 }
 
 static RUNNING: OnceLock<Merges> = OnceLock::new();
@@ -60,7 +62,7 @@ pub struct Press<'a> {
 
 impl Merges {
     pub fn new(shared: Shared, prs: Prs, sendq: SendQueue, decisions: Decisions) -> Merges {
-        Merges { chains: Arc::default(), shared, prs, sendq, decisions }
+        Merges { chains: Arc::default(), shared, prs, sendq, decisions, answers: PRESS }
     }
 
     pub fn start(&self) {
@@ -114,6 +116,7 @@ impl Merges {
         if keys.is_empty() {
             bail!("no pull requests to merge");
         }
+        let until = Instant::now() + self.answers;
         let mut prs = vec![];
         for k in keys {
             let pr = self.prs.known(k).map_err(|e| anyhow::anyhow!("Not merged: {e:#}"))?;
@@ -127,7 +130,7 @@ impl Merges {
         }
         // Each as GitHub has it at the press, which the store may not know yet.
         let mut unseen = vec![];
-        for ((k, pr), known) in keys.iter().zip(self.look_at(keys)).zip(&mut prs) {
+        for ((k, pr), known) in keys.iter().zip(self.look_at(keys, until)).zip(&mut prs) {
             let pr = pr.map_err(|e| {
                 eprintln!("[merges] {card}: not started, {k} couldn't be looked at: {e:#}");
                 anyhow::anyhow!("Not merged: GitHub couldn't be asked about {} just now. Press once more in a moment.", number(k))
@@ -143,6 +146,10 @@ impl Merges {
             let mut l = lock(&self.chains);
             if let Some(c) = l.iter().find(|c| !c.over() && (c.card == card || c.links.iter().any(|x| keys.contains(&x.key)))) {
                 bail!("{} is merging them already", c.id);
+            }
+            // (Whoever pressed may have been told by now that nothing came of it.)
+            if Instant::now() > until {
+                bail!("Not merged: it took too long until GitHub had said what is there now. Press once more in a moment.");
             }
             l.retain(|c| !c.over() || now.saturating_sub(c.started_ms) < KEEP_OVER_MS * 6);
             let id = format!("m{:x}", now & 0xffff_ffff);
@@ -167,24 +174,26 @@ impl Merges {
         Ok(v)
     }
 
-    /// These PRs as GitHub has them now, a few asked at once. All of it ends
-    /// before the window stops waiting for its answer (`protocol::wait_for`):
-    /// a chain never starts after it has said that nothing came of the press.
-    fn look_at(&self, keys: &[String]) -> Vec<Result<Pr>> {
-        let from = std::time::Instant::now();
-        let world = self.world();
-        let ask = |k: &String| merges::World::look(&world, k);
-        keys.chunks(6)
-            .flat_map(|some| {
-                if from.elapsed() > SLOW {
-                    return some.iter().map(|_| Err(anyhow::anyhow!("GitHub answers too slowly"))).collect();
-                }
-                thread::scope(|s| {
-                    let asked: Vec<_> = some.iter().map(|k| s.spawn(move || ask(k))).collect();
-                    asked.into_iter().map(|a| a.join().unwrap_or_else(|_| bail!("the look at it broke off"))).collect::<Vec<_>>()
-                })
-            })
-            .collect()
+    /// These PRs as GitHub has them now, a few asked at once, each on a
+    /// thread of its own: one look is several questions to GitHub, and what
+    /// has no answer by `until` isn't waited for.
+    fn look_at(&self, keys: &[String], until: Instant) -> Vec<Result<Pr>> {
+        let mut out = vec![];
+        for some in keys.chunks(6) {
+            let mut got: Vec<Result<Pr>> = some.iter().map(|_| Err(anyhow::anyhow!("GitHub answers too slowly"))).collect();
+            let (tell, told) = mpsc::channel();
+            for (i, k) in some.iter().cloned().enumerate().filter(|_| Instant::now() < until) {
+                let (world, tell) = (self.world(), tell.clone());
+                thread::spawn(move || drop(tell.send((i, merges::World::look(&world, &k)))));
+            }
+            // (Theirs are left: with all of them done, there is nothing more to wait for.)
+            drop(tell);
+            while let Ok((i, pr)) = told.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                got[i] = pr;
+            }
+            out.extend(got);
+        }
+        out
     }
 
     /// Runs chain `id` to its end. Each look is made on a copy, so the
@@ -222,9 +231,10 @@ impl Merges {
     }
 }
 
-/// No more PRs are looked at for a press after this long; those under way take
-/// `prs::ASK_LIMIT` at most. Both together stay under `protocol::wait_for`.
-const SLOW: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(10) };
+/// A press has its answer after this long, whatever GitHub does, and no chain
+/// starts later: well before the window stops waiting for it
+/// (`protocol::wait_for`), or it would say that nothing came of the press.
+const PRESS: Duration = Duration::from_secs(60);
 
 /// "#57", of `acme/shop#57`.
 fn number(key: &str) -> String {
@@ -696,21 +706,78 @@ print("fake gh: " + " ".join(a), file=sys.stderr); sys.exit(1)
     #[test]
     fn a_press_github_has_no_answer_to_merges_nothing() {
         let seen = [("seen1", "dev"), ("seen2", "dev"), ("seen3", "dev")];
-        let (dir, m, keys, shown) = card_of_three("no-answer", seen);
+        let (dir, mut m, keys, shown) = card_of_three("no-answer", seen);
         let f = dir.join("scenario.json");
         let whole = std::fs::read_to_string(&f).unwrap();
         let mut v: Value = serde_json::from_str(&whole).unwrap();
         v["2"]["looks"] = json!([]);
         std::fs::write(&f, v.to_string()).unwrap();
-        let start = |keys: &[String], shown: &Shown| m.request("start", "", "d1", &Press { prs: keys, shown, now: keys.to_vec() }, "mac").unwrap_err().to_string();
-        assert_eq!(start(&keys, &shown), "Not merged: GitHub couldn't be asked about #2 just now. Press once more in a moment.");
+        let start = |m: &Merges, keys: &[String]| m.request("start", "", "d1", &Press { prs: keys, shown: &shown, now: keys.to_vec() }, "mac").unwrap_err().to_string();
+        assert_eq!(start(&m, &keys), "Not merged: GitHub couldn't be asked about #2 just now. Press once more in a moment.");
         // (The same three over and over: seven are more than are asked at once.)
         std::fs::write(&f, whole).unwrap();
         std::fs::write(dir.join("slow"), "").unwrap();
         let seven: Vec<String> = keys.iter().cycle().take(7).cloned().collect();
-        assert_eq!(start(&seven, &shown), "Not merged: GitHub couldn't be asked about #1 just now. Press once more in a moment.");
+        m.answers = Duration::from_millis(300);
+        let asked = || std::fs::read_to_string(dir.join("calls.log")).unwrap().lines().filter(|l| l.starts_with("pr view")).count();
+        let before = asked();
+        assert_eq!(start(&m, &seven), "Not merged: GitHub couldn't be asked about #1 just now. Press once more in a moment.");
+        // (The seventh had its turn after that: GitHub isn't asked about it any more.)
+        ended(&m);
+        assert_eq!(asked() - before, 6);
         assert!(merged(&dir, &m).is_empty() && lock(&m.chains).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GitHub hangs in the middle of a look: the press has its answer in time all the same, and nothing
+    /// begins once GitHub goes on. What the user had stopped before stays stopped: this press did nothing.
+    #[test]
+    fn a_press_github_is_slow_about_is_answered_in_time_and_begins_nothing_later() {
+        let (dir, mut m, keys, shown) = card_of_three("slow-look", [("seen1", "dev"), ("seen2", "dev"), ("seen3", "dev")]);
+        let press = |m: &Merges| m.request("start", "", "d1", &Press { prs: &keys, shown: &shown, now: keys.clone() }, "mac");
+        m.prs.stop_merging(&keys[1..2]);
+        std::fs::write(dir.join("hold"), "pr view 2|1").unwrap();
+        m.answers = Duration::from_millis(1_500);
+        let from = Instant::now();
+        let said = press(&m).unwrap_err().to_string();
+        let took = from.elapsed();
+        assert!(took >= m.answers && took < Duration::from_secs(20) && said.starts_with("Not merged: GitHub couldn't be asked about #"), "{took:?}: {said}");
+        // GitHub goes on: the look comes to its end, and nobody waits for it.
+        for _ in 0..1_000 {
+            if dir.join("asked").exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(dir.join("asked").exists(), "this test shows nothing");
+        std::fs::remove_file(dir.join("hold")).unwrap();
+        ended(&m);
+        assert!(merged(&dir, &m).is_empty() && lock(&m.chains).is_empty());
+        assert!(m.prs.stopped(&keys[1]).is_err(), "what was stopped is free");
+        // GitHub answered in time, and the tower was too slow itself.
+        let begun = {
+            let chains = lock(&m.chains);
+            let (m2, keys2, shown2) = (m.clone(), keys.clone(), shown.clone());
+            let t = thread::spawn(move || m2.request("start", "", "d1", &Press { prs: &keys2, shown: &shown2, now: keys2.clone() }, "mac").is_ok());
+            thread::sleep(m.answers + Duration::from_millis(200));
+            drop(chains);
+            t.join().unwrap()
+        };
+        ended(&m);
+        assert!(!begun && merged(&dir, &m).is_empty() && lock(&m.chains).is_empty());
+        // Pressed once more: all three.
+        m.answers = PRESS;
+        press(&m).unwrap();
+        ended(&m);
+        assert_eq!(merged(&dir, &m), ["1", "2", "3"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The window waits longer for its answer than the tower takes for it.
+    #[test]
+    fn a_press_is_answered_before_the_window_gives_up() {
+        let press = crate::protocol::Request::MergeChain { action: "start".into(), id: String::new(), card: String::new(), prs: vec![], shown: Default::default(), by: String::new() };
+        assert!(PRESS + Duration::from_secs(10) <= crate::protocol::wait_for(&press));
     }
 
     /// The card and GitHub agree, and only the tower's own record is old: nothing to ask about.

@@ -51,6 +51,12 @@ pub(super) enum Step {
     Failed(String),
 }
 
+/// What a card says of a merge that came back with `why`: that nothing was
+/// merged, once, and never of one the tower gave no answer to.
+pub(super) fn not_merged(why: &str) -> String {
+    if why == model::UNANSWERED || why.starts_with("Not merged:") { why.into() } else { format!("Not merged: {why}") }
+}
+
 impl Panel {
     /// Merges it as confirmed (in the background), then tells the daemon.
     pub(super) fn merge_pr(&mut self, key: &str, repo: &str, number: u64, sha: &str, base: &str, override_failing: bool, cx: &mut Context<Self>) {
@@ -472,6 +478,7 @@ impl Panel {
                         None
                     }
                     Ok(r) => Some(r.error.unwrap_or_else(|| "the tower said no".into())),
+                    Err(e) if crate::protocol::unanswered(&e) => Some(model::UNANSWERED.into()),
                     Err(e) => Some(format!("the tower isn't running ({e:#})")),
                 };
                 this.act(cx, |a| {
@@ -669,7 +676,7 @@ impl Panel {
         if let Some(l) = active {
             match &l.step {
                 Step::Merging => said.push(cstat_busy(format!("Merging #{}…", l.pr.number))),
-                Step::Failed(e) => said.push(cstat(format!("Not merged: {e}"), true)),
+                Step::Failed(e) => said.push(cstat(not_merged(e), true)),
                 _ => {
                     let mut line = format!("Merging #{} puts it into {} ({}).", l.pr.number, l.pr.base, l.pr.checks_line());
                     if let Some(rest) = others_line(l, &lines) {
@@ -938,6 +945,9 @@ mod tests {
         // It didn't go: another try, or leave it.
         let failed = [line(1273, "dev", "passing", Step::Failed("a review is required".into()))];
         assert_eq!(labels(&merge_acts(&failed, false, None)), ["Try again", "Cancel"]);
+        assert_eq!(not_merged("a review is required"), "Not merged: a review is required");
+        assert_eq!(not_merged("Not merged: #57 has a new commit."), "Not merged: #57 has a new commit.");
+        assert_eq!(not_merged(model::UNANSWERED), model::UNANSWERED, "whether it merges them isn't known");
     }
 
     /// "Merge all 3" is confirmed once, for the whole chain, which the tower

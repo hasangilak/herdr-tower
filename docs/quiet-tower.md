@@ -1985,7 +1985,9 @@ each chain on a thread of its own with a look every 15 s:
   names it, as it does one that came to the card since. Is it the first in
   turn, nothing is merged. A press that doesn't say what its card showed (a
   window from before it did) is refused whole, and so is one GitHub has no
-  answer to.
+  answer to: that is said within a minute, and no chain starts later. A
+  window that hears nothing at all (the tower stopped just then) says that
+  it doesn't know what came of the press, not that nothing did.
 - **What comes after the press.** The merge is seen through, but not past
   something nobody has looked at. A head commit the card didn't show is
   weighed before it is merged, and before a fix is asked for on it
