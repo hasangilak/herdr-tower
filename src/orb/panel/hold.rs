@@ -213,9 +213,19 @@ impl Panel {
         )
     }
 
+    /// The lines over a card: how it came back (`came_back`), and what else waits for its session.
+    pub(super) fn back_line(d: &Decision, whole: bool) -> Option<AnyElement> {
+        let back = Self::came_back(d, whole);
+        if d.too.is_empty() {
+            return back;
+        }
+        let too = d.too.iter().map(|t| div().text_size(px(12.0)).line_height(px(17.0)).text_color(rgb(AMBER)).child(t.clone()));
+        Some(v_flex().gap(px(2.0)).children(back).children(too).into_any_element())
+    }
+
     /// The line on a card that came back from hold: why. Of an answer that was taken back, which
     /// says it again, three lines, and `whole` with the card's Details.
-    pub(super) fn back_line(d: &Decision, whole: bool) -> Option<AnyElement> {
+    fn came_back(d: &Decision, whole: bool) -> Option<AnyElement> {
         let line = |text: String| {
             let short = !whole && text.contains(TAKEN_BACK);
             div().text_size(px(12.0)).line_height(px(17.0)).text_color(rgb(AMBER)).when(short, look::lines(3)).child(text).into_any_element()

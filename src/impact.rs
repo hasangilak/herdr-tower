@@ -323,6 +323,8 @@ pub struct FileDiff {
     pub old: String,
     pub new: String,
     pub gone: bool,
+    /// Only GitHub's list of files has it, not the diff: what it changes isn't known.
+    pub unread: bool,
     /// What the diff says of its mode (made executable, a new file, …).
     pub mode: String,
     /// Not text: only its content's id tells what it becomes.
@@ -1065,7 +1067,7 @@ pub fn roots() -> Vec<PathBuf> {
 /// id. Where that can't be told, they don't.
 pub fn same(a: &FileDiff, b: &FileDiff) -> bool {
     let id = |x: &str, y: &str| !x.is_empty() && !y.is_empty() && (x.starts_with(y) || y.starts_with(x));
-    if (&a.path, &a.was, a.gone, &a.mode, a.binary) != (&b.path, &b.was, b.gone, &b.mode, b.binary) {
+    if a.unread || b.unread || (&a.path, &a.was, a.gone, &a.mode, a.binary) != (&b.path, &b.was, b.gone, &b.mode, b.binary) {
         return false;
     }
     // The same file before: the same after, or not.

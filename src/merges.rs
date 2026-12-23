@@ -31,9 +31,10 @@
 //!   itself merged into the PR's branch (`grew`). Another base comes back
 //!   (`moved`), but for the one GitHub gives a PR when the PR it was stacked
 //!   on lands.
-//! - **Not into a branch that has landed** (`stays_behind`): a PR stacked on
-//!   another waits until GitHub has moved it on (`MOVE_MS`), else it comes
-//!   back, and one somebody merged there isn't called merged.
+//! - **Not into the branch of a PR that is in** (`stays_behind`): a PR
+//!   stacked on another of its chain waits until GitHub has moved it on
+//!   (`MOVE_MS`), else it comes back, and one somebody merged there isn't
+//!   called merged. One on its own goes where the card said.
 //! - Merging is still the user's: they confirmed this chain, and a PR is
 //!   merged only when its checks pass. Never `--admin`, always pinned to the
 //!   head looked at.
@@ -42,7 +43,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::fixes::BUSY;
 use crate::prs::{Pr, Refusal};
+use crate::reopen::GRACE_MS;
 
 /// How often the PR in turn is looked at.
 pub const POLL_MS: u64 = 15_000;
@@ -52,6 +55,8 @@ pub const RECOMPUTE_MS: u64 = 15 * 60_000;
 pub const CHECKS_MS: u64 = 45 * 60_000;
 /// Its session updating it, waited for this long.
 pub const FIX_MS: u64 = 60 * 60_000;
+/// What a chain waits for once its session pushed the fix it was asked for.
+const REVIEWING: &str = "its reviewer is looking at its session's fix";
 /// GitHub moving a stacked PR on once the one below it landed, waited for this long.
 pub const MOVE_MS: u64 = 5 * 60_000;
 /// Reading what its failed checks did, waited for this long: the tower waits
@@ -120,6 +125,14 @@ pub struct Link {
     /// Its head commit when the fix was asked for: a new one is its push.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub head_asked: String,
+    /// The session asked for it (empty: GitHub does it), and the message while it waits for that.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub to: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queued: Option<u64>,
+    /// Since when its session has been gone, with nothing pushed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gone_ms: Option<u64>,
     /// What the user hadn't seen of it when they pressed (`unseen`): the chain stops there.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub unseen: String,
@@ -237,7 +250,7 @@ fn weigh(chain: &Chain, link: &mut Link, pr: &Pr, w: &dyn World, now: u64) -> Op
         // The user had confirmed it without the reviewer's word.
         _ if !link.agreed => None,
         "stuck" | "ended" => Some(Do::Back(none.into())),
-        _ => wait(link, "its reviewer is looking at its session's fix", FIX_MS, none),
+        _ => wait(link, REVIEWING, FIX_MS, none),
     }
 }
 
@@ -301,13 +314,14 @@ fn moved(chain: &Chain, link: &Link, pr: &Pr) -> bool {
 /// further: GitHub moves it on when that branch lands, which is waited for.
 fn stays_behind(chain: &Chain, link: &Link, pr: &Pr, w: &dyn World, now: u64) -> Option<Do> {
     let base = &pr.base;
-    if let Some(l) = below(chain, base).filter(|l| matches!(l.step, Step::Skipped(_))) {
-        return Some(Do::Back(format!("#{}, which it was built on, was closed: nothing takes it along from {base}", l.number)));
+    let under = below(chain, base)?;
+    match under.step {
+        Step::Skipped(_) => return Some(Do::Back(format!("#{}, which it was built on, was closed: nothing takes it along from {base}", under.number))),
+        Step::Merged => {}
+        _ => return None,
     }
-    match w.landed_in(pr) {
+    match w.landed_in(pr, under) {
         Ok(None) => None,
-        // (The one below isn't on the card: wherever GitHub moved it, the user hasn't seen that.)
-        Ok(Some(to)) if below(chain, base).is_none() => Some(Do::Back(format!("{base} is in {to} already: change its base to {to} first"))),
         Ok(Some(to)) => Some(wait_for(link, &format!("{base} is in: GitHub is moving it to {to}"), MOVE_MS, &format!("{base} is in {to} already, and GitHub hasn't moved it there: change its base to {to} first"), now)),
         Err(e) => {
             eprintln!("[merges] {}: whether {base} is in already isn't known: {e:#}", link.key);
@@ -381,7 +395,9 @@ pub fn decide(link: &Link, pr: &Pr, now: u64) -> Do {
     // Asked to fix it, and nothing pushed yet.
     if link.fix.is_some() && pr.head_sha == link.head_asked {
         let what = link.fix.as_deref().unwrap_or("");
-        return if waited >= FIX_MS {
+        return if waited >= FIX_MS && link.queued.is_some() {
+            Do::Back(BUSY.into())
+        } else if waited >= FIX_MS {
             Do::Back(format!("its session didn't push a fix within {} minutes ({})", FIX_MS / 60_000, fix_words(what, base)))
         } else {
             Do::Wait(format!("its session is {}", doing_words(what, base)))
@@ -481,16 +497,28 @@ pub trait World {
     fn brings(&self, chain: &Chain, link: &Link, pr: &Pr) -> anyhow::Result<Brings>;
     /// The commit before `sha` on the branch it was made on (its first parent).
     fn parent(&self, pr: &Pr, sha: &str) -> anyhow::Result<String>;
-    /// Where the branch it goes into has landed already (`prs::landed`; merged itself: before that). None: it hasn't.
-    fn landed_in(&self, pr: &Pr) -> anyhow::Result<Option<String>>;
+    /// Where the branch it goes into landed with its PR `under`, which the chain saw go in
+    /// (`prs::landed`; merged itself: before that). None: that branch lives on.
+    fn landed_in(&self, pr: &Pr, under: &Link) -> anyhow::Result<Option<String>>;
     /// The user stopped it since this look began.
     fn stopped(&self, chain: &Chain) -> bool;
     /// Merges it, pinned to `sha` (`prs::merge`).
     fn merge(&self, pr: &Pr, sha: &str) -> Result<Pr, Refusal>;
     /// Brings its branch up to date on GitHub (`gh pr update-branch`).
     fn update_branch(&self, pr: &Pr) -> anyhow::Result<()>;
-    /// Hands its session the request to fix it (Err: it has none to ask).
-    fn ask(&self, pr: &Pr, text: &str) -> anyhow::Result<()>;
+    /// Hands its session the request to fix it (Err: it has none to ask):
+    /// the message's id while it waits for the session.
+    fn ask(&self, pr: &Pr, text: &str) -> anyhow::Result<Option<u64>>;
+    /// Whether that message was still waiting when its session ended.
+    fn left_over(&self, id: u64) -> bool;
+    /// The request `id` still waits in its session's queue, unread.
+    fn waits(&self, id: u64) -> bool;
+    /// `link`'s session is too busy to read its request: that stays in its queue, and the PR is the user's too.
+    fn hand_over(&self, link: &Link, pr: &Pr, now: u64);
+    /// Takes it back: nobody is to act on it any more.
+    fn withdraw(&self, id: u64);
+    /// Whether the PR's session ended (Herdr not answering says nothing of it).
+    fn ended(&self, pr: &Pr) -> bool;
     /// It landed: the session and the brain are told, as for any merge.
     fn landed(&self, pr: &Pr, by: &str);
     /// It is back with the user (once): why.
@@ -514,9 +542,67 @@ fn set(link: &mut Link, step: Step, now: u64) {
     }
 }
 
+/// What became of the request that waits in its session's queue.
+fn follow(link: &mut Link, pr: &Pr, w: &dyn World, now: u64) {
+    let Some(id) = link.queued.filter(|_| pr.open()) else { return };
+    if !w.waits(id) {
+        // Read: the time its session has for it counts from here.
+        link.queued = None;
+        if pr.head_sha == link.head_asked {
+            link.since_ms = now;
+        }
+    } else if w.left_over(id) {
+        // Its session ended before it read it: taken back, and asked anew once it is there again.
+        take_back(link, w);
+        (link.fix, link.gone_ms) = (None, Some(now));
+    } else {
+        // Whatever was pushed meanwhile, nobody was asked for it. Is it still in the way, the
+        // request stands for that commit; else it is no longer true, and nothing was asked.
+        let unknown = pr.mergeable == "unknown" || pr.merge_state == "unknown";
+        let (still, unsure) = match link.fix.as_deref() {
+            Some("checks") => (pr.checks.state == "failing", pr.checks.state == "pending"),
+            Some("behind") => (pr.merge_state == "behind", unknown),
+            _ => (pr.mergeable == "conflicting" || pr.merge_state == "dirty", unknown),
+        };
+        if still {
+            link.head_asked = pr.head_sha.clone();
+        } else if !unsure {
+            take_back(link, w);
+            link.fix = None;
+        }
+    }
+}
+
+/// Takes the request back that its session hasn't read: whoever reads it later would push to a
+/// PR nobody waits for any more.
+fn take_back(link: &mut Link, w: &dyn World) {
+    if let Some(id) = link.queued.take() {
+        w.withdraw(id);
+        link.to.clear();
+    }
+}
+
+/// Whether nobody works on the fix the chain asked for any more, and why: its
+/// session ended with nothing pushed, or while its reviewer wants more of it.
+/// The same rule as for a fix outside a chain (`daemon::fixes`): once it has
+/// been gone for `GRACE_MS`, since it may go on in another terminal.
+fn orphaned(link: &mut Link, pr: &Pr, w: &dyn World, now: u64) -> Option<&'static str> {
+    let reviewed = matches!(&link.step, Step::Waiting(w) if w == REVIEWING) && pr.review.as_ref().is_some_and(|r| r.status == "changes");
+    let on_it = pr.open() && !link.to.is_empty() && link.queued.is_none() && (pr.head_sha == link.head_asked || reviewed);
+    if link.to.is_empty() {
+        return None;
+    }
+    link.gone_ms = (on_it && w.ended(pr)).then(|| link.gone_ms.unwrap_or(now));
+    let why = if reviewed { "its reviewer wants changes to its session's fix, and that session has ended" } else { crate::fixes::ENDED };
+    link.gone_ms.is_some_and(|t| now.saturating_sub(t) >= GRACE_MS).then_some(why)
+}
+
 /// One look at the PR in turn, and what it calls for.
 pub fn tick(chain: &mut Chain, w: &dyn World, now: u64) -> Tick {
     if chain.over() {
+        if chain.stopped {
+            chain.links.iter_mut().for_each(|l| take_back(l, w));
+        }
         return Tick::Over;
     }
     let before = chain.links.iter().rev().find(|l| l.step == Step::Merged).map(|l| l.number);
@@ -533,6 +619,7 @@ pub fn tick(chain: &mut Chain, w: &dyn World, now: u64) -> Tick {
             // GitHub out of reach: as any other wait.
             if now.saturating_sub(link.since_ms) >= RECOMPUTE_MS && !matches!(link.step, Step::Fixing(_)) {
                 let why = format!("GitHub couldn't be asked about it ({e:#})");
+                take_back(link, w);
                 set(link, Step::Back(why.clone()), now);
                 w.back(&snapshot, &Pr { number: link.number, base: link.base.clone(), ..Default::default() }, &why);
                 return Tick::Over;
@@ -541,9 +628,11 @@ pub fn tick(chain: &mut Chain, w: &dyn World, now: u64) -> Tick {
         }
     };
     let ours = link.step == Step::Merging;
-    let what = match decide(link, &pr, now) {
-        // Merged by somebody, and into a branch that was in already: it isn't where it should be.
-        Do::Landed if !ours => match w.landed_in(&pr) {
+    follow(link, &pr, w, now);
+    let next = orphaned(link, &pr, w, now).map_or_else(|| decide(link, &pr, now), |why| Do::Back(why.into()));
+    let what = match next {
+        // Merged by somebody, and into the branch of a PR of this chain that was in already: it isn't where it should be.
+        Do::Landed if !ours && let Some(under) = below(&snapshot, &pr.base).filter(|l| l.step == Step::Merged) => match w.landed_in(&pr, under) {
             Ok(None) => Do::Landed,
             Ok(Some(to)) => Do::Back(format!("it was merged into {} after that was in {to}: what it changes isn't in {to}", pr.base)),
             Err(e) => {
@@ -559,11 +648,13 @@ pub fn tick(chain: &mut Chain, w: &dyn World, now: u64) -> Tick {
     };
     // (A look takes a while: nothing is done for a chain stopped meanwhile.)
     if matches!(what, Do::Merge(_) | Do::Fix(_)) && w.stopped(&snapshot) {
+        take_back(link, w);
         chain.stopped = true;
         return Tick::Over;
     }
     match what {
         Do::Landed => {
+            take_back(link, w);
             if ours {
                 link.made = pr.merge_commit.clone();
             }
@@ -572,6 +663,7 @@ pub fn tick(chain: &mut Chain, w: &dyn World, now: u64) -> Tick {
             Tick::Again
         }
         Do::Skip(why) => {
+            take_back(link, w);
             set(link, Step::Skipped(why), now);
             Tick::Again
         }
@@ -587,7 +679,10 @@ pub fn tick(chain: &mut Chain, w: &dyn World, now: u64) -> Tick {
         Do::Fix(what) => {
             let text = fix_request(&pr, &what, before);
             let asked = match w.ask(&pr, &text) {
-                Ok(()) => Ok(format!("its session is {}", doing_words(&what, &pr.base))),
+                Ok(queued) => {
+                    (link.to, link.queued, link.gone_ms) = (pr.session.clone(), queued, None);
+                    Ok(format!("its session is {}", doing_words(&what, &pr.base)))
+                }
                 // No session to ask: GitHub brings a branch that only fell behind up to date.
                 Err(_) if what == "behind" => w.update_branch(&pr).map(|_| format!("GitHub is bringing its branch up to date with {}", pr.base)),
                 Err(e) => Err(e),
@@ -599,6 +694,15 @@ pub fn tick(chain: &mut Chain, w: &dyn World, now: u64) -> Tick {
                     set(link, Step::Fixing(doing), now);
                     Tick::Later
                 }
+                // It may go on in another terminal, or isn't up yet: asked again.
+                Err(e) if !pr.session.is_empty() && now.saturating_sub(*link.gone_ms.get_or_insert(now)) < GRACE_MS => {
+                    let waits = Step::Waiting("its session isn't there right now: it is looked for again".into());
+                    if link.step != waits {
+                        eprintln!("[merges] {}: its session can't be asked now: {e:#}", link.key);
+                    }
+                    set(link, waits, now);
+                    Tick::Later
+                }
                 Err(e) => {
                     let why = format!("it needs its session to {}, and that couldn't be asked ({e:#})", fix_words(&what, &pr.base));
                     set(link, Step::Back(why.clone()), now);
@@ -608,6 +712,12 @@ pub fn tick(chain: &mut Chain, w: &dyn World, now: u64) -> Tick {
             }
         }
         Do::Back(why) => {
+            if why == BUSY {
+                w.hand_over(link, &pr, now);
+                link.queued = None;
+            } else {
+                take_back(link, w);
+            }
             set(link, Step::Back(why.clone()), now);
             w.back(&snapshot, &pr, &why);
             Tick::Over
@@ -656,6 +766,15 @@ mod tests {
         looks: RefCell<BTreeMap<u64, VecDeque<Pr>>>,
         did: RefCell<Vec<String>>,
         no_session: Vec<u64>,
+        /// Asked once, its session isn't there the next so many times.
+        away: std::cell::Cell<u32>,
+        /// The request's id while it waits, whether its session ended before it read that, and
+        /// whether Herdr says so of the session, look by look (then: it runs).
+        queued: Option<u64>,
+        unread: bool,
+        /// Read after so many looks at it (0: it waits on).
+        reads: std::cell::Cell<u32>,
+        gone: RefCell<VecDeque<bool>>,
         /// What a newer head commit brings, and how often that was asked.
         brings: RefCell<BTreeMap<String, Brings>>,
         weighed: std::cell::Cell<u32>,
@@ -700,12 +819,17 @@ mod tests {
         fn look(&self, key: &str) -> anyhow::Result<Pr> {
             let n: u64 = key.rsplit('#').next().unwrap().parse().unwrap();
             self.looked.set(n);
-            Ok(self.now(n))
+            let pr = self.now(n);
+            if pr.state == "?" {
+                anyhow::bail!("offline");
+            }
+            Ok(pr)
         }
         fn parent(&self, _: &Pr, sha: &str) -> anyhow::Result<String> {
             self.before.get(sha).map(|s| s.to_string()).ok_or_else(|| anyhow::anyhow!("no answer"))
         }
-        fn landed_in(&self, pr: &Pr) -> anyhow::Result<Option<String>> {
+        fn landed_in(&self, pr: &Pr, under: &Link) -> anyhow::Result<Option<String>> {
+            assert_eq!((&under.branch, &under.step), (&pr.base, &Step::Merged));
             // (Its PR is still open until the chain merged it.)
             let below = self.looks.borrow().values().any(|q| q[0].head == pr.base && q[0].state == "open");
             if self.landed.get(pr.base.as_str()) == Some(&"?") {
@@ -734,12 +858,32 @@ mod tests {
             self.did.borrow_mut().push(format!("update-branch #{}", pr.number));
             Ok(())
         }
-        fn ask(&self, pr: &Pr, text: &str) -> anyhow::Result<()> {
-            if self.no_session.contains(&pr.number) {
+        fn left_over(&self, id: u64) -> bool {
+            // (Only the first: it is there again for the next.)
+            self.unread && id == 7 && !self.did.borrow().iter().any(|d| d == "withdraw 7")
+        }
+        fn waits(&self, _: u64) -> bool {
+            let n = self.reads.get();
+            self.reads.set(n.saturating_sub(1));
+            n != 1
+        }
+        fn hand_over(&self, link: &Link, _: &Pr, _: u64) {
+            self.did.borrow_mut().push(format!("#{} stays with {} in {:?}", link.number, link.to, link.queued));
+        }
+        fn withdraw(&self, id: u64) {
+            self.did.borrow_mut().push(format!("withdraw {id}"));
+        }
+        fn ended(&self, _: &Pr) -> bool {
+            self.gone.borrow_mut().pop_front().unwrap_or(false)
+        }
+        fn ask(&self, pr: &Pr, text: &str) -> anyhow::Result<Option<u64>> {
+            let away = self.away.get().min(if self.did.borrow().is_empty() { 0 } else { u32::MAX });
+            if self.no_session.contains(&pr.number) || away > 0 {
+                self.away.set(away.saturating_sub(1));
                 anyhow::bail!("no session");
             }
             self.did.borrow_mut().push(format!("ask {} to fix #{}: {}", pr.session, pr.number, text.split(" (merge").next().unwrap().rsplit(". ").next().unwrap()));
-            Ok(())
+            Ok(self.queued)
         }
         fn landed(&self, pr: &Pr, by: &str) {
             self.did.borrow_mut().push(format!("landed #{} by {by}", pr.number));
@@ -884,6 +1028,116 @@ mod tests {
         assert_eq!(chain.links[1].step, Step::Skipped("it was closed".into()));
     }
 
+    /// Its session ends while the chain waits for its fix: that isn't waited for an hour.
+    #[test]
+    fn a_session_that_ended_is_not_waited_for() {
+        let behind = |sha: &str| pr(1, "open", "mergeable", "behind", "passing", sha);
+        let clean = pr(1, "open", "mergeable", "clean", "passing", "a2");
+        let run = |w: &Fake, looks: Vec<Pr>| {
+            w.script(1, looks);
+            let mut chain = Chain::new("m6", "d1", None, "mac", &[behind("a1")], 0);
+            let end = run(&mut chain, w, 0);
+            (w.did.borrow()[1..].to_vec(), end)
+        };
+        let grace = crate::reopen::GRACE_MS;
+        let looks = (grace / POLL_MS) as usize;
+        let back = |why: &str| format!("back #1: {why}");
+        // It never read the request: that is taken back at once, and it is asked anew when it is there again.
+        let conflicts = |sha: &str| pr(1, "open", "conflicting", "dirty", "passing", sha);
+        let w = Fake { queued: Some(7), unread: true, away: std::cell::Cell::new(looks as u32 - 1), ..Default::default() };
+        let (did, _) = run(&w, vec![conflicts("a1"); looks + 4].into_iter().chain([clean.clone()]).collect());
+        assert!(did[0] == "withdraw 7" && did[1].starts_with("ask t1 to fix #1"), "{did:?}");
+        // Not within three minutes: back.
+        let w = Fake { queued: Some(7), unread: true, away: std::cell::Cell::new(u32::MAX), ..Default::default() };
+        let (did, end) = run(&w, vec![conflicts("a1")]);
+        assert_eq!(did, ["withdraw 7", "back #1: it needs its session to resolve its conflicts with dev, and that couldn't be asked (no session)"]);
+        assert!((grace..grace + 3 * POLL_MS).contains(&end), "{end}");
+        // It read it, and ended: once it has been gone for three minutes.
+        let w = Fake { gone: RefCell::new(vec![true; looks + 5].into()), ..Default::default() };
+        let (did, end) = run(&w, vec![behind("a1")]);
+        assert_eq!(did, [back(crate::fixes::ENDED)]);
+        assert!((grace..grace + 3 * POLL_MS).contains(&end), "{end}");
+        // It goes on in another terminal within that time, twice: waited for, and merged when it pushed.
+        let away = [vec![true; looks - 1], vec![false], vec![true; looks - 1], vec![false]].concat();
+        let w = Fake { gone: RefCell::new(away.into()), ..Default::default() };
+        let (did, _) = run(&w, vec![behind("a1"); 2 * looks + 4].into_iter().chain([clean.clone()]).collect());
+        assert_eq!(did, ["merge #1 at a2", "landed #1 by mac"]);
+        // It pushed before it ended: it did its part.
+        let w = Fake { gone: RefCell::new(vec![true; 4 * looks].into()), ..Default::default() };
+        let checks = Pr { checks: crate::prs::Checks { state: "pending".into(), ..Default::default() }, ..clean.clone() };
+        let (did, _) = run(&w, [vec![behind("a1"); 2], vec![checks; 2 * looks], vec![clean.clone()]].concat());
+        assert_eq!(did, ["merge #1 at a2", "landed #1 by mac"]);
+        // Somebody merged it, or closed it, meanwhile: nothing is left to fix.
+        for (state, last) in [("merged", Some("landed #1 by github")), ("closed", Some("withdraw 7"))] {
+            let w = Fake { queued: Some(7), unread: true, gone: RefCell::new(vec![true; 9].into()), ..Default::default() };
+            let (did, _) = run(&w, vec![behind("a1"), pr(1, state, "", "", "", "a1")]);
+            assert_eq!(did.last().map(String::as_str), last, "{state}: {did:?}");
+        }
+        // GitHub brings it up to date itself: there is no session to miss.
+        let w = Fake { no_session: vec![1], gone: RefCell::new(vec![true; 4 * looks].into()), ..Default::default() };
+        let (did, _) = run(&w, vec![behind("a1"); 2 * looks].into_iter().chain([clean]).collect());
+        assert_eq!(did, ["merge #1 at a2", "landed #1 by mac"]);
+    }
+
+    /// Its session is busy, or waits for the user itself: its request stays in its queue, unread.
+    #[test]
+    fn a_request_its_session_doesnt_read_is_the_users_after_an_hour() {
+        let stuck = |sha: &str, state: &str| pr(1, "open", if state == "dirty" { "conflicting" } else { "mergeable" }, state, "passing", sha);
+        let of = |w: &Fake, looks: Vec<Pr>| {
+            w.script(1, looks);
+            let mut chain = Chain::new("m7", "d1", None, "mac", &[stuck("a1", "clean")], 0);
+            (chain.links[0].seen, chain.links[0].agreed) = ("a1".into(), true);
+            let end = run(&mut chain, w, 0);
+            (w.did.borrow()[1..].to_vec(), end, chain)
+        };
+        let waits = || Fake { queued: Some(7), ..Default::default() };
+        // Nobody read it for an hour: the user's, and it waits on there.
+        let (did, end, chain) = of(&waits(), vec![stuck("a1", "dirty")]);
+        assert_eq!(did, ["#1 stays with t1 in Some(7)", "back #1: its session is busy and hasn't read it yet"]);
+        assert!((FIX_MS..FIX_MS + 3 * POLL_MS).contains(&end) && chain.links[0].queued.is_none(), "{end}");
+        // Pushed to meanwhile, and still so: the same request, the same hour.
+        let (did, end, _) = of(&waits(), [vec![stuck("a1", "dirty"); 60], vec![stuck("a2", "dirty")]].concat());
+        assert_eq!(did[0], "#1 stays with t1 in Some(7)");
+        assert!((FIX_MS..FIX_MS + 3 * POLL_MS).contains(&end), "{end}");
+        // GitHub works it out anew for a while: that says nothing of the conflict.
+        let (did, _, _) = of(&waits(), [vec![stuck("a1", "dirty"); 9], vec![stuck("a2", "unknown"); 9], vec![stuck("a2", "dirty")]].concat());
+        assert_eq!(did[0], "#1 stays with t1 in Some(7)", "{did:?}");
+        // And then GitHub can't be asked any more: back, and nobody reads it later.
+        let (did, _, _) = of(&waits(), [vec![stuck("a1", "dirty"); 9], vec![stuck("a2", "unknown"); 9], vec![Pr { state: "?".into(), ..stuck("a2", "") }]].concat());
+        assert_eq!(did, ["withdraw 7", "back #1: GitHub couldn't be asked about it (offline)"]);
+        // Read late: it has its hour from then on.
+        let looks = (FIX_MS / POLL_MS) as u32 - 20;
+        let w = Fake { reads: std::cell::Cell::new(looks), ..waits() };
+        let (did, end, _) = of(&w, vec![stuck("a1", "dirty")]);
+        assert_eq!(did, ["back #1: its session didn't push a fix within 60 minutes (resolve its conflicts with dev)"]);
+        assert!(end >= 2 * FIX_MS - 25 * POLL_MS, "{end}");
+        // What it was asked for is gone before it read it, by somebody else's push: taken back, and that
+        // push is weighed as one nobody asked for.
+        let new = "back #1: a commit pushed since the merge was confirmed brings something its card didn't show: a database migration (db/migrations/0042_orders.sql)";
+        let w = waits();
+        w.brings.borrow_mut().insert("a2".into(), migration());
+        let (did, _, _) = of(&w, vec![stuck("a1", "dirty"), stuck("a1", "dirty"), stuck("a2", "unknown"), stuck("a2", "clean")]);
+        assert_eq!(did, ["withdraw 7", new]);
+        // It is behind only, by then: it is asked for that instead.
+        let (did, _, _) = of(&waits(), vec![stuck("a1", "dirty"), stuck("a1", "dirty"), stuck("a1", "behind")]);
+        assert!(did[0] == "withdraw 7" && did[1].ends_with("bring its branch up to date with dev"), "{did:?}");
+        // Merged by somebody, or closed: nobody needs it any more.
+        for (state, last) in [("merged", "landed #1 by github"), ("closed", "withdraw 7")] {
+            let (did, _, _) = of(&waits(), vec![stuck("a1", "dirty"), stuck("a1", "dirty"), Pr { state: state.into(), ..stuck("a1", "dirty") }]);
+            assert!(did[0] == "withdraw 7" && did.last().unwrap() == last, "{did:?}");
+        }
+        // The user stops the chain: nobody reads later what it asked for. (Read by then, there is nothing to take back.)
+        for (reads, did) in [(0, vec!["withdraw 7"]), (1, vec![])] {
+            let w = Fake { reads: std::cell::Cell::new(reads), ..waits() };
+            w.script(1, vec![stuck("a1", "dirty")]);
+            let mut chain = Chain::new("m7", "d1", None, "mac", &[stuck("a1", "clean")], 0);
+            assert_eq!([0, 1].map(|n| tick(&mut chain, &w, n * POLL_MS)), [Tick::Later, Tick::Later]);
+            chain.stopped = true;
+            assert_eq!([2, 3].map(|n| tick(&mut chain, &w, n * POLL_MS)), [Tick::Over, Tick::Over]);
+            assert_eq!(w.did.borrow()[1..], did);
+        }
+    }
+
     /// PR `n` of a stack: its branch is `part-<n>`.
     fn into(n: u64, base: &str, sha: &str) -> Pr {
         Pr { base: base.into(), head: format!("part-{n}"), ..pr(n, "open", "mergeable", "clean", "passing", sha) }
@@ -953,11 +1207,16 @@ mod tests {
         let (chain, did, _) = of(in_dev(), vec![Pr { state: "merged".into(), ..into(2, "part-1", "b1") }]);
         assert_eq!(did, ["back #2: it was merged into part-1 after that was in dev: what it changes isn't in dev"]);
         assert!(matches!(chain.links[1].step, Step::Back(_)));
-        // The one below landed before the press, and isn't on the card.
-        let w = in_dev();
-        w.script(2, vec![into(2, "part-1", "b1")]);
-        let (_, did, end) = card(&w, &confirmed[1..]);
-        assert_eq!((did, end), (vec!["back #2: part-1 is in dev already: change its base to dev first".to_string()], 0));
+        // It lives on, whatever its name: there is where it goes.
+        let (_, did, _) = of(Fake::default(), vec![into(2, "part-1", "b1")]);
+        assert_eq!(did, ["merge #2 at b1", "landed #2 by mac"]);
+        // Nothing of its stack is on the card: it goes where the card said, and nobody is asked (that would fail here).
+        for look in [into(2, "part-1", "b1"), Pr { state: "merged".into(), ..into(2, "part-1", "b1") }] {
+            let w = Fake { landed: [("part-1", "?")].into(), ..Default::default() };
+            w.script(2, vec![look]);
+            let (chain, did, _) = card(&w, &confirmed[1..]);
+            assert!(chain.links[0].step == Step::Merged && did.last().unwrap().starts_with("landed #2"), "{did:?}");
+        }
         // GitHub can't say: not merged either, and not called merged.
         for (look, last) in [
             (into(2, "part-1", "b1"), "back #2: GitHub couldn't say whether part-1 is in already"),
@@ -1116,6 +1375,14 @@ mod tests {
         for over in ["stuck", "ended"] {
             let (_, last, end) = fixed(&Fake::default(), true, vec![at("a2", "clean", Some((over, "")))], Brings::Changed);
             assert!(last == hasnt && end < 6 * POLL_MS, "{over}: {last} {end}");
+        }
+        // Its reviewer wants changes, and its session has ended: nobody makes them, so that isn't waited for. While it
+        // is there it is, and so is a reviewer that only reads.
+        let looks = (GRACE_MS / POLL_MS) as usize;
+        for (gone, status, why) in [(looks * 9, "changes", "back #1: its reviewer wants changes to its session's fix, and that session has ended"), (looks - 2, "changes", hasnt), (looks * 9, "reviewing", hasnt)] {
+            let w = Fake { gone: RefCell::new([vec![false], vec![true; gone]].concat().into()), ..Default::default() };
+            let (_, last, end) = fixed(&w, true, vec![at("a2", "clean", Some((status, "")))], Brings::Changed);
+            assert!(last == why && (end < FIX_MS) == (why != hasnt), "{status} {gone}: {last} {end}");
         }
         // The same change on a newer base needs nobody; nor does a PR the user confirmed without its reviewer's word.
         assert_eq!(fixed(&Fake::default(), true, vec![at("a2", "clean", seen)], Brings::Same).1, "landed #1 by mac");

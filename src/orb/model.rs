@@ -247,6 +247,9 @@ pub struct Decision {
     /// A merge card's: what the user asked to add to its PRs, as sent to their sessions (`crate::decisions::PrNote`).
     #[serde(deserialize_with = "or_default")]
     pub notes: Vec<crate::decisions::PrNote>,
+    /// What else waits for its session, a line each (`crate::decisions::Decision::too`).
+    #[serde(deserialize_with = "or_default")]
+    pub too: Vec<String>,
 }
 
 /// A decision's hold as the state carries it.
@@ -580,6 +583,7 @@ pub fn adapt(sets: &[QuestionSet], prs: &BTreeMap<String, Pr>, agents: &Value, s
             again: None,
             asked_back: vec![],
             notes: vec![],
+            too: vec![],
         });
     }
 
@@ -651,6 +655,7 @@ pub fn adapt(sets: &[QuestionSet], prs: &BTreeMap<String, Pr>, agents: &Value, s
             again: None,
             asked_back: vec![],
             notes: vec![],
+            too: vec![],
         });
     }
     out

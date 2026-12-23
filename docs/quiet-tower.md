@@ -1949,7 +1949,7 @@ each chain on a thread of its own with a look every 15 s:
     the changes are compared).
   - A guarded file the card didn't show (a migration, auth, secrets, …), or a
     break of something that wasn't broken: back to the user with that reason,
-    the fix the chain asked for too. In a commit nobody asked for, a guarded
+    the fix the chain asked for too. A file that moves counts where it was, too. In a commit nobody asked for, a guarded
     file the card did show counts as well when it is changed again. What
     another PR of the same stack showed counts as shown, but only just as that
     one showed it; what goes into dev was not shown for a PR into main. A
@@ -1963,16 +1963,17 @@ each chain on a thread of its own with a look every 15 s:
   Another base after the press is back as well, except the one GitHub gives a
   PR when the PR it was stacked on lands. A branch that lives on (dev, main, …)
   leads nowhere else.
-- **Never into a branch that has landed.** A PR stacked on one that is in
-  already would stay behind there (`prs::landed`: that branch's own PR is
-  merged, none of it is open, and it went no further; not dev, main, the
-  repo's default branch, or one many PRs went into). The chain waits for
-  GitHub to move it on, five minutes, then it is back: "part-1 is in dev
-  already, and GitHub hasn't moved it there: change its base to dev first".
-  Was the PR below it not on the card, it is back at once.
-  A merge of one PR, on the Mac or a phone, says so at once. One somebody
-  merged there after it had landed isn't called merged; the chain stops with
-  what is missing. The same when the PR below it was closed.
+- **Never into the branch of a PR of the same chain that is in.** A PR
+  stacked on it would stay behind there, also when somebody pushed to that
+  branch since. The chain waits for GitHub to move it on, five minutes, then
+  it is back: "part-1 is in dev already, and GitHub hasn't moved it there:
+  change its base to dev first". One somebody merged there after that isn't
+  called merged; the chain stops with what is missing. The same when the PR
+  below it was closed. Not for a branch that lives on (`prs::landed`: dev,
+  main, the repo's default, one ten PRs went into, or one with another PR of
+  its own open). A PR with nothing of its stack on the card goes where the
+  card says: that a branch was merged once says nothing about it, since
+  those that live on have all sorts of names.
 - **Its card stays.** While a chain still has to merge a PR, the card keeps
   it, whatever it waits for (`Book::in_chain`): its reviewer reading the
   repair doesn't take the card away and bring it again.
@@ -1989,7 +1990,15 @@ each chain on a thread of its own with a look every 15 s:
   that only fell behind and has no session left is brought up to date on
   GitHub (`gh pr update-branch`). Its push is waited for (up to an hour),
   then GitHub and its checks, then it is merged at its new head. The rest
-  of the chain is never put back to the user for it.
+  of the chain is never put back to the user for it. A session that ended
+  isn't waited for: is it not there again within three minutes, in another
+  terminal, the PR is back. Did it never read the request, that is taken back
+  at once, and asked anew when it is there. The same when it pushed its fix,
+  and its reviewer wants changes to it. A request unread for an hour, as the
+  session is busy: the PR is back too, and the request waits on in its queue
+  (see "A PR that conflicts"). It is taken back when nobody needs it any
+  more: the chain is stopped, somebody merged or closed the PR, or somebody
+  else's push did what it asked for.
 - **Back to the user, once.** Only what can't be fixed: checks that still
   fail after its fix, conflicts still there after it, a draft, a rule of
   GitHub's that blocks it (a required review), a merge GitHub refuses three
@@ -2366,7 +2375,10 @@ functionality (`src/impact.rs`):
   was merged. Read is GitHub's own test merge, when it is of the PR's head
   into the base's newest commit; else the head compared with that commit,
   without the files that are the same in both and, when the two merge
-  without a conflict, without removed lines the base no longer has. The
+  without a conflict, without removed lines the base no longer has. Its
+  files are those in that diff and those in GitHub's own list for the same
+  commits, a file that moved by its old name too; a PR whose list isn't
+  whole counts as not read. The
   base's newest commit is asked once a minute: when it moved, the PR is
   read again (searched again only when what it changes differs), and the
   reasons its files gave before are replaced; its plan's stay, and so does
@@ -2461,6 +2473,37 @@ worked out from GitHub and git, never from what sessions say:
   restart starts warm. Measured on the user's tracked PRs (9 spaces, 3
   repos): about 12 s the first time, about 4 s after a restart.
 
+### A PR that conflicts
+
+A PR that conflicts with its base, or fell behind it where the repo wants
+branches up to date, is its session's to fix first (`crate::fixes`). It is on
+no merge card for as long as that session has it.
+
+- **By itself** the tower asks only the PR's own session, once for each
+  commit and twice at most, through its queue.
+- **The card comes** once GitHub says the PR merges cleanly, or when the
+  session says it can't, its second try didn't do it, or an hour went by
+  without a push since it read the message. It also comes when nobody has the
+  PR. Is its session gone, or Herdr doesn't answer for it, it is looked for
+  again for three minutes, as it may go on in another terminal, and asked if
+  it is there. The same when it ended before it read the message, which is
+  taken back at once, or with nothing pushed. A PR the tower knows no session
+  of has its card at once. The card says which, and has the button.
+- **A session that is busy** for an hour, or waits for you itself, and hasn't
+  read the message: the card comes and says "its session is busy and hasn't
+  read it yet". The message stays in its queue, and whichever comes first has
+  the PR: takes the session it up, the card goes by itself, and the hour for
+  its push counts from then.
+- **One card, not two.** Has that session a card of its own with you, no
+  second one comes: that card says "Its PR #12 has a conflict, too." Dismiss
+  it or put it on hold, and the conflict has its own card. Answer it, and the
+  session goes on: its hour counts anew.
+- **"Resolve conflicts"** (`tower pr resolve <pr>`) asks the PR's own
+  session. Is that gone, or was it too busy to read the message (which is
+  taken back first; is it reading it that moment, it has it), another one of the space in the PR's repo has it
+  that is free: at its prompt, nothing running or waiting for it, no reviewer
+  and no planner. Else a new one is started.
+
 ### A check that failed
 
 GitHub calls two different things a failed check: one that ran and found
@@ -2488,8 +2531,9 @@ by GitHub's words: it had a machine, and one of its steps ended in failure.
   the second when the repair is pushed and a check fails again, whatever the
   switch below says. The card comes back once the checks
   passed (not while they run again), or after the second try, or an hour
-  without a push, or when the session says it can't (`tower pr cant-fix`),
-  each with the reason on it.
+  without a push, or when the session says it can't (`tower pr cant-fix`) or
+  ended, each with the reason on it. A session that isn't there, or is too
+  busy to read the message: as for a conflict (above).
 - **By itself** the tower asks only with `[prs] repair_failed_checks =
   true` in config.toml, and only the PR's own session. Is that gone, nobody
   else is asked and none is started: the card is there, says so, and has the

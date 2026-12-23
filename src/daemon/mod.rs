@@ -377,7 +377,7 @@ pub fn run() -> Result<()> {
     };
     running.start();
     // "Merge all N": a merge card's PRs, merged in order by the tower.
-    merges::Merges::new(shared.clone(), prs.clone(), sendq.clone()).start();
+    merges::Merges::new(shared.clone(), prs.clone(), sendq.clone(), decisions.clone()).start();
     // What each PR in the merge queue does, in words (its description summarized); one without asks its session for one.
     describe::start(prs.clone(), sendq.clone());
     // What each question in front of the user is about, in a sentence or two.
@@ -385,7 +385,7 @@ pub fn run() -> Result<()> {
     // A YouTrack ticket for each PR sessions open in the owners' repos (`[youtrack]`, off unless turned on).
     youtrack::start(prs.clone());
     // A PR in the user's merge queue that conflicts with its base (or fell behind it): its session fixes it first.
-    fixes::start(prs.clone(), std::sync::Arc::new(fixes::Real { sendq: sendq.clone(), gh: prs.gh().to_path_buf() }));
+    fixes::start(prs.clone(), std::sync::Arc::new(fixes::Real { sendq: sendq.clone(), gh: prs.gh().to_path_buf(), decisions: decisions.clone() }));
     // What the tower opened for the user lately, to show with the reply and to undo.
     let acts = acts::Acts::open(shared.clone(), hub.clone());
     // Where each space's changes stand: open, on dev, on prod (from GitHub, never from what sessions say).
@@ -576,6 +576,8 @@ impl Daemon {
         let prs = self.prs.carry_over(from, to, &name, space.as_deref());
         let reviews = self.reviews.carry_over(from, to, t.and_then(crate::hc::created_ms));
         self.decisions.carry_over(from, to, space.as_deref());
+        // What waits for it goes with it (a notice about one of those PRs, too).
+        self.sendq.follow(from, to);
         sessions::registry().moved(from, to, origin);
         eprintln!(
             "[sessions] {to} goes on with {from}'s conversation: {} PR(s) and {} review(s) are its now{}",
@@ -909,21 +911,21 @@ fn sync_merges(decisions: &decisions::Decisions, prs: &crate::prs::Prs) {
 /// and every checkout under `roots`), which makes it a breaking change
 /// when anything uses what it removes or changes.
 fn score_found(plans: &plans::Plans, gh: &std::path::Path, pr: &crate::prs::Pr, roots: &[std::path::PathBuf]) -> crate::prscore::Scored {
-    let (files, sha, impact) = match crate::prs::fetch_merging(gh, &pr.repo, pr.number) {
+    let (files, names, sha, impact) = match crate::prs::fetch_merging(gh, &pr.repo, pr.number) {
         Ok(m) => {
             let i = crate::impact::of_pr(&pr.repo, &m, roots);
             eprintln!("[prs] {}: {}", pr.key(), i.line());
-            (m.paths(), m.head, Some(i))
+            (m.paths(), m.names(), m.head, Some(i))
         }
         Err(e) => {
             eprintln!("[prs] {}: couldn't read what merging it changes: {e:#}", pr.key());
-            (vec![], String::new(), None)
+            (vec![], vec![], String::new(), None)
         }
     };
     // Its prediction, by its title and its files: none when it shows it is none. Matched last,
     // just before it is kept: a revision while its diff was read (a second or two) is seen here,
     // and one after it is kept offers it its predictions (`Plans::late_link`).
-    let predicted = plans.match_pr(pr, &files);
+    let predicted = plans.match_pr(pr, &names);
     let mut real = crate::prscore::real_score(&pr.title, &files);
     if let Some(i) = &impact {
         real = crate::prscore::union(&real, &i.score());
@@ -1676,7 +1678,7 @@ impl Daemon {
     /// this daemon's queue and sessions: the PR's view, its fix, its chip's
     /// line, and whether someone was asked now (false: one is on it already).
     pub fn resolve_pr(&self, key: &str, by: &str) -> anyhow::Result<serde_json::Value> {
-        let hands = fixes::Real { sendq: self.sendq.clone(), gh: self.prs.gh().to_path_buf() };
+        let hands = fixes::Real { sendq: self.sendq.clone(), gh: self.prs.gh().to_path_buf(), decisions: self.decisions.clone() };
         let (pr, asked) = fixes::resolve(&self.prs, &hands, key, by, crate::history::now_ms())?;
         Ok(serde_json::json!({ "pr": pr.view(), "fix": pr.fix, "line": crate::fixes::line(&pr), "asked": asked }))
     }

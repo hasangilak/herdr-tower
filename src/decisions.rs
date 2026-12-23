@@ -575,6 +575,11 @@ pub struct Decision {
     /// (`Book::take_back`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub raised_by: Vec<String>,
+    /// What else waits for its session, a line each: a PR of its own with a
+    /// conflict it is too busy to hear of (`fixes::beside_line`). Made anew
+    /// with each look at the PRs (`Book::sync_merges`).
+    #[serde(skip)]
+    pub too: Vec<String>,
 }
 
 /// A session a decision's answer went to: as the reply to its question set,
@@ -778,6 +783,7 @@ impl Decision {
             "again": self.again.as_ref().map(|b| json!({ "why": b.why, "at_ms": b.at_ms })),
             "asked_back": self.asked_back.iter().filter(|a| !a.reading).map(|a| json!({ "n": a.n, "words": a.words, "at_ms": a.at_ms, "answer": a.answer, "by": a.by, "answered_ms": a.answered_ms })).collect::<Vec<_>>(),
             "notes": self.notes,
+            "too": self.too,
         })
     }
 
@@ -2551,7 +2557,21 @@ impl Book {
         self.settle_merge_raises(prs, now, &mut ch);
         // What a decision on hold waits for merged: it comes back.
         self.wake_on_merged(prs, now);
+        // A PR whose session has a card of its own and hasn't read what is asked of it: that card says so.
+        for d in &mut self.open {
+            d.too = prs.iter().filter(|p| p.fix.as_ref().is_some_and(|f| f.beside.as_ref() == Some(&d.id))).filter_map(crate::fixes::beside_line).collect();
+        }
         ch
+    }
+
+    /// The cards the session at `address` has open with the user itself: not on hold, no merge's, and nobody else's too.
+    pub fn cards_of(&self, address: &str) -> Vec<String> {
+        self.open.iter().filter(|d| d.state == State::Open && !d.held() && d.kind != Kind::Merge && d.sessions.len() == 1 && d.sessions[0].address == address).map(|d| d.id.clone()).collect()
+    }
+
+    /// The user dismissed it, or put it on hold.
+    pub fn set_aside(&self, id: &str) -> bool {
+        self.open.iter().any(|d| d.id == id && d.held()) || self.closed.iter().any(|d| d.id == id && d.state == State::Dismissed)
     }
 
     /// Merge raises (`tower raise --why merge`) about a PR the tower
@@ -5125,6 +5145,40 @@ mod tests {
         b.sync_merges(&[], 5 * MIN);
         assert!(b.settled_prs.is_empty());
         assert!(b.space_over("Shop", true, 6 * MIN).closed.is_empty());
+    }
+
+    /// A PR whose session is too busy to hear of its conflict, and has a card with the user: that card says so.
+    #[test]
+    fn a_sessions_own_card_says_what_its_pr_waits_for() {
+        let mut b = Book::default();
+        let raised = |b: &mut Book, at: &str, text: &str| b.raise(Raise { who: who(at), space: Some("Shop".into()), text: text.into(), ..Default::default() }, MIN).id;
+        let (own, other) = (raised(&mut b, "t1", "Tabs or a sidebar?"), raised(&mut b, "t2", "Which port?"));
+        let p = pr(88, "dev", "t1", "Shop", "passing");
+        b.sync_merges(std::slice::from_ref(&p), MIN);
+        assert_eq!((b.cards_of("t1"), b.cards_of("t2"), b.cards_of("t3")), (vec![own.clone()], vec![other.clone()], vec![]), "its merge card is none of its own");
+        let fix = crate::fixes::Fix { what: "conflicts".into(), to: "t1".into(), queued: Some(7), beside: Some(own.clone()), ..Default::default() };
+        let conflicts = Pr { mergeable: "conflicting".into(), fix: Some(fix), ..p.clone() };
+        b.sync_merges(&[conflicts.clone()], 2 * MIN);
+        let too = |b: &Book, id: &str| b.open.iter().find(|d| d.id == id).unwrap().view(false)["too"].clone();
+        assert_eq!((too(&b, &own), too(&b, &other)), (json!(["Its PR #88 has a conflict, too."]), json!([])));
+        assert!(!b.open.iter().any(|d| d.kind == Kind::Merge), "and there is no second card");
+        // What it says besides is nothing new of its own: a hold isn't ended by it.
+        let d = b.open.iter().find(|d| d.id == own).unwrap();
+        assert_eq!(d.update_since(&Decision { too: vec![], ..d.clone() }.seen()), None);
+        // Merged by somebody, or no longer in the way: gone from it.
+        b.sync_merges(&[Pr { state: "merged".into(), ..conflicts }], 3 * MIN);
+        assert_eq!(too(&b, &own), json!([]));
+        // One several sessions wait for is none of its own: "its PR" would say nothing there.
+        let both = b.raise_for(Raise { who: who("t6"), space: Some("Shop".into()), text: "Is the account's limit raised?".into(), ..Default::default() }, vec![Who::new("t7", "s-t7")], 3 * MIN).id;
+        assert!(b.open.iter().any(|d| d.id == both && d.sessions.len() == 2) && b.cards_of("t6").is_empty() && b.cards_of("t7").is_empty());
+        // On hold, or dismissed: set aside. Answered is neither.
+        assert!(!b.set_aside(&own));
+        b.hold(&own, "later", "mac", 4 * MIN).unwrap();
+        assert!(b.set_aside(&own) && b.cards_of("t1").is_empty());
+        b.unhold(&own, "", 5 * MIN).unwrap();
+        b.dismiss(&own, 6 * MIN).unwrap();
+        b.answered(&other, "4040", 6 * MIN);
+        assert_eq!((b.set_aside(&own), b.set_aside(&other), b.cards_of("t2").is_empty()), (true, false, true));
     }
 
     #[test]

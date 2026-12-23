@@ -115,6 +115,10 @@ impl Held {
             news = news.max(if answers(d) > answers(first) { News::Answer } else { News::More });
             (d.back, d.again) = (first.back.clone(), first.again.clone());
         }
+        if first.too != d.too {
+            d.too = first.too.clone();
+            news = news.max(News::More);
+        }
         news = news.max(keep(&first.why, &mut d.why, News::More));
         news = news.max(keep(&first.space, &mut d.space, News::More));
         if first.scores != d.scores {

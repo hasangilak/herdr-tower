@@ -613,9 +613,8 @@ card_under_gb = 5    # you get one card (earlier when a PR has waited 30 minutes
   `--force` they open it anyway: only for your own wish to have it now. What
   you press on the Mac or the phone, or type in a shell of your own, opens,
   in a bug space too (its own room and memory count there as before). A
-  reviewer waits under its review, a bug space in its line, a session for a
-  PR's conflicts until there is room (*Resolve conflicts* opens it at once),
-  a planner for new findings with them, and a start that waits for another
+  reviewer waits under its review, a bug space in its line, a planner for
+  new findings with them, and a start that waits for another
   task in the queue: once it could go, its space's tower hears of it one
   time, and `tower queue force <id>` opens it when you want it now. Each
   opens by itself once there is room.

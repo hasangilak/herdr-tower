@@ -462,6 +462,16 @@ impl Decisions {
     /// The open merge cards: each one's id, space and PRs (repo, number).
     /// The PRs (`owner/name#n`) whose merge card the user put on hold
     /// (not the tower's own wait of a merge raise for its card).
+    /// `Book::cards_of`, for `daemon::fixes`.
+    pub fn cards_of(&self, address: &str) -> Vec<String> {
+        lock(&self.book).cards_of(address)
+    }
+
+    /// `Book::set_aside`.
+    pub fn set_aside(&self, id: &str) -> bool {
+        lock(&self.book).set_aside(id)
+    }
+
     pub fn held_merge_prs(&self) -> Vec<String> {
         lock(&self.book).held_merge_prs()
     }
