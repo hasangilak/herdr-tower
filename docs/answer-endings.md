@@ -61,13 +61,20 @@ history; "note" is said to the user (`tower history` keeps it too).
 
 ## F. Words typed on a card that are read first ("is it a question?")
 
+Such words stay the card's own until somebody has them: they are noted as going
+in, sent, or a tower has the question. A card that is over by itself before
+that gives them back.
+
 | | How it ends | Who hears | Test |
 |---|---|---|---|
 | F1 | They settle it | As above. When the user did something else with the card meanwhile, nothing is said: it was them. On hold: told | `what_the_user_does_meanwhile_wins_over_the_reading`, `a_hold_while_the_words_are_read_wins` |
-| F2 | The card is over by itself before they were read | The words come back in a note, with a line in the record, which doesn't call the card answered. In a muted space and of a held card too. Asked again, the card is said again. Not when they typed the same in the terminal, or dismissed the card | `words_on_a_card_that_is_over_meanwhile_go_back_to_the_user`, `a_dismissed_card_gives_no_words_back`, `words_come_back_in_a_muted_space_and_of_a_held_card`, `a_merge_that_goes_through_while_words_are_read_gives_them_back`, `the_record_says_what_was_not_sent`, `a_question_whose_card_gave_words_back_is_said_when_it_is_asked_again` |
+| F2 | The card is over by itself before they were read | The words come back in a note, with a line in the record, which doesn't call the card answered. In a muted space and of a held card too. Asked again, the card is said again. A file that came with them is named. Not when they typed the same in the terminal (of a raised card too), answered it otherwise since, or dismissed the card | `words_on_a_card_that_is_over_meanwhile_go_back_to_the_user`, `a_dismissed_card_gives_no_words_back`, `words_come_back_in_a_muted_space_and_of_a_held_card`, `a_merge_that_goes_through_while_words_are_read_gives_them_back`, `the_record_says_what_was_not_sent`, `a_question_whose_card_gave_words_back_is_said_when_it_is_asked_again`, `the_same_words_in_the_terminal_of_a_raised_card_are_not_given_back`, `a_file_comes_back_with_its_words` |
 | F3 | The card is over between reading and sending | As F2 | `words_that_find_their_card_over_go_back_to_the_user` |
 | F4 | As F2, across a restart | As F2, once there is somebody to say it | `words_that_were_being_read_at_a_stop_go_back_when_their_card_is_over_at_the_start` |
-| F5 | They can't go in and the card is open | The card says why, with their start. Longer ones come back in a note beside it. When it was typed and not taken, B4 says it, once | `long_words_that_cant_go_in_are_not_cut_off`, `words_read_first_and_not_taken_are_told_once`, `words_that_the_card_offers_in_a_moment_are_not_told_twice` |
+| F5 | They can't go in and the card is open | The card says why, with their start. Longer ones come back in a note beside it. Short ones stay the card's, and come back in a note when it is over by itself. When it was typed and not taken, B4 says it, once | `long_words_that_cant_go_in_are_not_cut_off`, `words_read_first_and_not_taken_are_told_once`, `words_that_the_card_offers_in_a_moment_are_not_told_twice`, `short_words_that_cant_go_in_come_back_with_their_card`, `words_given_twice_and_an_error_are_told_once` |
+| F6 | They ask something, no tower has the question (not yet, or none can be reached), and the card is over by itself | As F2, across a restart too | `a_question_no_tower_has_comes_back_with_its_card`, `a_question_no_tower_had_at_a_stop_comes_back_with_its_card` |
+| F7 | The tower stops after they were read as an answer, before that is noted as going in | After the start the card says that nobody can tell whether they went in, and they come back in a note. Noted by then, it is C5 or D | `an_answer_the_tower_stopped_on_is_told_at_the_start`, `a_stop_on_an_answer_whose_card_was_over_tells_it_once` |
+| F8 | A tower answers the card (on the user's earlier words) while newer ones are read | As F2: the newer ones come back | `a_towers_answer_leaves_newer_words_the_users` |
 
 ## G. A raised card: its answer goes through the queue
 
@@ -77,4 +84,4 @@ history; "note" is said to the user (`tower history` keeps it too).
 | G2 | Not taken after its tries, its session gone, or parked for a week | It is kept, and a tower is told each time | `what_is_lost_three_times_is_not_typed_again`, `a_parked_instruction_expires_after_a_week_and_is_kept` |
 | G3 | The user had told the session themselves | Record, and the tower | `what_the_user_already_told_a_session_is_not_sent_again` |
 | G4 | It was for several sessions and one can't be sent it | A note names the one that didn't get it, and why, with a line in the record. (In a question set, such a session has its own card still) | `an_answer_that_only_some_sessions_got_says_which_did_not`, `words_about_prs_say_which_session_did_not_get_them`, `an_answer_that_was_not_sent_keeps_its_row_beside_a_card` |
-| G5 | The card names no session | The tower that raised it hears that the answer is its to act on, and the user nothing. When no tower can take it, the user hears, with a line in the record | `an_answer_nobody_is_there_for_goes_to_the_tower_that_raised_it` |
+| G5 | The card names no session | The tower that raised it (one of them, when several did) hears that the answer is its to act on, and the user nothing. When no tower can take it, the user hears, with a line in the record | `an_answer_nobody_is_there_for_goes_to_the_tower_that_raised_it` |

@@ -33,7 +33,7 @@ use super::asks::heard;
 use super::decisions::unheard::OVER;
 use super::decisions::{Decisions, Refused};
 use crate::asked_back;
-use crate::decisions::{Decision, Kind, State};
+use crate::decisions::{Decision, Kind, Nobodys, State};
 
 /// Whether words typed on a card settle it: (the card, the words).
 pub type Reads = Arc<dyn Fn(&str, &str) -> Result<bool> + Send + Sync>;
@@ -74,14 +74,15 @@ fn card(d: &Decision) -> String {
 pub fn first(d: &Decisions, id: &str, body: &Value, submit: bool, reads: Reads, then: Then) -> Option<Value> {
     let it = d.get(id).filter(|it| it.closed_ms.is_none() && crate::decisions::act(it, body, submit).is_ok())?;
     let Some(words) = asked_back::words(body).filter(|w| on_a_card(body) && asked_back::may_ask(w)) else {
-        // It takes the place of words still being read. (On a merge card each says something of its own.)
-        if it.kind != Kind::Merge {
+        // It takes the place of words still being read. (On a merge card each says something of its
+        // own. And a tower's answer isn't theirs: those come back to them when the card is over.)
+        if on_a_card(body) && it.kind != Kind::Merge {
             d.change(|b, _| b.stop_reading(id));
         }
         return None;
     };
-    let at = d.change(|b, now| b.read_words(id, &words, now))?;
-    let (me, id2, words2, merge) = (d.clone(), id.to_string(), words, it.kind == Kind::Merge);
+    let at = d.change(|b, now| b.read_words(id, &words, &asked_back::files(body), now))?;
+    let (me, id2, words2, files, merge) = (d.clone(), id.to_string(), words, asked_back::files(body), it.kind == Kind::Merge);
     let work = move || {
         let settle = reads(&card(&it), &words2).unwrap_or_else(|e| {
             eprintln!("[decisions] {id2}: the words typed on it couldn't be read ({e:#}): taken for a question");
@@ -93,10 +94,11 @@ pub fn first(d: &Decisions, id: &str, body: &Value, submit: bool, reads: Reads, 
             // said, though a card on hold is silent else, and out of the queue.
             let line = asked_back::held_line(&words2);
             if let Some(held) = me.get(&id2).filter(|c| c.again.as_ref().is_some_and(|b| b.why == line && b.at_ms == at)) {
-                if asked_back::cut(&words2) {
-                    me.words_back(&held, &words2, "it was put on hold meanwhile");
-                } else {
+                // (Its line says them all: they stay the card's, until it is over.)
+                if held.nobodys.iter().any(|n| n.at_ms == at && n.on_a_line()) {
                     me.say(&Decision { hold: None, ..held }, line.trim_end_matches(" Typed"));
+                } else if let Some(n) = me.change(|b, _| b.went_in(&id2, at)) {
+                    me.words_back(&held, &n, "it was put on hold meanwhile");
                 }
             }
             return;
@@ -105,22 +107,23 @@ pub fn first(d: &Decisions, id: &str, body: &Value, submit: bool, reads: Reads, 
             eprintln!("[decisions] {id2}: the user asks something back on it");
             return hand_on(&me, &card, at, &then.ask);
         }
-        match (then.answer)() {
-            Ok(_) => {}
+        // (Theirs to give back only while they are the card's: `Decision::nobodys`.)
+        let (done, taken) = ((then.answer)(), || me.change(|b, _| b.went_in(&id2, at)));
+        match done {
             // It was over by then: by itself, or they dismissed it in that moment.
-            Err(Refused::Closed { state: State::Dismissed, .. }) => {}
-            Err(Refused::Closed { .. } | Refused::Unknown(_)) => me.words_back(&it, &words2, OVER),
+            Ok(_) | Err(Refused::Closed { state: State::Dismissed, .. }) => drop(taken()),
             // (Its card says so itself, with their words as one of its answers, or a note does.)
-            Err(Refused::Changed(why)) if heard(&why) => {}
-            Err(Refused::Questions(all)) if all.iter().any(|(_, why)| heard(why)) => {}
+            Err(Refused::Changed(why)) if heard(&why) => drop(taken()),
+            Err(Refused::Questions(all)) if all.iter().any(|(_, why)| heard(why)) => drop(taken()),
+            Err(Refused::Closed { .. }) => taken().into_iter().for_each(|n| me.words_back(&it, &n, OVER)),
+            Err(Refused::Unknown(_)) => me.words_back(&it, &Nobodys { words: words2, files, ..Default::default() }, OVER),
             // Its sender was told that it is being read: the card says that it didn't go in.
             Err(e) => {
-                let why = format!("Your answer \"{}\" didn't go in ({e}). Tried", crate::gist::cut_at_word(&words2, 160));
-                me.change(|b, now| b.say_on(&id2, &why, now));
-                if me.get(&id2).is_none_or(|c| c.closed_ms.is_some()) {
-                    me.words_back(&it, &words2, OVER);
-                } else if asked_back::cut(&words2) {
-                    me.words_back(&it, &words2, &format!("{} (its card is still open)", e.to_string().trim_end_matches('.')));
+                let why = format!("Your answer \"{}\" didn't go in ({e}). Tried", asked_back::quoted(&words2));
+                if let Some(n) = me.change(|b, now| b.not_in(&id2, at, &why, now)) {
+                    let open = me.get(&id2).is_some_and(|c| c.closed_ms.is_none());
+                    let why = if open { format!("{} (its card is still open)", e.to_string().trim_end_matches('.')) } else { OVER.into() };
+                    me.words_back(&it, &n, &why);
                 }
             }
         }
@@ -132,6 +135,17 @@ pub fn first(d: &Decisions, id: &str, body: &Value, submit: bool, reads: Reads, 
     // (A merge card stays open whatever is typed on it.)
     let state = if merge { "open" } else { "answering" };
     Some(json!({ "ok": true, "id": id, "state": state, "reading": true }))
+}
+
+/// Carries out an answer that wasn't read first (`answer`). The user's own
+/// takes the place of what they typed on the card before and nobody has;
+/// refused, it takes nobody's.
+pub fn instead<T>(d: &Decisions, id: &str, body: &Value, answer: impl FnOnce() -> Result<T, Refused>) -> Result<T, Refused> {
+    if !on_a_card(body) {
+        return answer();
+    }
+    let was = d.change(|b, now| b.answers_else(id, now));
+    answer().inspect_err(|_| d.change(|b, _| b.answers_not_else(id, was)))
 }
 
 /// Asks the tower of the card's space what was typed on `card` at `at`. If it can't be reached, the card says so.
@@ -160,8 +174,9 @@ fn hand_on(d: &Decisions, card: &Decision, at: u64, ask: &Asks) {
 
 /// Words that were being read when the daemon stopped: a question each, so
 /// their cards stay open and nothing is lost. And the questions that no tower
-/// had yet: asked now.
+/// had yet: asked now. An answer that went in at that moment: its card says so.
 pub fn resume(d: &Decisions, ask: impl Fn(Option<&str>, &str) -> Result<()> + Send + Sync + 'static) {
+    d.cut_off();
     let left: Vec<(String, u64)> = d.change(|b, _| b.unasked());
     if left.is_empty() {
         return;
@@ -301,7 +316,7 @@ pub(crate) mod tests {
                 notes.lock().unwrap().push(format!("{}: {note}", space.unwrap_or("-")));
                 Ok(())
             });
-            first(&self.d, id, &body, true, self.reads.clone(), Then { answer: Box::new(now.clone()), ask }).map_or_else(now, Ok)
+            first(&self.d, id, &body, true, self.reads.clone(), Then { answer: Box::new(now.clone()), ask }).map_or_else(|| instead(&self.d, id, &body, now), Ok)
         }
 
         fn state(&self, id: &str) -> State {
@@ -408,11 +423,11 @@ pub(crate) mod tests {
         for k in [1, TRIES] {
             let r = rig();
             let id = r.raise();
-            let at = r.d.change(|b, now| b.read_words(&id, "which menu is it?", now)).unwrap();
+            let at = r.d.change(|b, now| b.read_words(&id, "which menu is it?", &[], now)).unwrap();
             let card = r.d.change(|b, _| b.words_read(&id, at, false)).unwrap();
             // (Another one waits beside it: that is no reason to go on with this one.)
             thread::sleep(Duration::from_millis(2));
-            let other = r.d.change(|b, now| b.read_words(&id, "and who made it?", now)).unwrap();
+            let other = r.d.change(|b, now| b.read_words(&id, "and who made it?", &[], now)).unwrap();
             r.d.change(|b, _| b.words_read(&id, other, false)).unwrap();
             let tries = Arc::new(Mutex::new(0));
             let (d, i, n) = (r.d.clone(), id.clone(), tries.clone());
@@ -444,7 +459,7 @@ pub(crate) mod tests {
         let r = rig();
         let id = r.raise();
         let ask = |words: &str, there: bool| {
-            let at = r.d.change(|b, now| b.read_words(&id, words, now)).unwrap();
+            let at = r.d.change(|b, now| b.read_words(&id, words, &[], now)).unwrap();
             let card = r.d.change(|b, _| b.words_read(&id, at, false)).unwrap();
             let to: Asks = Box::new(move |_, _| if there { Ok(()) } else { anyhow::bail!("brain-absent") });
             hand_on(&r.d, &card, at, &to);
@@ -500,7 +515,7 @@ pub(crate) mod tests {
         for there in [true, false] {
             let r = rig();
             let id = r.raise();
-            let at = r.d.change(|b, now| b.read_words(&id, "which menu is it?", now)).unwrap();
+            let at = r.d.change(|b, now| b.read_words(&id, "which menu is it?", &[], now)).unwrap();
             let card = r.d.change(|b, _| b.words_read(&id, at, false)).unwrap();
             let nobody: Asks = Box::new(|_, _| anyhow::bail!("brain-absent"));
             hand_on(&r.d, &card, at, &nobody);
@@ -592,7 +607,7 @@ pub(crate) mod tests {
         let shared = || crate::daemon::state::Shared::new(crate::daemon::state::State::new("ptt", "test", "test"));
         let before = rig_of(Decisions::at(shared(), path.clone()));
         let id = before.raise();
-        let at = before.d.change(|b, now| b.read_words(&id, "which menu is it?", now)).unwrap();
+        let at = before.d.change(|b, now| b.read_words(&id, "which menu is it?", &[], now)).unwrap();
         before.d.change(|b, _| b.words_read(&id, at, false)).unwrap();
         let notes: Log = Arc::default();
         for _ in 0..3 {
@@ -621,7 +636,7 @@ pub(crate) mod tests {
             d.dismiss(&id2).unwrap();
             anyhow::bail!("brain-absent")
         });
-        let at = r.d.change(|b, now| b.read_words(&id, "which menu is it?", now)).unwrap();
+        let at = r.d.change(|b, now| b.read_words(&id, "which menu is it?", &[], now)).unwrap();
         let card = r.d.change(|b, _| b.words_read(&id, at, false)).unwrap();
         hand_on(&r.d, &card, at, &ask);
         assert_eq!(*tries.lock().unwrap(), 1);
@@ -851,7 +866,7 @@ pub(crate) mod tests {
         use crate::daemon::asks::tests::{deciding, open_question};
         let (a, d, _) = deciding(|| Level::Decisions);
         let (_, id) = open_question(&a, &d, "tw-r1");
-        let at = d.change(|b, now| b.read_words(&id, "what is in it?", now)).unwrap();
+        let at = d.change(|b, now| b.read_words(&id, "what is in it?", &[], now)).unwrap();
         // Another session asks: the questions are looked through again.
         open_question(&a, &d, "tw-r2");
         assert_eq!(d.get(&id).unwrap().state, State::Answering);
@@ -870,7 +885,7 @@ pub(crate) mod tests {
         use crate::daemon::asks::tests::{deciding, open_question};
         let (a, d, _) = deciding(|| Level::Decisions);
         let (_, id) = open_question(&a, &d, "tw-r4");
-        let at = d.change(|b, now| b.read_words(&id, "yes, why not?", now)).unwrap();
+        let at = d.change(|b, now| b.read_words(&id, "yes, why not?", &[], now)).unwrap();
         d.hold_with(&id, "wait for Monday", false, "mac").unwrap();
         // (No second session joins its card any more. What ends a hold by itself, `wake`, does it so.)
         d.change(|b, now| b.unhold(&id, "it came up again", now)).unwrap();
@@ -887,7 +902,7 @@ pub(crate) mod tests {
         let shared = || crate::daemon::state::Shared::new(crate::daemon::state::State::new("ptt", "test", "test"));
         let before = rig_of(Decisions::at(shared(), path.clone()));
         let id = before.raise();
-        before.d.change(|b, now| b.read_words(&id, "which menu is it?", now)).unwrap();
+        before.d.change(|b, now| b.read_words(&id, "which menu is it?", &[], now)).unwrap();
         let after = Decisions::at(shared(), path.clone());
         let notes: Log = Arc::default();
         for _ in 0..2 {
@@ -997,7 +1012,7 @@ pub(crate) mod tests {
         let before = Decisions::at(shared(), path.clone());
         before.sync_questions(&a.list(), &|_| State::Stopped, &|| true);
         let id = before.for_question(&a.list()[0].id)[0].clone();
-        before.change(|b, now| b.read_words(&id, WORDS, now)).unwrap();
+        before.change(|b, now| b.read_words(&id, WORDS, &[], now)).unwrap();
         let after = Decisions::at(shared(), path.clone());
         after.sync_questions(&[], &|_| State::Stopped, &|| true);
         assert_eq!((after.get(&id).unwrap().state, after.get(&id).unwrap().answer.as_str()), (State::Stopped, ""));
@@ -1042,10 +1057,10 @@ pub(crate) mod tests {
             r.said.lock().unwrap().clear();
             r.decide(&id, json!({ "other": "Go on.", "by": "mac" })).unwrap();
             let said = log(&r.said);
-            let wants = "Your answer to \"Shall both go on?\" reached shop app, but not shop api (no such session).\n\nYour answer: \"Go on.\"";
+            let wants = "Your answer to \"Shall both go on?\" went to shop app, but not to shop api (no such session).\n\nYour answer: \"Go on.\"";
             assert_eq!(said, if note { vec![wants.to_string()] } else { vec![] });
             // The record has it with the session that didn't get it.
-            let line = "Not sent: your answer to \"Shall both go on?\" reached shop app, but not shop api (no such session): \"Go on.\"";
+            let line = "Not sent: your answer to \"Shall both go on?\" went to shop app, but not to shop api (no such session): \"Go on.\"";
             assert_eq!(r.d.written(), if note { vec![("t-gone".to_string(), line.to_string())] } else { vec![] });
             assert_eq!(r.state(&id), State::Answered);
         }
@@ -1126,6 +1141,221 @@ pub(crate) mod tests {
             let line: Vec<String> = r.d.written().into_iter().map(|(_, l)| l).collect();
             let wants = "Not sent: your answer to \"Shall the boats go first?\" reached nobody, its session is gone and no tower could take it: \"Go on.\"";
             assert_eq!(line, if reached { vec![] } else { vec![wants.to_string()] });
+        }
+    }
+
+    /// What the user has heard since the card came, in how many lines the whole `words` are.
+    fn whole_in(r: &Rig, words: &str) -> usize {
+        log(&r.said).iter().filter(|l| l.contains(&format!("You wrote: \"{words}\""))).count()
+    }
+
+    /// Words taken for a question, and no tower had it yet: they are the user's again when the card
+    /// is over by itself. Not when a tower has the question, nor when they answered it otherwise.
+    #[test]
+    fn a_question_no_tower_has_comes_back_with_its_card() {
+        for (when, back) in [("between two tries", 1), ("after all tries", 1), ("a tower has it", 0), ("they answered it", 0), ("they dismissed it", 0)] {
+            let r = rig();
+            let id = r.raise();
+            r.said.lock().unwrap().clear();
+            let (d, i) = (r.d.clone(), id.clone());
+            let ask: Asks = Box::new(move |_, _| match when {
+                "a tower has it" => Ok(()),
+                "between two tries" => {
+                    d.change(|b, now| b.close(&i, State::Stopped, now));
+                    anyhow::bail!("brain-absent")
+                }
+                _ => anyhow::bail!("brain-absent"),
+            });
+            first(&r.d, &id, &json!({ "other": WORDS, "by": "mac" }), true, r.reads.clone(), Then { answer: Box::new(|| panic!("no answer")), ask }).unwrap();
+            r.says.send(Ok(false)).unwrap();
+            until(|| Arc::strong_count(&r.reads) == 1);
+            match when {
+                "they answered it" => drop(r.decide(&id, json!({ "choice": 0, "by": "mac" })).unwrap()),
+                "they dismissed it" => drop(r.d.dismiss(&id).unwrap()),
+                _ => drop(r.d.change(|b, now| b.close(&id, State::Stopped, now))),
+            }
+            assert_eq!(whole_in(&r, WORDS), back, "{when}: {:?}", log(&r.said));
+            assert!(r.d.get(&id).unwrap().closed_ms.is_some(), "{when}");
+        }
+    }
+
+    /// The decisions of a tower that starts on `path`, and what it says.
+    fn next_run(path: &std::path::Path) -> (Decisions, Log) {
+        let after = Decisions::at(crate::daemon::state::Shared::new(crate::daemon::state::State::new("ptt", "test", "test")), path.to_path_buf());
+        (after, Arc::default())
+    }
+
+    fn hears(d: &Decisions, said: &Log) {
+        let s = said.clone();
+        d.on_back(move |_, line| s.lock().unwrap().push(line.to_string()));
+    }
+
+    /// The same when the tower stopped before one had it, and the card is over by the next start.
+    #[test]
+    fn a_question_no_tower_had_at_a_stop_comes_back_with_its_card() {
+        let path = std::env::temp_dir().join(format!("tower-asked-over-{}.json", std::process::id()));
+        let (a, d, _) = crate::daemon::asks::tests::deciding(|| Level::Decisions);
+        crate::daemon::asks::tests::open_question(&a, &d, "tw-asked-over");
+        let (before, _) = next_run(&path);
+        before.sync_questions(&a.list(), &|_| State::Stopped, &|| true);
+        let id = before.for_question(&a.list()[0].id)[0].clone();
+        let at = before.change(|b, now| b.read_words(&id, WORDS, &[], now)).unwrap();
+        before.change(|b, _| b.words_read(&id, at, false)).unwrap();
+        let (after, said) = next_run(&path);
+        after.sync_questions(&[], &|_| State::Stopped, &|| true);
+        hears(&after, &said);
+        resume(&after, |_, _| panic!("nobody is asked"));
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(&log(&said)[..], [one] if one.contains(WORDS)), "{:?}", log(&said));
+    }
+
+    /// The tower stops just after the words were read as an answer, before that is noted as going
+    /// in: the card says that nobody can tell, and they have the words back. An answer that is
+    /// noted is told of there (`landed`), and one whose card is over by the start comes back once.
+    #[test]
+    fn an_answer_the_tower_stopped_on_is_told_at_the_start() {
+        for (noted, over) in [(false, false), (true, false), (false, true), (true, true)] {
+            let at = format!("noted {noted}, over {over}");
+            let path = std::env::temp_dir().join(format!("tower-cut-off-{}-{noted}-{over}.json", std::process::id()));
+            let (a, d, _) = crate::daemon::asks::tests::deciding(|| Level::Decisions);
+            crate::daemon::asks::tests::open_question(&a, &d, &format!("tw-cut-off-{noted}-{over}"));
+            let r = rig_of(next_run(&path).0);
+            r.d.sync_questions(&a.list(), &|_| State::Stopped, &|| true);
+            let set = a.list()[0].id.clone();
+            let id = r.d.for_question(&set)[0].clone();
+            let kept: Log = Arc::default();
+            let (k, p) = (kept.clone(), path.clone());
+            let answer = move || {
+                k.lock().unwrap().push(std::fs::read_to_string(&p).unwrap());
+                Ok(json!({ "ok": true }))
+            };
+            first(&r.d, &id, &json!({ "other": WORDS, "by": "mac" }), true, r.reads.clone(), Then { answer: Box::new(answer), ask: Box::new(|_, _| panic!("no question")) }).unwrap();
+            r.says.send(Ok(true)).unwrap();
+            until(|| Arc::strong_count(&r.reads) == 1);
+            // (It went in here: nothing is left of it, and nothing said.)
+            assert_eq!((r.d.get(&id).unwrap().nobodys.len(), log(&r.said).len()), (0, 0), "{at}");
+            std::fs::write(&path, &log(&kept)[0]).unwrap();
+            let (after, said) = next_run(&path);
+            after.noted_there(&if noted { vec![(set, WORDS.to_string())] } else { vec![] });
+            after.sync_questions(if over { vec![] } else { a.list() }.as_slice(), &|_| State::Stopped, &|| true);
+            hears(&after, &said);
+            for _ in 0..2 {
+                resume(&after, |_, _| panic!("nobody is asked"));
+            }
+            std::fs::remove_file(&path).unwrap();
+            let (now, told) = (after.get(&id).unwrap(), log(&said));
+            assert_eq!(told.iter().filter(|l| l.contains(WORDS) && l.contains("may not have gone in: the tower stopped just then")).count(), usize::from(!noted), "{at}: {told:?}");
+            // (One that is over keeps them: asked again it is a new card, `left_at`.)
+            assert_eq!((told.len(), now.nobodys.len(), now.closed_ms.is_some()), (usize::from(!noted), usize::from(over && !noted), over), "{at}");
+            assert_eq!(now.again.is_some_and(|b| b.why.contains("may not have gone in")), !noted && !over, "{at}");
+        }
+    }
+
+    /// The tower stopped with an answer of a card that was over already: told once at the start, but
+    /// not when the card is over with those very words.
+    #[test]
+    fn a_stop_on_an_answer_whose_card_was_over_tells_it_once() {
+        for with in [WORDS, "No, not yet."] {
+            let path = std::env::temp_dir().join(format!("tower-cut-over-{}-{}.json", std::process::id(), with.len()));
+            let r = rig_of(next_run(&path).0);
+            let id = r.raise();
+            let at = r.d.change(|b, now| b.read_words(&id, WORDS, &[], now)).unwrap();
+            r.d.change(|b, _| b.words_read(&id, at, true)).unwrap();
+            r.d.change(|b, now| b.answered(&id, with, now));
+            let mut told = vec![];
+            for _ in 0..2 {
+                let (after, said) = next_run(&path);
+                hears(&after, &said);
+                resume(&after, |_, _| panic!("nobody is asked"));
+                told.extend(log(&said));
+            }
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(told.iter().filter(|l| l.contains(WORDS)).count(), usize::from(with != WORDS), "{told:?}");
+        }
+    }
+
+    /// Short words that couldn't go in are on the card alone, and come back when it is over by
+    /// itself: once, in a hold too. Not after another answer of theirs.
+    #[test]
+    fn short_words_that_cant_go_in_come_back_with_their_card() {
+        for (held, then, back) in [(false, "gone", 1), (true, "gone", 1), (false, "answered", 0), (false, "refused", 1), (false, "dismissed", 0)] {
+            let at = format!("held {held}, then {then}");
+            let r = rig();
+            let raise = Raise { detail: String::new(), space: Some("Shop".into()), who: Some(Who::new("t-gone", "shop app")), why: "design".into(), text: "Shall I put it online?".into(), options: vec![], by_tower: false };
+            let id = r.d.raise(raise).0.id;
+            r.said.lock().unwrap().clear();
+            r.decide(&id, json!({ "other": WORDS, "by": "mac" })).unwrap();
+            if held {
+                r.d.hold(&id, "", "the user").unwrap();
+            }
+            r.says.send(Ok(true)).unwrap();
+            until(|| Arc::strong_count(&r.reads) == 1);
+            assert!(whole_in(&r, WORDS) == 0 && r.d.get(&id).unwrap().again.is_some_and(|b| b.why.contains(WORDS)), "{at}: {:?}", log(&r.said));
+            match then {
+                "answered" => drop(r.d.change(|b, now| (b.answers_else(&id, now), b.answered(&id, "No.", now)))),
+                "refused" => {
+                    r.decide(&id, json!({ "other": "No.", "by": "mac" })).unwrap_err();
+                    r.d.change(|b, now| b.session_gone("t-gone", now));
+                }
+                "dismissed" => drop(r.d.dismiss(&id).unwrap()),
+                _ => drop(r.d.change(|b, now| b.session_gone("t-gone", now))),
+            }
+            assert!(r.d.get(&id).unwrap().closed_ms.is_some(), "{at}");
+            assert_eq!(whole_in(&r, WORDS), back, "{at}: {:?}", log(&r.said));
+        }
+    }
+
+    /// They typed the same in the terminal, and that settles a card a tower raised: the session has
+    /// their words. Other words are theirs again.
+    #[test]
+    fn the_same_words_in_the_terminal_of_a_raised_card_are_not_given_back() {
+        for (typed, back) in [(WORDS, 0), ("Leave it for now.", 1)] {
+            let r = rig();
+            let id = r.raise();
+            r.said.lock().unwrap().clear();
+            r.decide(&id, json!({ "other": WORDS, "by": "mac" })).unwrap();
+            assert_eq!(r.d.settled_with("t5", typed, "in its terminal", &|_, _| Ok(true)), vec![id.clone()]);
+            r.says.send(Ok(true)).unwrap();
+            until(|| Arc::strong_count(&r.reads) == 1);
+            assert_eq!((whole_in(&r, WORDS), log(&r.sent).len()), (back, 0), "{typed}: {:?}", log(&r.said));
+        }
+    }
+
+    /// A tower answers the card while newer words of theirs are read: those are theirs again. An
+    /// answer of their own takes their place.
+    #[test]
+    fn a_towers_answer_leaves_newer_words_the_users() {
+        for (by, back) in [("cli", 1), ("terminal:t3", 1), ("mac", 0)] {
+            let r = rig();
+            let id = r.raise();
+            r.said.lock().unwrap().clear();
+            r.decide(&id, json!({ "other": WORDS, "by": "phone:1" })).unwrap();
+            r.decide(&id, json!({ "choice": 0, "by": by })).unwrap();
+            r.says.send(Ok(true)).unwrap();
+            until(|| Arc::strong_count(&r.reads) == 1);
+            assert_eq!((whole_in(&r, WORDS), r.state(&id), log(&r.sent).len()), (back, State::Answered, 1), "{by}: {:?}", log(&r.said));
+        }
+    }
+
+    /// A picture that came with the words is named with them, wherever they come back.
+    #[test]
+    fn a_file_comes_back_with_its_words() {
+        const PICTURE: &str = "/a/attachments/1-phone/1-boats.png";
+        let body = json!({ "answers": [{ "tab": 0, "choice": { "other": WORDS }, "attachments": [PICTURE] }], "submit": true, "by": "phone:1" });
+        for over in [true, false] {
+            let (a, d, _) = crate::daemon::asks::tests::deciding(|| Level::Decisions);
+            let t = format!("tw-file-{over}");
+            let (_, id) = crate::daemon::asks::tests::open_question(&a, &d, &t);
+            let r = rig_of(d);
+            let answer = || Err(Refused::Changed("no such session".into()));
+            first(&r.d, &id, &body, true, r.reads.clone(), Then { answer: Box::new(answer), ask: Box::new(|_, _| panic!("nobody is asked")) }).unwrap();
+            if over {
+                a.seen(&t, &Value::Null, &crate::hc::SessionStatus::Gone);
+            }
+            r.says.send(Ok(true)).unwrap();
+            until(|| Arc::strong_count(&r.reads) == 1);
+            assert!(matches!(&log(&r.said)[..], [one] if one.contains(WORDS) && one.ends_with(&format!("[attached: {PICTURE}]"))), "over {over}: {:?}", log(&r.said));
+            assert!(r.d.written().iter().any(|(_, l)| l.contains(PICTURE)), "over {over}");
         }
     }
 }

@@ -416,11 +416,14 @@ impl std::error::Error for FirstThere {}
 /// How what they read of it begins.
 const FIRST: &str = "Not sent: your first answer";
 
+/// How the refusal of an answer ends when the user hears of it anyway.
+const TOLD: &str = "(its card or a note says so)";
+
 /// Whether the user hears of an answer that was refused with `why` anyway, on
 /// its card or in a note (`landed`): it was typed and not taken, or another
 /// one of theirs is there first.
 pub(super) fn heard(why: &str) -> bool {
-    why.starts_with(FIRST) || why.contains(&NotStarted.to_string())
+    why.starts_with(FIRST) || why.contains(&NotStarted.to_string()) || why.ends_with(TOLD)
 }
 
 /// Closed sets remembered, so a late action on one hears how it ended.
@@ -1186,6 +1189,15 @@ impl Asks {
         if let Err(e) = saved.write(&store.0) {
             eprintln!("[questions] can't keep the cards in {}: {e:#}", store.0.display());
         }
+    }
+
+    /// The answers the last run noted as going in, or as waiting for their
+    /// session: each question set, and what is to be said there.
+    pub fn noted(&self) -> Vec<(String, String)> {
+        let Some(store) = &self.store else { return vec![] };
+        let saved = Saved::load(&store.0);
+        let waits = saved.replies.values().map(|r| (r.set.clone(), r.text.clone()));
+        waits.chain(saved.going.iter().flat_map(landed::Going::said_on)).collect()
     }
 
     /// At start, before the radar's first look: the cards the last run left,

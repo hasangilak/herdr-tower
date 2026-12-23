@@ -4,9 +4,15 @@
 //! anywhere any more, somebody who can do something about it hears so
 //! (docs/answer-endings.md has every way an answer can end).
 //!
-//! - Words typed on a card whose card is over before they were read, or by
-//!   the time they were to go in: the user has them back, whole
-//!   (`words_back`). One they dismissed themselves says nothing.
+//! - Words typed on a card stay the card's (`Decision::nobodys`, and its
+//!   questions no tower has) until somebody has them: they are noted as going
+//!   in, sent, or a tower has the question. A card that is over by itself
+//!   before that gives them back, whole and with their files (`words_back`).
+//!   Not when the user dismissed it, answered it otherwise since, or typed the
+//!   same in the terminal. Whoever takes them off the card says what became of
+//!   them, so nobody hears it twice.
+//! - The tower stopped as they went in: nobody can tell whether they did, and
+//!   the note says that (`cut_off`).
 //! - An answer for more than one session that one of them didn't get: a note
 //!   says which (`missed`). Not for a question set: a session that wasn't
 //!   answered has its own card still.
@@ -24,7 +30,7 @@
 use std::sync::OnceLock;
 
 use super::*;
-use crate::daemon::typed;
+use crate::decisions::Nobodys;
 
 /// Hands a note to the tower a card belongs to.
 pub type Hands = Box<dyn Fn(&Decision, &str) -> Result<()> + Send + Sync>;
@@ -43,10 +49,21 @@ pub(super) struct Unheard {
     written: Arc<Mutex<Vec<crate::history::Entry>>>,
 }
 
-/// The words nobody read on cards that closed just now, with their cards.
-pub(super) fn unread(b: &mut Book) -> Vec<(Decision, String)> {
-    let all = std::mem::take(&mut b.unread);
-    all.into_iter().filter_map(|(id, words)| Some((b.find(&id)?.clone(), words))).collect()
+/// The words nobody has of cards that closed just now, with their cards.
+pub(super) fn unheard(b: &mut Book) -> Vec<(Decision, Nobodys)> {
+    let all = std::mem::take(&mut b.unheard);
+    all.into_iter().filter_map(|(id, n)| Some((b.find(&id)?.clone(), n))).collect()
+}
+
+/// The user's words, with the files that came with them.
+fn whole(n: &Nobodys) -> String {
+    let files = if n.files.is_empty() { String::new() } else { format!("\n[attached: {}]", n.files.join(" | ")) };
+    format!("\"{}\"{files}", n.words.trim())
+}
+
+/// What became of the words `n`, and why.
+fn became(n: &Nobodys, why: &str) -> String {
+    if n.cut_off { format!("may not have gone in: the tower stopped just then, and {why}") } else { format!("didn't go in: {why}") }
 }
 
 fn title(d: &Decision) -> String {
@@ -59,37 +76,50 @@ fn not_sent(d: &Decision, text: &str) -> crate::history::Entry {
 }
 
 /// The record's line for what the user wrote on `d` and nobody got.
-fn entry(d: &Decision, words: &str, why: &str) -> crate::history::Entry {
-    not_sent(d, &format!("what you wrote on \"{}\" didn't go in, {why}: \"{}\"", title(d), words.trim()))
+fn entry(d: &Decision, n: &Nobodys, why: &str) -> crate::history::Entry {
+    not_sent(d, &format!("what you wrote on \"{}\" {}. You wrote: {}", title(d), became(n, why), whole(n)))
 }
 
 impl Decisions {
-    /// Nobody gets the `words` the user typed on `d` any more (`why`): they
-    /// have them back, whole, and the record has a line.
-    pub(in crate::daemon) fn words_back(&self, d: &Decision, words: &str, why: &str) {
-        eprintln!("[decisions] {}: what the user wrote on it went nowhere: {why}", d.id);
-        self.write_down(entry(d, words, why));
-        self.tell_anyway(d, format!("What you wrote on \"{}\" didn't go in: {why}.\n\nYou wrote: \"{}\"", title(d), words.trim()));
+    /// Nobody gets the words `n` that the user typed on `d` any more (`why`):
+    /// they have them back, whole, and the record has a line.
+    pub(in crate::daemon) fn words_back(&self, d: &Decision, n: &Nobodys, why: &str) {
+        eprintln!("[decisions] {}: what the user wrote on it {}", d.id, became(n, why));
+        self.write_down(entry(d, n, why));
+        self.tell_anyway(d, format!("What you wrote on \"{}\" {}.\n\nYou wrote: {}", title(d), became(n, why), whole(n)));
     }
 
-    /// The user typed `words` in the terminal of the question set `set`. Those
-    /// being read on its card are the same: its session has them.
-    pub(in crate::daemon) fn typed_there_too(&self, set: &str, words: &str) {
-        for id in self.for_question(set) {
-            if self.get(&id).and_then(|d| d.being_read()).is_some_and(|(_, read)| typed::words(&read) == typed::words(words)) {
-                self.change(|b, _| b.stop_reading(&id));
+    /// An answer to each of these question sets is noted as going in, or waits
+    /// (`Asks::noted`): what the last run left of them is told there.
+    pub fn noted_there(&self, noted: &[(String, String)]) {
+        self.change(|b, _| noted.iter().for_each(|(set, said)| b.noted_there(set, said)));
+    }
+
+    /// The answers the last run was carrying out as it stopped: their cards say so, and the user has the words.
+    pub(in crate::daemon) fn cut_off(&self) {
+        for (id, n) in self.change(|b, _| b.cut_off()) {
+            if let Some(d) = self.get(&id) {
+                self.words_back(&d, &n, "its card is open again. Look there before you answer again");
             }
         }
     }
 
-    /// The answer `said` to `d` reached the sessions `got`, but not those in
+    /// The user typed `words` in the terminal of the question set `set`. The
+    /// same on its card, with nobody yet: its session has them.
+    pub(in crate::daemon) fn typed_there_too(&self, set: &str, words: &str) {
+        for id in self.for_question(set) {
+            self.change(|b, _| b.said_there(&id, words));
+        }
+    }
+
+    /// The answer `said` to `d` went to the sessions `got`, but not to those in
     /// `not` (each with why): the user hears which.
     pub(super) fn missed(&self, d: &Decision, said: &str, got: &[String], not: &[(String, String)]) {
         let name = |address: &String| d.sessions.iter().find(|w| w.address == *address).map(|w| w.name.trim()).filter(|n| !n.is_empty()).unwrap_or(address).to_string();
         let got: Vec<String> = got.iter().map(name).collect();
         let first = not.first().map(|(a, _)| a.clone());
         let not: Vec<String> = not.iter().map(|(a, why)| format!("{} ({})", name(a), why.trim().trim_end_matches('.'))).collect();
-        let what = format!("answer to \"{}\" reached {}, but not {}", title(d), got.join(" and "), not.join(" and "));
+        let what = format!("answer to \"{}\" went to {}, but not to {}", title(d), got.join(" and "), not.join(" and "));
         // (Its line is with the session that didn't get it.)
         let its = first.as_ref().and_then(|a| d.sessions.iter().find(|w| w.address == *a)).map(|w| w.name.clone()).filter(|n| !n.is_empty());
         self.write_down(crate::history::Entry { session: first, name: its, ..not_sent(d, &format!("your {what}: \"{}\"", said.trim())) });
@@ -167,8 +197,8 @@ mod tests {
     fn the_record_says_what_was_not_sent() {
         let words = format!("yes, but {}the oars last", "paint the pier, then count the boats, ".repeat(8));
         let d = Decision { id: "d1".into(), title: "Shall I put it online?".into(), space: Some("Shop".into()), state: State::Answered, answer: "in its terminal: no".into(), by: "mac".into(), why: "it waits for you".into(), ..Default::default() };
-        let e = entry(&d, &words, OVER);
+        let e = entry(&d, &Nobodys { words: words.clone(), ..Default::default() }, OVER);
         assert_eq!((e.kind.as_str(), e.status.as_deref(), e.id.as_deref(), e.space.as_deref(), e.source, e.why, e.record), ("queue", Some("not-sent"), Some("d1"), Some("Shop"), None, None, true));
-        assert_eq!(e.text, format!("Not sent: what you wrote on \"Shall I put it online?\" didn't go in, the card was over by then: \"{words}\""));
+        assert_eq!(e.text, format!("Not sent: what you wrote on \"Shall I put it online?\" didn't go in: the card was over by then. You wrote: \"{words}\""));
     }
 }

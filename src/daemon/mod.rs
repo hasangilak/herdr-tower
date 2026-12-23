@@ -109,6 +109,8 @@ pub fn run() -> Result<()> {
     // What only the user can decide, one decision each, as the last run left them.
     let decisions = decisions::Decisions::open(shared.clone());
     let asks = asks::Asks::new(shared.clone(), hub.clone(), &cfg.question_policy).stored_at(asks::Asks::path()).with_decisions(decisions.clone());
+    // (Before any card closes: an answer that is noted there as going in isn't its card's to give back.)
+    decisions.noted_there(&asks.noted());
     if !voiceless {
         eprintln!("[tower] loading Kokoro ({}) ...", cfg.voice);
     }
@@ -195,10 +197,10 @@ pub fn run() -> Result<()> {
             watches.raise(&address, line);
         });
     }
-    // An answer no session is there for: every tower that raised its card hears so, else its space's.
+    // An answer no session is there for: one tower that raised its card hears so (it isn't to be done twice), else its space's.
     decisions.on_nobody(|d, note| {
-        let told = d.raised_by.iter().filter(|name| brains::note_named(name, note).is_ok()).count();
-        if told > 0 { Ok(()) } else { brains::note(d.space.as_deref(), note, true) }
+        let told = d.raised_by.iter().any(|name| brains::note_named(name, note).is_ok());
+        if told { Ok(()) } else { brains::note(d.space.as_deref(), note, true) }
     });
     decisions.start();
     // Words that were being read when the daemon stopped: nobody reads them on, so their cards stay open.
@@ -1943,7 +1945,7 @@ impl Daemon {
         };
         match askback::first(&self.decisions, id, body, submit, askback::model(), then) {
             Some(v) => Ok(v),
-            None => self.decide_now(id, body, submit),
+            None => askback::instead(&self.decisions, id, body, || self.decide_now(id, body, submit)),
         }
     }
 

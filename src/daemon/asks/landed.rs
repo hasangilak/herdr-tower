@@ -103,6 +103,11 @@ impl Going {
         self.back_ms.is_none() && self.told_ms.is_none() && now.saturating_sub(self.typed_ms) < GOING_IN_MS
     }
 
+    /// Its question set and what is to be said there: this answer, and the one given since.
+    pub(super) fn said_on(&self) -> Vec<(String, String)> {
+        [Some(&self.reply.text), self.also.as_ref()].into_iter().flatten().map(|t| (self.reply.set.clone(), t.clone())).collect()
+    }
+
     fn card(&self) -> Option<&QuestionSet> {
         self.reply.card.as_ref().map(|c| &c.set)
     }
@@ -309,8 +314,8 @@ impl Asks {
         if self.not_there(&g) {
             self.look_for(&g.reply.set, None);
         }
-        // (Of one that waited, the user has heard by now, unless it is there.)
-        if waited { Ok(None) } else { Err(e) }
+        // (The user has heard by now, unless it is there: whoever reads this says it no more, `heard`.)
+        if waited { Ok(None) } else { Err(if not_taken { e } else { anyhow::anyhow!("{e:#} {TOLD}") }) }
     }
 
     /// The answer `g` was typed, and its card says so: is it there already? Else it is looked for.
@@ -2604,6 +2609,9 @@ mod tests {
                 };
                 d.answer_with(&c, &b, true, &carry)
             };
+            // (What is told of a card and what of an answer: both are the user's.)
+            let user = s.user.clone();
+            s.d.on_back(move |_, line| user.lock().unwrap().push(line.to_string()));
             let told = s.told();
             let reads: crate::daemon::askback::Reads = Arc::new(|_: &str, _: &str| Ok(true));
             let then = crate::daemon::askback::Then { answer: Box::new(answer), ask: Box::new(|_, _| panic!("it asks nothing")) };
@@ -2618,6 +2626,51 @@ mod tests {
             assert!(s.back(&q, &card), "{now:?}");
             let line = s.d.get(&card).unwrap().again.unwrap().why;
             assert!(now.len() == 1 && now[0].contains("didn't reach it") && line.contains("Your answer didn't reach the session"), "{line:?}: {now:?}");
+        }
+    }
+
+    /// Words read first; while they are typed the same come once more (a phone that sends twice),
+    /// and Herdr reports an error that may mean anything: they hear of it once.
+    #[test]
+    fn words_given_twice_and_an_error_are_told_once() {
+        for twice in [false, true] {
+            let words = format!("yes, why not? {} and the oars last", "Paint the pier, then count the boats. ".repeat(8));
+            let mut s = shed(&says(&[Some(false)]));
+            let (q, card) = s.asked(&format!("tw-land19{twice}"));
+            let me: Arc<Mutex<Option<Asks>>> = Arc::default();
+            let (m, set, w, typed) = (me.clone(), q.id.clone(), words.clone(), Arc::new(Mutex::new(0)));
+            s.a.types = Arc::new(move |_: &str, _: &str| {
+                *typed.lock().unwrap() += 1;
+                if twice && *typed.lock().unwrap() == 1 {
+                    let a = m.lock().unwrap().clone().unwrap();
+                    a.answer(&set, &own(&w), true).ok();
+                }
+                bail!("hc send: no answer in time")
+            });
+            *me.lock().unwrap() = Some(s.a.clone());
+            let user = s.user.clone();
+            s.d.on_back(move |_, line| user.lock().unwrap().push(line.to_string()));
+            let body = json!({ "other": words, "by": "phone:1" });
+            let (a, d, c, b) = (s.a.clone(), s.d.clone(), card.clone(), body.clone());
+            let answer = move || {
+                let carry = crate::daemon::decisions::Carry {
+                    asks: &a,
+                    send: &|_, _| bail!("nothing is queued for a question"),
+                    agenda: &|_| unreachable!(),
+                    reopen: &|_| unreachable!(),
+                    accounts: &|_| unreachable!(),
+                    plan: &|_, _, _| unreachable!(),
+                };
+                d.answer_with(&c, &b, true, &carry)
+            };
+            let told = s.told();
+            let reads: crate::daemon::askback::Reads = Arc::new(|_: &str, _: &str| Ok(true));
+            let then = crate::daemon::askback::Then { answer: Box::new(answer), ask: Box::new(|_, _| panic!("it asks nothing")) };
+            crate::daemon::askback::first(&s.d, &card, &body, true, reads.clone(), then).unwrap();
+            until(|| Arc::strong_count(&reads) == 1);
+            nap(150);
+            let now: Vec<String> = s.user.lock().unwrap()[told..].to_vec();
+            assert!(now.len() == 1 && now[0].contains("and the oars last") && s.back(&q, &card), "twice {twice}: {now:?}");
         }
     }
 }

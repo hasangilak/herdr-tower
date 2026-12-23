@@ -189,7 +189,7 @@ impl Decisions {
     /// never leave the older queue in the state.
     pub(super) fn change<R>(&self, f: impl FnOnce(&mut Book, u64) -> R) -> R {
         let now = crate::history::now_ms();
-        let (r, back, review_held, unread) = {
+        let (r, back, review_held, unheard) = {
             let mut b = lock(&self.book);
             let before = b.clone();
             let r = f(&mut b, now);
@@ -197,7 +197,7 @@ impl Decisions {
             b.wake(now);
             let back = std::mem::take(&mut b.came_back);
             let review_held = std::mem::take(&mut b.review_held);
-            let unread = unheard::unread(&mut b);
+            let unheard = unheard::unheard(&mut b);
             if *b != before {
                 self.save(&b);
                 let mut asked = lock(&self.asked);
@@ -222,10 +222,10 @@ impl Decisions {
             if open(&b) != open(&before) {
                 super::missions::kick();
             }
-            (r, back, review_held, unread)
+            (r, back, review_held, unheard)
         };
-        for (d, words) in unread {
-            self.words_back(&d, &words, unheard::OVER);
+        for (d, n) in unheard {
+            self.words_back(&d, &n, unheard::OVER);
         }
         for (id, why) in back {
             self.came_back(&id, &why);
