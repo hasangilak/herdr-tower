@@ -7796,6 +7796,9 @@ pub(super) mod tests {
             asks.inner.lock().unwrap().replies.insert(a.clone(), waits(now - 60_000, false));
             asks.seen(&a, &json!({ "turn": 5, "created_ms": 1, "status_ms": now - 5_000 }), &SessionStatus::parse("done"));
             assert_eq!((asks.waiting_answers().len(), heard.lock().unwrap().len()), (left, 1 - left), "refused {refused}");
+            // At work on what came first: it is that turn's end it waits for now.
+            asks.seen(&a, &json!({ "turn": 5, "created_ms": 1 }), &SessionStatus::Working);
+            assert_eq!((asks.waiting_answers().len(), heard.lock().unwrap().len()), (left, 1 - left), "refused {refused}, at work");
         }
     }
     static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
