@@ -1017,9 +1017,10 @@ and never pressed twice; a screen that can't be read changes nothing.
 
 A panel is never a card or an alert, and nothing is typed under it: one of the
 user's own is left alone, and what is to go in waits until it is closed, an
-answer of the user's too. Only when a request of the session's waited behind
-one for two minutes is there a card that says so. When instructions wait that
-long, the brain gets one note, and `tower queue list` says why they wait.
+answer of the user's too, also one to a session at rest. Only when a request
+of the session's waited behind one for two minutes is there a card that says
+so. When instructions wait that long, the brain gets one note, and `tower
+queue list` says why they wait.
 
 Any other session, or one whose answer doesn't show within 90 s, is answered
 from its transcript, and says why. The question and the answer go into the

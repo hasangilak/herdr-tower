@@ -3567,14 +3567,13 @@ impl Asks {
     fn reply_to(&self, set: &QuestionSet, answers: &[Answer], by_user: bool, t: Option<Value>) -> Result<QuestionSet> {
         let text = questions::compose_reply(set, answers)?;
         let status = t.as_ref().map(hc::status_live).unwrap_or_else(|| (self.status_of)(&set.session));
-        let queued = !status.ready();
+        let mut queued = !status.ready();
         if queued && (status.ended() || status == SessionStatus::Starting) {
             self.close_where(&set.session, |s| s.id == set.id, |_| CloseWhy::SessionGone, true);
             bail!(Late(CloseWhy::SessionGone.late(&set.id, if set.name.is_empty() { &set.session } else { &set.name })));
         }
         // Checked first: nothing is typed or queued for a set that can't take it.
-        let ev = Ev::Reply { queued };
-        if let Some(Err(e)) = self.get(&set.id).map(|s| s.state.next(&ev)) {
+        if let Some(Err(e)) = self.get(&set.id).map(|s| s.state.next(&Ev::Reply { queued })) {
             return Err(match e {
                 Refused::AnsweredAlready => anyhow::Error::new(Late(format!("already answered: {} is answered already", set.id))),
                 e => anyhow::Error::new(e).context(set.id.clone()),
@@ -3584,13 +3583,24 @@ impl Asks {
         // are in: until then its turn is about something else, and would tick them off as it ends).
         // (The tower's own answer is nobody's request.)
         let request = questions::users_words(answers).filter(|_| by_user);
+        // (Its turn begins while that is typed: when it went in is before.)
+        let at_ms = crate::history::now_ms();
+        if !queued {
+            match (self.types)(&set.session, &text) {
+                // Not a key of it went: a side question's panel is open there (from a phone nobody can close it),
+                // or its session began to work just now. It waits, as for one at work.
+                Err(e) if e.is::<super::aside::InTheWay>() || e.is::<AtWork>() => {
+                    eprintln!("[questions] {}: the reply to {} waits: {e:#}", set.session, set.id);
+                    queued = true;
+                }
+                typed => typed?,
+            }
+        }
+        let ev = Ev::Reply { queued };
         if queued {
             let r = Reply { request, ..Reply::to(set, &text, t.as_ref(), &status, by_user, crate::history::now_ms()) };
             self.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.insert(set.session.clone(), r);
         } else {
-            // (Its turn begins while that is typed: when it went in is before.)
-            let at_ms = crate::history::now_ms();
-            (self.types)(&set.session, &text)?;
             if by_user {
                 spoke_in(&set.session, t.as_ref());
             }
@@ -7750,6 +7760,60 @@ pub(super) mod tests {
             a.seen(address, &json!({ "turn": 5, "created_ms": 1, "status_ms": now - 31 * 60_000 }), &done);
             assert_eq!((typed.lock().unwrap().len(), a.waiting_answers().len()), (1, 0), "{address}: too late");
             SCREENS.lock().unwrap().remove(address);
+        }
+    }
+
+    /// An answer straight to a session at rest, with a side question's panel open there: nothing is typed
+    /// under it, and it isn't refused. It waits, can be taken back, and goes in once when the panel is closed.
+    /// So it is when its session began to work just then. Any other refusal is one.
+    #[test]
+    fn an_answer_to_a_free_session_waits_for_its_panel_to_close() {
+        use crate::daemon::aside::InTheWay;
+        type Why = fn() -> anyhow::Error;
+        let rows: [(&str, Why, bool); 4] = [("theirs", || InTheWay::Theirs.into(), true), ("unread", || InTheWay::Unread.into(), true), ("at work", || AtWork("t5".into()).into(), true), ("ended", || anyhow::anyhow!("t5 isn't there any more"), false)];
+        for (n, (what, why, waits)) in rows.into_iter().enumerate() {
+            for back in [false, true] {
+                let at = format!("tw-free{n}{back}");
+                let (mut a, heard, _) = listening();
+                let (typed, open) = (Arc::new(Mutex::new(vec![])), Arc::new(std::sync::atomic::AtomicBool::new(true)));
+                let (t, o) = (typed.clone(), open.clone());
+                a.types = Arc::new(move |_: &str, text: &str| {
+                    if o.load(Ordering::SeqCst) {
+                        return Err(why());
+                    }
+                    t.lock().unwrap().push(text.to_string());
+                    Ok(())
+                });
+                crate::daemon::aside::SCREENS.lock().unwrap().insert(at.clone(), "\u{276f} ".into());
+                let q = a.asked_after(text_q(&at, "shop"), true);
+                let answer = [Answer { tab: 0, choice: json!({ "options": [], "other": "Yes, both." }), attachments: vec![] }];
+                let free = json!({ "terminal_id": "x", "state": "live", "status": { "state": "idle" }, "turn": 4, "created_ms": 1 });
+                let see = |state: &str, turn: u64| a.seen(&at, &json!({ "turn": turn, "created_ms": 1 }), &SessionStatus::parse(state));
+                let done = a.reply_to(&a.get(&q.id).unwrap(), &answer, true, Some(free));
+                if !waits {
+                    assert!(done.is_err() && a.waiting_answers().is_empty() && a.get(&q.id).unwrap().state.phase == Phase::Open, "{what}");
+                    continue;
+                }
+                assert_eq!((done.unwrap().state.phase, a.waiting_answers().len()), (Phase::Queued, 1), "{what}");
+                see("idle", 4);
+                assert_eq!((a.waiting_answers().len(), typed.lock().unwrap().len()), (1, 0), "{what}: still open");
+                if back {
+                    a.take_back(&q.id, &Word::Tap).unwrap();
+                    assert_eq!(a.get(&q.id).unwrap().state.phase, Phase::Open, "{what}");
+                }
+                open.store(false, Ordering::SeqCst);
+                if what == "at work" {
+                    see("working", 4);
+                    assert!(typed.lock().unwrap().is_empty(), "{what}");
+                }
+                let turn = if what == "at work" { 5 } else { 4 };
+                see("idle", turn);
+                see("idle", turn);
+                let typed = typed.lock().unwrap().clone();
+                assert_eq!((typed.len(), typed.iter().all(|t| t.ends_with("Yes, both.")), a.waiting_answers().len()), (usize::from(!back), true, 0), "{what}, taken back {back}: {typed:?}");
+                assert!(heard.lock().unwrap().is_empty(), "{what}: {:?}", heard.lock().unwrap());
+                crate::daemon::aside::SCREENS.lock().unwrap().remove(&at);
+            }
         }
     }
 

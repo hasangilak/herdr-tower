@@ -1527,6 +1527,9 @@ when a phone is the voice). The app needs neither to notify.
 An answer to a session that is still working waits until its turn ends. That
 can take an hour. Until then it can be taken back, not only in the first four
 seconds.
+One to a session at rest waits the same way while a side question's panel is
+open there: what is typed under it would be lost. It goes in once that is
+closed.
 
 `answers_waiting` lists those answers, oldest first, in `GET /v1/decisions`
 (for a space: that space's) and in the state and its `state` event (all of
