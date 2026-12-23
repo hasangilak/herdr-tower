@@ -1910,7 +1910,8 @@ It ends the sessions the act opened and removes the worktrees it made for
 them (each only when nothing in it would be lost), or closes the space it
 made when nothing else is in it. With `{"force": true}` the sessions are
 ended although work would be lost; a worktree with changes is still kept,
-and named in `kept_worktrees` and in `closing`. The call answers when it is
+and so is one somebody still works in ("web (t9) still works in it"): both
+are named in `kept_worktrees` and in `closing`. The call answers when it is
 done (a few seconds: it waits for the sessions' programs to end). A launch
 the phone started names its act in the action's receipt (`receipt.act`).
 

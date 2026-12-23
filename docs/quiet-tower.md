@@ -966,7 +966,10 @@ Act { "id": "r" + 12 hex digits, "kind": "start" | "launch",
     `hc rm`) after its agenda task is dropped, what waits for it in the
     queue is cancelled and its watch is forgotten (so nothing is told as
     stalled or failed), and each worktree the act made (`fresh`) is removed
-    when nothing in it would be lost and no other live session works in it.
+    when nothing in it would be lost and nobody works in it any more. Whoever
+    does is named, also one opened there by hand; its own session gets 8
+    seconds to end. When Herdr doesn't say who is in it, it stays. Files that
+    git ignores don't keep it, but `closing` names them (build output aside).
     A worktree that was there before is left there;
   - it is **refused**, naming the session and why, when a session was given
     more work than its first instruction (a prompt its hooks report, or an
@@ -979,7 +982,8 @@ Act { "id": "r" + 12 hex digits, "kind": "start" | "launch",
     "worktrees_removed": [path], "kept_worktrees": [{"path","why"}],
     "space_closed": bool}`, and the act is `undone` with its `closing`
     ("Closed it. Nothing else changed.", or "Closed it. Kept its worktree:
-    … (1 uncommitted change (notes.txt)).").
+    … (1 uncommitted change (notes.txt)).", or "Closed it. Files that git
+    ignores went with it: web/local/.").
 - **The reply.** Both windows show the act with the reply to its request
   (`home::last_reply_with`): its line, what was assumed as chips (why, on
   hover), the tower's own words under it, and **Undo** (`tower undo <id>`).

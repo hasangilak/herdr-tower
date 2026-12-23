@@ -368,6 +368,21 @@ pub fn machines() -> Vec<String> {
     v["machines"].as_array().map(|a| a.iter().filter_map(|m| m["name"].as_str().map(String::from)).collect()).unwrap_or_default()
 }
 
+/// The live terminals here, each whole. An error when hc didn't answer for
+/// the list or for one of them: then nobody can say who isn't there.
+pub fn wholes() -> Result<Vec<Value>> {
+    let mut all = vec![];
+    for t in list_on(None)?.iter().filter(|t| t["state"].as_str().is_none_or(|s| s == "live")) {
+        let Some(address) = t["address"].as_str() else { continue };
+        match lookup(address) {
+            Lookup::Found(t) => all.push(t),
+            Lookup::Gone => {}
+            Lookup::Unreachable(e) => bail!("{address}: {e}"),
+        }
+    }
+    Ok(all)
+}
+
 /// The live terminals on one machine (`None`: this one), each with its full
 /// address (`vps/t3` for another machine).
 pub fn list_on(machine: Option<&str>) -> Result<Vec<Value>> {

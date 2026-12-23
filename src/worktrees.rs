@@ -715,6 +715,28 @@ pub fn dirty(place: &Place) -> Result<Option<String>> {
     Ok(None)
 }
 
+/// What a build or an install makes again: it goes with a worktree and nobody misses it.
+const MADE_AGAIN: [&str; 24] = [
+    "node_modules", "target", "dist", "build", "out", "coverage", ".next", ".nuxt", ".output", ".svelte-kit", ".turbo", ".cache", ".parcel-cache", ".vite",
+    ".gradle", ".kotlin", ".build", "DerivedData", "__pycache__", ".venv", "venv", ".pytest_cache", ".DS_Store", "next-env.d.ts",
+];
+
+/// What a worktree has that only git's ignore rules hide, and no build makes
+/// again: `dirty` doesn't see it, and it goes with the worktree (a folder
+/// with nothing else in it by its own name: `local/`). The copies of the
+/// repo's `.env*` files aren't among them.
+pub fn ignored(place: &Place) -> Vec<String> {
+    let (repo, wt) = (Path::new(&place.repo), Path::new(&place.path));
+    let Ok(out) = git(wt, &["-c", "core.quotepath=off", "status", "--porcelain", "--ignored=matching", "--untracked-files=normal"]) else { return vec![] };
+    let copies = env_copies(repo, wt);
+    out.stdout
+        .lines()
+        .filter_map(|l| l.strip_prefix("!! "))
+        .map(|f| f.trim_matches('"').to_string())
+        .filter(|f| !copies.contains(f) && !f.ends_with(".tsbuildinfo") && !f.split('/').any(|part| MADE_AGAIN.contains(&part)))
+        .collect()
+}
+
 /// What came of taking a worktree away.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Removal {
@@ -767,10 +789,16 @@ pub fn remove(place: &Place) -> Removal {
 /// nothing would be lost (`remove`), and with it its branch when
 /// `branch_too` (made with it): `dirty` found no commit only there.
 pub fn take_back(place: &Place, branch_too: bool) -> Removal {
-    take_back_among(place, branch_too, &hc::list_on(None).unwrap_or_default())
+    match hc::wholes() {
+        Ok(all) => take_back_among(place, branch_too, &all),
+        Err(_) => Removal::Kept(NOBODY_SAYS.into()),
+    }
 }
 
-/// `take_back`, `terminals` being the live ones (`hc ls`): one working in
+/// Why a worktree stays while Herdr doesn't answer.
+pub const NOBODY_SAYS: &str = "Herdr didn't say whether a session works in it";
+
+/// `take_back`, `terminals` being the live ones (`hc::wholes`): one working in
 /// it keeps it (Herdr made its session after all, late).
 pub fn take_back_among(place: &Place, branch_too: bool, terminals: &[serde_json::Value]) -> Removal {
     if let Some(who) = used_by(place, terminals) {
@@ -785,17 +813,17 @@ pub fn take_back_among(place: &Place, branch_too: bool, terminals: &[serde_json:
 
 /// The live terminal among `terminals` (each as `hc get` or `hc ls` has it)
 /// that works in a worktree: it runs in that folder or under it, or was
-/// given it by the tower (its label). Its name, else its address.
-pub fn used_by(place: &Place, terminals: &[Value]) -> Option<String> {
+/// given it by the tower (its label).
+pub fn who_is_in<'a>(place: &Place, terminals: &'a [Value]) -> Option<&'a Value> {
     let inside = |cwd: &str| cwd == place.path || cwd.strip_prefix(place.path.as_str()).is_some_and(|rest| rest.starts_with('/'));
-    terminals
-        .iter()
-        .filter(|t| t["state"].as_str().is_none_or(|s| s == "live"))
-        .find(|t| {
-            given(t).worktree.as_deref() == Some(place.path.as_str())
-                || [t["foreground"]["cwd"].as_str(), t["cwd"].as_str()].into_iter().flatten().any(inside)
-        })
-        .map(|t| hc::name(t).or_else(|| t["address"].as_str()).unwrap_or("a session").to_string())
+    terminals.iter().filter(|t| t["state"].as_str().is_none_or(|s| s == "live")).find(|t| {
+        given(t).worktree.as_deref() == Some(place.path.as_str()) || [t["foreground"]["cwd"].as_str(), t["cwd"].as_str()].into_iter().flatten().any(inside)
+    })
+}
+
+/// `who_is_in`, by its name, else its address.
+pub fn used_by(place: &Place, terminals: &[Value]) -> Option<String> {
+    who_is_in(place, terminals).map(|t| hc::name(t).or_else(|| t["address"].as_str()).unwrap_or("a session").to_string())
 }
 
 // ---- dev ports ----
@@ -1388,6 +1416,33 @@ pub(crate) mod tests {
         std::fs::remove_file(wt.join("notes.txt")).unwrap();
         std::fs::write(wt.join(".env"), "PORT=3009\n").unwrap();
         assert!(dirty(&made.place).unwrap().unwrap().contains(".env"), "an untracked env file that isn't the repo's copy");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `dirty` says nothing of what git ignores: whoever takes the worktree away can name it.
+    #[test]
+    fn what_git_ignores_is_named_but_not_what_a_build_makes() {
+        let base = temp("ignored");
+        let repo = repo(&base, "web");
+        std::fs::write(repo.join(".gitignore"), "local/\n*.txt\nnode_modules\ntarget\n.env*\n").unwrap();
+        git(&repo, &["add", "-A"]).unwrap();
+        git(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "ignore"]).unwrap();
+        std::fs::write(repo.join(".env"), "A=1").unwrap();
+        let made = ensure(&repo, "shop").unwrap().unwrap();
+        let wt = Path::new(&made.place.path);
+        copy_env(&repo, wt);
+        assert_eq!(ignored(&made.place), Vec::<String>::new(), "a copy of the repo's .env is no loss");
+        for (dir, file) in [("local", "local/plan.md"), ("node_modules/x", "node_modules/x/i.js"), ("packages/a/target", "packages/a/target/o"), ("", "Größen.txt")] {
+            std::fs::create_dir_all(wt.join(dir)).unwrap();
+            std::fs::write(wt.join(file), "x").unwrap();
+        }
+        assert_eq!(dirty(&made.place).unwrap(), None, "git shows none of it");
+        let mut names = ignored(&made.place);
+        names.sort();
+        assert_eq!(names, ["Größen.txt", "local/"]);
+        // Herdr doesn't answer (tests have none): nobody can say who is in it, so it stays.
+        assert_eq!(take_back(&made.place, true), Removal::Kept(NOBODY_SAYS.into()));
+        assert!(wt.join("local/plan.md").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 
