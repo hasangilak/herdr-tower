@@ -321,6 +321,45 @@ fn a_question_asked_anew_has_no_answer_yet() {
     }
 }
 
+/// Asked anew while the start still looks for the first answer, or just
+/// before the stop: whatever became of that one, the question is open, on one
+/// card, and the user hears of it once at most.
+#[test]
+fn a_question_asked_anew_while_the_first_answer_is_looked_for_stays_open() {
+    for by_user in [true, false] {
+        for on_disk in [false, true] {
+            for is_there in [Some(true), Some(false), None] {
+                let at = format!("by the user {by_user}, asked anew before the stop {on_disk}, there {is_there:?}");
+                let dir = tmp(&format!("stop-meanwhile-{by_user}-{on_disk}-{is_there:?}"));
+                let id = stopped_typing(&dir.0, Way::AtOnce, by_user);
+                let mut r = run(&dir.0, |_| ());
+                r.a.arrivals.within = Duration::from_millis(150);
+                *r.is_there.lock().unwrap() = Some(false);
+                short(3);
+                if on_disk {
+                    let path = dir.0.join("questions.json");
+                    let mut saved = Saved::load(&path);
+                    saved.sets[0].set.at_ms = crate::history::now_ms();
+                    saved.write(&path).unwrap();
+                }
+                starts(&r, &dir.0, &live("done", 5));
+                short(20);
+                if !on_disk {
+                    r.a.asked_after(asks_now(), false);
+                }
+                *r.is_there.lock().unwrap() = is_there;
+                let settled = |g: &landed::Going| g.leaves_open(&QuestionSet { id: id.clone(), ..Default::default() });
+                until(&format!("{at}: it is known what became of it"), || !r.a.inner.lock().unwrap().going.iter().any(settled));
+                r.a.clock.forward(5_001);
+                until(&format!("{at}: it is the user's"), || r.a.get(&id).is_some_and(|s| s.state.phase == Phase::Open && s.state.decision == Decision::Escalated) && r.cards() == 1);
+                short(60);
+                assert!(r.a.get(&id).is_some() && r.typed().is_empty() && r.heard().len() < 2, "{at}: {:?}", r.heard());
+                assert_eq!(r.line(&id).is_empty(), is_there == Some(true), "{at}: {}", r.line(&id));
+            }
+        }
+    }
+}
+
 /// The end of a turn is read a moment late: what it asks may be answered
 /// by then, and is no newer than the answer that goes in. A stop at that
 /// moment leaves it answered, as at any other.
@@ -351,10 +390,10 @@ fn a_note_of_another_shape_costs_no_card() {
     let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     let good = v["going"][0].clone();
     v["going"] = json!([{ "words": "from another tower" }, good, 7]);
-    std::fs::write(&path, v.to_string()).unwrap();
+    crate::save::whole(&path, &v.to_string()).unwrap();
     let saved = Saved::load(&path);
     assert_eq!((saved.sets.len(), saved.going.len()), (1, 1));
-    assert!(saved.going[0].leaves_open(&id));
+    assert!(saved.going[0].leaves_open(&saved.sets[0].set) && saved.sets[0].set.id == id);
 }
 
 /// The same card, answered while its session is at work: that answer waits, and goes in once.
@@ -390,7 +429,7 @@ fn no_tower_answers_what_may_be_answered() {
             let set = v.pointer_mut(of).unwrap();
             (set["asks_tower"], set["reason"]) = (json!("tower-harbour"), json!(questions::NO_WORD));
         }
-        std::fs::write(&path, v.to_string()).unwrap();
+        crate::save::whole(&path, &v.to_string()).unwrap();
         let mut r = next(&dir.0, &live("done", 5), is_there);
         until("its card says so", || !r.line(&id).is_empty());
         r.a.relays = Arc::new(|_: &str, _: &str, _: &str, _: &str| Ok(true));
@@ -402,6 +441,26 @@ fn no_tower_answers_what_may_be_answered() {
         let set = r.a.get(&id).unwrap();
         assert_eq!((set.state.phase, set.state.decision, r.typed().len()), (Phase::Open, Decision::Escalated, 0), "{is_there:?}");
     }
+}
+
+/// An answer of the tower's own that waited comes due while the user's to the
+/// same question is typed: it isn't typed, and nobody counts it as in.
+#[test]
+fn a_towers_waiting_answer_steps_back_for_the_users() {
+    let dir = tmp("stop-back");
+    let r = run(&dir.0, |_| ());
+    let q = r.a.asked_after(asks_now(), true);
+    r.a.reply_to(&q, &says(NO), false, Some(row("working", 4))).unwrap();
+    let mut mine = r.a.clone();
+    let (a, typed) = (r.a.clone(), r.typed.clone());
+    mine.types = Arc::new(move |_: &str, text: &str| {
+        typed.lock().unwrap().push(text.to_string());
+        a.seen(HERE, &row("done", 5), &SessionStatus::parse("done"));
+        Ok(())
+    });
+    let g = mine.type_in(HERE, Reply::to(&q, YES, None, &SessionStatus::Done, true, crate::history::now_ms()), YES.into(), None, true).unwrap();
+    assert!(g.is_some() && r.typed() == [YES] && r.a.inner.lock().unwrap().went_in.is_empty(), "{:?}", r.typed());
+    assert!(r.a.waiting_answers().is_empty() && Saved::load(&dir.0.join("questions.json")).replies.is_empty());
 }
 
 /// While the tower's own answer is typed, the user's isn't, and the other

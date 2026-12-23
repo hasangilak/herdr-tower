@@ -98,11 +98,14 @@ pub(super) struct Going {
     /// was told that it is answered, or that its words are on the card in a moment.
     #[serde(default)]
     again: bool,
+    /// This run types it now. (Never in the file: what a start finds there, nobody types any more.)
+    #[serde(skip)]
+    typing: bool,
 }
 
 impl Going {
     fn new(session: &str, reply: Reply, typed: String, typed_ms: u64) -> Going {
-        Going { session: session.into(), reply, typed, typed_ms, from: vec![], beside: false, back_ms: None, told_ms: None, also: None, again: false }
+        Going { session: session.into(), reply, typed, typed_ms, from: vec![], beside: false, back_ms: None, told_ms: None, also: None, again: false, typing: false }
     }
 
     /// It is on its way in, as far as anybody knows.
@@ -115,9 +118,15 @@ impl Going {
         self.reply.own && self.reply.set == set
     }
 
-    /// The last run stopped before it knew what became of this answer to `set`.
-    pub(super) fn leaves_open(&self, set: &str) -> bool {
-        self.reply.set == set && self.back_ms.is_none() && self.told_ms.is_none()
+    /// The last run stopped before it knew what became of this answer to
+    /// `set`. (The same asked since then has none.)
+    pub(super) fn leaves_open(&self, set: &QuestionSet) -> bool {
+        self.reply.set == set.id && self.back_ms.is_none() && self.told_ms.is_none() && set.at_ms <= self.typed_ms
+    }
+
+    /// It is being typed to `set` at this moment.
+    pub(super) fn is_typed_to(&self, set: &str) -> bool {
+        self.typing && self.reply.set == set
     }
 
     fn card(&self) -> Option<&QuestionSet> {
@@ -312,13 +321,15 @@ impl Asks {
         let (card, text) = (r.card.clone().map(|c| c.into_set()), r.text.clone());
         let mut g = Going::new(address, r, questions::clean_text(&typed), crate::history::now_ms());
         (g.from, g.beside) = ((self.arrivals.places)(address), !waited);
-        let this = g.clone();
+        let this = Going { typing: true, ..g.clone() };
         let set = card.unwrap_or_else(|| QuestionSet { id: g.reply.set.clone(), ..Default::default() });
         if self.the_one(&set, &text, waited, move |i| keep(i, this))?.is_some() {
             return Ok(None);
         }
         self.save();
-        let Err(e) = (self.types)(address, &typed) else { return Ok(Some(g)) };
+        let went = (self.types)(address, &typed);
+        self.is_typed(&g);
+        let Err(e) = went else { return Ok(Some(g)) };
         let not_taken = e.is::<NotStarted>();
         if not_taken && (self.arrivals.by_hand)(address, &g.typed, &g.from) == Some(Hand::Behind) {
             return Ok(Some(g));
@@ -339,14 +350,14 @@ impl Asks {
     }
 
     /// Types the tower's own answer `r`, kept in the file from before the
-    /// first key. False: the user's answer is on its way in, and nothing was
-    /// typed. Once it is written down that it went in, `own_is_typed`.
+    /// first key. False: another answer is on its way in, and nothing was
+    /// typed. Once it is written down that it went in, `own_is_in`.
     pub(super) fn type_own(&self, address: &str, r: Reply, typed: &str) -> Result<bool> {
         let mut g = Going::new(address, r, questions::clean_text(typed), crate::history::now_ms());
-        g.from = (self.arrivals.places)(address);
+        (g.from, g.typing) = ((self.arrivals.places)(address), true);
         {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if i.going.iter().any(|o| !o.reply.own && o.reply.set == g.reply.set && o.goes_in(g.typed_ms)) {
+            if i.going.iter().any(|o| o.reply.set == g.reply.set && o.goes_in(g.typed_ms)) {
                 return Ok(false);
             }
             keep(&mut i, g.clone());
@@ -354,6 +365,13 @@ impl Asks {
         self.save();
         (self.types)(address, typed).inspect_err(|_| drop(self.take_going(&g)))?;
         Ok(true)
+    }
+
+    /// The typing of `g` is over, whatever came of it.
+    fn is_typed(&self, g: &Going) {
+        if let Some(o) = self.inner.lock().unwrap_or_else(|e| e.into_inner()).going.iter_mut().find(|o| o.is(g)) {
+            o.typing = false;
+        }
     }
 
     /// The answer `g` was typed, and its card says so: is it there already? Else it is looked for.
@@ -525,16 +543,20 @@ impl Asks {
             if g.dialog() {
                 return me.look_at_dialog(&g);
             }
-            if g.back_ms.is_none() {
-                match me.wait_for(&g, last) {
-                    Some(false) if me.not_there(&g) => {}
-                    None if stopped && me.may_be_there(&g) => {}
-                    None if stopped => return,
-                    Some(false) => return,
-                    said => return me.came(&g, In::of(said)),
-                }
+            let open = g.back_ms.is_some()
+                || match me.wait_for(&g, last) {
+                    Some(false) => me.not_there(&g),
+                    None if stopped => me.may_be_there(&g),
+                    said => {
+                        me.came(&g, In::of(said));
+                        false
+                    }
+                };
+            if open {
+                me.look_late(&g);
+            } else if stopped {
+                me.nobodys(&set);
             }
-            me.look_late(&g);
         });
     }
 
@@ -616,7 +638,8 @@ impl Asks {
         true
     }
 
-    /// The tower was to answer the question `set`, and can't any more: when it is open still, it is the user's.
+    /// What was looked for at a start settled nothing of the question `set` (it was asked anew
+    /// meanwhile, say), and whoever decided it is gone: open still, it is the user's.
     fn nobodys(&self, set: &str) {
         if self.get(set).is_some_and(|s| s.state.phase == Phase::Open && s.state.decision != Decision::Escalated) {
             self.escalate(set, "the tower restarted before it could answer it");
@@ -626,12 +649,11 @@ impl Asks {
     /// No card says that the answer `g` is lost, as its question is over
     /// (`what` for the record; `why`, of its session): the user has their
     /// words back, and those they gave since, which were to stand on that card.
-    /// (A tower its own; when the question is open after all, it is the user's.)
+    /// (A tower its own.)
     fn words_back(&self, g: &Going, what: &str, why: &str) {
         self.note_going(g, "not-sent", &format!("The answer to {} didn't reach it, and its question is over ({what}): \"{}\"", g.who(), g.said()));
         if g.reply.own {
-            self.not_in(&g.session, &g.reply, if why == ENDED { ENDED } else { WENT_ON });
-            return self.nobodys(&g.reply.set);
+            return self.not_in(&g.session, &g.reply, if why == ENDED { ENDED } else { WENT_ON });
         }
         let since = g.also.as_ref().map(|new| format!("\n\nAnd since then: \"{}\"", new.trim())).unwrap_or_default();
         self.tell(&g.session, &format!("Your reply to {} didn't go in: {why}.\n\nYou wrote: \"{}\"{since}", g.who(), g.reply.text.trim()));

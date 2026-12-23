@@ -1330,7 +1330,7 @@ impl Asks {
         }
         // (Failed: the last run stopped while it typed the answer. The user's own is on its card already.)
         // (One whose answer is looked for: what that finds decides.)
-        for set in kept.into_iter().filter(|s| matches!(s.state.phase, Phase::Open | Phase::Failed { .. }) && !left.iter().any(|g| g.leaves_open(&s.id))) {
+        for set in kept.into_iter().filter(|s| matches!(s.state.phase, Phase::Open | Phase::Failed { .. }) && !left.iter().any(|g| g.leaves_open(s))) {
             let wait = self.word_ms(&set).saturating_sub(now_ms.saturating_sub(set.at_ms)).max(5_000);
             if self.is_put_to(&set, &set.asks_tower) && !set.asks_tower.is_empty() {
                 let wrote = (self.wrote)(&set.asks_tower, &set.session, set.at_ms);
@@ -1568,9 +1568,10 @@ impl Asks {
             }
             if let Some(r) = self.due_reply(address, status, turn_of(t), hc::created_ms(t), t["status_ms"].as_u64(), crate::history::now_ms()) {
                 // (The user's is looked for in its session: `landed`.)
-                let went_in = if r.own { self.type_own(address, r.clone(), &r.words()).map(|_| None) } else { self.type_in(address, r.clone(), r.words(), Some(t), true) };
+                let went_in = if r.own { self.type_own(address, r.clone(), &r.words()).map(|typed| (typed, None)) } else { self.type_in(address, r.clone(), r.words(), Some(t), true).map(|g| (true, g)) };
                 match went_in {
-                    Ok(g) => {
+                    Ok((false, _)) => eprintln!("[questions] {address}: the tower's own waiting reply to {} wasn't typed: another answer goes in", r.set),
+                    Ok((true, g)) => {
                         eprintln!("[questions] {address}: the waiting reply to {} was typed", r.set);
                         if r.own {
                             self.inner.lock().unwrap_or_else(|e| e.into_inner()).own_is_in(&r.set);
@@ -2276,7 +2277,7 @@ impl Asks {
                     i.came.entry(set.id.clone()).or_insert(read);
                     let o = &i.sets[k];
                     // (Read late, while its answer goes in already: no newer than that, `landed`.)
-                    if i.going.iter().any(|g| g.leaves_open(&set.id)) {
+                    if i.going.iter().any(|g| g.is_typed_to(&set.id)) {
                         set.at_ms = o.at_ms;
                     }
                     set.recommendations = o.recommendations.clone();
