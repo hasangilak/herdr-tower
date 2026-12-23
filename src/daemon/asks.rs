@@ -7068,6 +7068,17 @@ pub(super) mod tests {
         json!({ "terminal_id": "x", "state": "live", "status": { "state": "working" }, "turn": turn, "created_ms": 1 })
     }
 
+    /// What `a` types from now on, noted in place of typed.
+    pub(in crate::daemon) fn noting_what_is_typed(a: &mut Asks) -> Arc<Mutex<Vec<String>>> {
+        let typed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let t = typed.clone();
+        a.types = Arc::new(move |_: &str, text: &str| {
+            t.lock().unwrap().push(text.to_string());
+            Ok(())
+        });
+        typed
+    }
+
     /// `text_q`, the user's or the tower's to decide, answered with `words` while its session works.
     pub(in crate::daemon) fn answered_at_work(a: &Asks, session: &str, words: &str, by_user: bool) -> QuestionSet {
         let q = a.asked_after(text_q(session, "shop"), by_user);

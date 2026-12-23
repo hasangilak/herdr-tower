@@ -1805,7 +1805,9 @@ mod tests {
 
     /// The user's answer waits for its session's turn to end, and something
     /// stops that turn: Herdr's count goes up for it. It waits on, with a
-    /// side question's panel over that (the user's, or the tower's own) as without one.
+    /// side question's panel over that (the user's, or the tower's own) as
+    /// without one. It goes in once, at the turn's end, and is over when its
+    /// session had a turn of its own by then.
     #[test]
     fn an_answer_waits_through_what_comes_up_behind_a_panel() {
         use crate::daemon::aside::SCREENS;
@@ -1817,9 +1819,12 @@ mod tests {
         let prompt = "\n Do you want to proceed?\n \u{276f} 1. Yes\n   2. No\n\n Esc to cancel\n".to_string();
         let (asks_for, dialog) = (("permission", "approve Bash: touch roof.txt"), ("", "dialog open"));
         let rows = [("no panel", &prompt, asks_for, false), ("a request", &behind, asks_for, false), ("a request, the tower's panel", &behind, asks_for, true), ("a job's end", &free, dialog, false)];
-        for (n, (what, screen, (kind, msg), own)) in rows.into_iter().enumerate() {
+        // (How it goes on: the state and count after that turn, and how often the answer was typed by then.)
+        let ends = [("done", 6, 1), ("working", 6, 0)];
+        for (n, ((what, screen, (kind, msg), own), (end, count, times))) in rows.into_iter().flat_map(|r| ends.map(|e| (r, e))).enumerate() {
             let a = format!("tw-behind{n}");
-            let (r, _said) = radar();
+            let (mut r, _said) = radar();
+            let typed = crate::daemon::asks::tests::noting_what_is_typed(&mut r.asks);
             let see = |state: &str, turn: u64| {
                 let (kind, msg) = if state == "blocked" { (kind, msg) } else { ("", "") };
                 r.observe(&json!({ "address": a, "name": "roof", "state": "live", "turn": turn, "created_ms": 1, "status": { "app": "claude-code", "state": state, "kind": kind, "msg": msg } }), None, true);
@@ -1833,8 +1838,16 @@ mod tests {
                 SCREENS.lock().unwrap().insert(a.clone(), screen.clone());
             }
             let up = [see("blocked", 5), see("blocked", 5)];
-            SCREENS.lock().unwrap().remove(&a);
+            // Closed: a request shows by itself then and is answered, a job's end lets it work on at once.
+            if kind == "permission" {
+                SCREENS.lock().unwrap().insert(a.clone(), prompt.clone());
+                assert_eq!(see("blocked", 5), 1, "{what}: the request by itself");
+            }
+            SCREENS.lock().unwrap().insert(a.clone(), "\u{276f} ".into());
             assert_eq!((up, see("working", 5)), ([1, 1], 1), "{what}: (while it is up, at work again)");
+            assert!(typed.lock().unwrap().is_empty(), "{what}: typed too early");
+            assert_eq!((see(end, count), typed.lock().unwrap().len()), (0, times), "{what}, then {end}: (waiting, typed)");
+            SCREENS.lock().unwrap().remove(&a);
         }
     }
 
