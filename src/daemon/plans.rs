@@ -1274,18 +1274,14 @@ impl Plans {
         let Some(n) = what.strip_prefix("rev:").and_then(|n| n.parse::<u32>().ok()) else {
             return self.answer(id, what, answer, "you");
         };
-        let apply = answer.trim().to_lowercase().starts_with("apply");
+        let Some(apply) = plans::applies(answer) else { bail!("say \"apply it\" or \"keep the plan as it is\" (what else you write goes to the planner)") };
         let p = self.change(|b| b.decide_revision(id, n, apply, now()).map(|_| b.get(id).cloned().unwrap_or_default()))?;
         eprintln!("[plans] {id}: revision {n} {}", if apply { "applied by the user" } else { "kept out by the user" });
         if apply {
             self.route(id);
         }
         if let Some(address) = p.address.clone().filter(|_| !cfg!(test)) {
-            let note = if apply {
-                format!("[plan {id}] The user applied revision {n}: the plan is version {} now. Put it in plan.md and republish the same artifact with what changed.", p.version)
-            } else {
-                format!("[plan {id}] The user kept the plan as it is: revision {n} is not applied ({answer}). Find another way for its findings, or say with `tower plan keep {id} --why \"…\" --finding <ids>` why there is none.")
-            };
+            let note = plans::revision_note(id, n, apply, p.version, answer);
             let _ = self.sendq.add_note(&address, &note);
         }
         Ok(json!({ "plan": id, "revision": n, "applied": apply, "version": p.version }))

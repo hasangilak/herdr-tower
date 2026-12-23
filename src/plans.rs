@@ -2054,10 +2054,40 @@ pub fn revision_card(p: &Plan, r: &Revision) -> crate::decisions::PlanAsk {
         title: format!("Change the plan: {}?", r.why.trim().trim_end_matches(['.', '?'])),
         detail,
         options: vec![
-            ("Apply it".into(), "the plan changes as listed; its sessions follow the new version".into(), false),
+            (APPLY[0].into(), "the plan changes as listed; its sessions follow the new version".into(), false),
             ("Keep the plan as it is".into(), "the planner is told, and finds another way".into(), false),
         ],
     }
+}
+
+/// A revision's yes, as its card offers it, and as it is typed when nothing more is meant.
+pub const APPLY: [&str; 5] = ["Apply it", "apply", "yes", "ok", "yes, apply it"];
+
+/// Whether an answer to a revision's card applies it, by its first word. None: it says neither, or both
+/// ("yes, keep the plan as it is"; "ok, but don't apply it yet").
+pub fn applies(answer: &str) -> Option<bool> {
+    const NOT: [&str; 8] = ["don't apply", "dont apply", "not apply", "never apply", "keep the plan", "keep it as it is", "not yet", "later"];
+    let said = answer.to_lowercase().replace('’', "'");
+    let first = said.split(|c: char| !c.is_alphanumeric()).find(|w| !w.is_empty())?;
+    let not = NOT.iter().any(|n| said.contains(n));
+    let apply = NOT.iter().fold(said.clone(), |s, n| s.replace(n, "")).contains("apply");
+    match first {
+        "apply" | "yes" | "yep" | "yeah" | "ok" | "okay" | "sure" | "ja" => (!not).then_some(true),
+        "keep" | "no" | "nope" | "nein" | "not" | "don" | "dont" | "never" | "leave" => (!apply).then_some(false),
+        _ => None,
+    }
+}
+
+/// What the planner hears of the user's `answer` to revision `n`: with all they wrote, when it is
+/// more than the card's own answer.
+pub fn revision_note(id: &str, n: u32, apply: bool, version: u32, answer: &str) -> String {
+    let answer = answer.trim();
+    if !apply {
+        return format!("[plan {id}] The user kept the plan as it is: revision {n} is not applied ({answer}). Find another way for its findings, or say with `tower plan keep {id} --why \"…\" --finding <ids>` why there is none.");
+    }
+    let plain = APPLY.iter().any(|a| answer.trim_end_matches(['.', '!']).eq_ignore_ascii_case(a)) || answer.starts_with(&format!("{} (", APPLY[0]));
+    let theirs = if plain { String::new() } else { format!(", and wrote: \"{answer}\"") };
+    format!("[plan {id}] The user applied revision {n}{theirs}: the plan is version {version} now. Put it in plan.md and republish the same artifact with what changed.")
 }
 
 /// Words cut to `max` characters (`tower plan show` has the whole).
@@ -3542,4 +3572,32 @@ mod tests {
         let text = brief_text(&huge, "x", &[]);
         assert!(text.contains("word word") && text.ends_with("(The plan goes on: all of it is at https://claude.ai/artifact/x.)"), "{text}");
     }
+
+    /// Words on a revision's card: a yes or a no by the first of them, and the planner reads the rest. Neither: nobody guesses.
+    #[test]
+    fn what_is_written_beside_the_yes_to_a_revision_reaches_its_planner() {
+        for (answer, applies_, wrote) in [
+            ("Apply it (the plan changes as listed; its sessions follow the new version)", Some(true), false),
+            ("Apply it.", Some(true), false),
+            ("yes", Some(true), false),
+            ("apply it, but leave the jetty out", Some(true), true),
+            ("Yes, and paint the shed first", Some(true), true),
+            ("Keep the plan as it is", Some(false), true),
+            ("don't apply it, the shed comes first", Some(false), true),
+            ("no", Some(false), true),
+            ("No, don’t apply it: the shed comes first", Some(false), true),
+            ("yes, keep the plan as it is", None, false),
+            ("ok, but don't apply it yet", None, false),
+            ("Apply it, but not yet", None, false),
+            ("no, apply it", None, false),
+            ("the shed comes first", None, false),
+            ("…", None, false),
+        ] {
+            assert_eq!(applies(answer), applies_, "{answer}");
+            let Some(apply) = applies_ else { continue };
+            let note = revision_note("p1", 2, apply, 3, answer);
+            assert_eq!((note.contains("applied revision 2"), note.contains(answer)), (apply, wrote), "{note}");
+        }
+    }
+
 }
