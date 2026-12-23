@@ -43,6 +43,7 @@ history; "note" is said to the user (`tower history` keeps it too).
 | C4 | An answer to the session's next question takes its place | The words come back in a note; a tower's own: that tower | `an_answer_that_loses_its_place_comes_back_in_words`, `a_towers_own_answer_that_loses_its_place_is_its_own_to_hear` |
 | C5 | The tower starts again | It waits on; when its session is gone, the words come back in a note | `a_restart_picks_the_cards_up_where_they_were` |
 | C6 | The tower stops as it takes the answer out to type it | It waits still, and is typed once after the start. Noted as going in by then, it is D | `an_answer_that_waited_is_in_the_file_until_it_is_noted_as_going_in` |
+| C7 | Not a key of it goes: a side question's panel is open there, or its session began to work just then. (One to a session at rest too, which waited for nothing before) | It waits for that and goes in once, or it is C1 to C5. What the user did while it was tried counts: they answered in the terminal, C3 or A1; they dismissed the question, A1; they gave another answer on the card, B4 with both, and neither is typed | `an_answer_to_a_free_session_waits_for_its_panel_to_close`, `an_answer_given_while_another_finds_a_panel_is_the_one`, `a_waiting_answer_that_finds_a_panel_is_moot_once_the_user_answered_there` |
 
 ## D. The tower starts again while an answer is looked for
 
@@ -176,6 +177,7 @@ Undo. The window stopped in that time has sent nothing: A4.
 | `restore_from` | A start | C5, D |
 | **Whether it is in** (`src/daemon/asks/landed.rs`) | | |
 | `type_in` | Typing fails, or Herdr says so | A2, B8, E1 |
+| `back_to_wait` | Not a key of it went | C7 |
 | `look_first`, `look_for`, `not_there` | It is there, or not | B1 to B6 |
 | `type_own`, `may_be_there`, `own_card_back`, `nobodys` | A tower's own; and what a start can't tell | D1, D3 |
 | `look_late`, `came_late` | It is there late | B7 |

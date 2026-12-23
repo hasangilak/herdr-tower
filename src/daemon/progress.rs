@@ -2,17 +2,15 @@
 //! asked of the session itself without interrupting it.
 //!
 //! A working Claude Code session is asked with its own `/btw` (a side
-//! question it answers in an overlay while its turn goes on; nothing of it
+//! question it answers in a panel while its turn goes on; nothing of it
 //! goes into its conversation). The tower types `/btw <question>` in its
-//! terminal, reads the answer off its screen, and closes the overlay with
-//! Esc only while the overlay still shows (Esc on a working session without
-//! it would interrupt its turn). Anything else (a session that isn't
-//! working, another agent, no answer in time) is answered from its
-//! transcript (`crate::progress`), and says why.
+//! terminal, reads the answer off its screen, and closes the panel
+//! (`super::aside`). Anything else (a session that isn't working, another
+//! agent, no answer in time) is answered from its transcript
+//! (`crate::progress`), and says why.
 
 use std::process::Command;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
@@ -23,9 +21,6 @@ use crate::progress::{self, Progress};
 /// What is asked when no question is given.
 pub const DEFAULT_QUESTION: &str = "How is it going? In two or three short sentences: what is done so far in this turn, what you are doing now, and what is left.";
 
-/// How long the answer may take to show.
-const ANSWER_WITHIN: Duration = Duration::from_secs(90);
-
 /// The overlay's last line, while it shows ("c to copy · f to fork · esc to
 /// close"; up to Claude Code 2.1.325 "Esc to close").
 fn footer(line: &str) -> bool {
@@ -33,109 +28,73 @@ fn footer(line: &str) -> bool {
     l.contains("esc to close") || l.contains("esc to dismiss")
 }
 
-/// The overlay's answer to `/btw <question>` on `screen`, and whether the
-/// overlay shows: None when no overlay for it shows. The answer is its lines
-/// between the question and the footer, wrapped lines joined.
+/// A side question's panel on a session's screen.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Panel {
+    /// What it answers (the last one asked), as it shows it: a long one is cut with `…`.
+    pub question: String,
+    /// The answer so far, wrapped lines joined.
+    pub answer: String,
+    /// Something of the session's waits behind it, for the user to answer.
+    pub request: bool,
+}
+
+/// The panel `screen` shows, if it shows one.
 ///
-/// The overlay takes the place of the input box: its footer is the last line
-/// on the screen, and the questions stand right under its upper edge (`▔`),
-/// the one it answers last. The same words anywhere else (a conversation
-/// about it) are no overlay: an Esc for them would stop the session's turn.
-pub fn btw_answer(screen: &str) -> Option<String> {
+/// It takes the place of the input box: its footer is the last line on the
+/// screen, and the questions stand right under its upper edge (`▔`), the one
+/// it answers last. (Of those before it five at most, and above them a line
+/// such as "(+2 earlier /btw)".) The same words anywhere else (a conversation
+/// about it) are no panel: an Esc for them would stop the session's turn. The
+/// answer is indented deeper than the questions; a line that isn't is the
+/// panel's own word ("A request is waiting for your answer. …").
+pub fn panel(screen: &str) -> Option<Panel> {
     let lines: Vec<&str> = screen.lines().collect();
     let end = lines.iter().rposition(|l| !l.trim().is_empty()).filter(|i| footer(lines[*i]))?;
     let edge = lines[..end].iter().rposition(|l| l.trim_start().starts_with("▔▔▔"))?;
-    let asked = lines[edge + 1..end].iter().take_while(|l| l.trim_start().starts_with("/btw")).count();
-    let start = edge + asked;
-    if asked == 0 {
-        return None;
-    }
-    let mut paras: Vec<String> = vec![];
-    let mut cur: Vec<&str> = vec![];
-    for l in &lines[start + 1..end] {
+    let earlier = |l: &str| l.trim().starts_with("(+") && l.trim().ends_with("earlier /btw)");
+    let top = edge + 1 + usize::from(earlier(lines[edge + 1]));
+    let first = top + lines[top..end].iter().take_while(|l| l.trim_start().starts_with("/btw")).count();
+    let asked = lines[top..first].last()?;
+    let depth = |l: &str| l.len() - l.trim_start().len();
+    let (mut answer, mut request, mut cut) = (String::new(), false, false);
+    let mut new_paragraph = false;
+    for l in &lines[first..end] {
         let t = l.trim();
         if t.is_empty() {
-            if !cur.is_empty() {
-                paras.push(cur.join(" "));
-                cur.clear();
-            }
+            new_paragraph = true;
+        } else if depth(l) <= depth(asked) {
+            request |= t.to_lowercase().contains("waiting for your answer");
         } else {
-            cur.push(t);
+            // (`↓` at the end: it goes on below what the window shows.)
+            let shown = t.trim_end_matches('↓').trim_end();
+            cut |= shown.len() < t.len();
+            if !answer.is_empty() {
+                answer.push(if new_paragraph { '\n' } else { ' ' });
+            }
+            answer.push_str(shown);
+            new_paragraph = false;
         }
     }
-    if !cur.is_empty() {
-        paras.push(cur.join(" "));
+    if cut {
+        answer.push_str(" …");
     }
-    Some(paras.join("\n"))
+    Some(Panel { question: asked.trim_start().trim_start_matches("/btw").trim().to_string(), answer, request })
 }
 
-/// A line that is only the overlay at work ("✻ Answering…", "· Thinking…").
-fn at_work(answer: &str) -> bool {
+/// Only the panel at work, no answer yet ("✻ Answering…", "· Thinking…").
+pub fn at_work(answer: &str) -> bool {
     let a = answer.trim();
-    a.is_empty() || (a.lines().count() == 1 && a.ends_with('…') && a.chars().next().is_some_and(|c| !c.is_alphanumeric()))
-}
-
-fn screen_of(address: &str) -> String {
-    hc::run(&["read", address, "--lines", "0"]).map(|o| o.stdout).unwrap_or_default()
+    a.is_empty() || (a.split_whitespace().count() <= 3 && a.ends_with('…') && a.chars().next().is_some_and(|c| !c.is_alphanumeric()))
 }
 
 /// hc, as the daemon itself (never as a session: from inside one, hc would
 /// type the text as that session's message, `<hc from=…>`, and `/btw`
 /// wouldn't be a command).
-fn hc_plain(args: &[&str], limit: Duration) -> Result<hc::Output> {
+pub fn hc_plain(args: &[&str], limit: Duration) -> Result<hc::Output> {
     let mut cmd = Command::new(crate::config::hc_bin());
     cmd.args(args).env_remove("HC_TERMINAL_ID");
     hc::output_within(cmd, &format!("hc {}", args.first().copied().unwrap_or("")), limit)
-}
-
-/// Asks a working Claude Code session `question` with `/btw`, and closes its
-/// overlay. Err: why it couldn't (said to the user with the fallback).
-pub fn btw(address: &str, question: &str) -> Result<String, String> {
-    if btw_answer(&screen_of(address)).is_some() {
-        return Err("a side question is already open on its screen".into());
-    }
-    let question = question.split_whitespace().collect::<Vec<_>>().join(" ");
-    let typed = hc_plain(&["send", address, &format!("/btw {question}")], Duration::from_secs(30)).map_err(|e| format!("it couldn't be typed: {e:#}"))?;
-    if typed.code != 0 {
-        return Err(format!("it couldn't be typed: {}", typed.stderr.trim().lines().last().unwrap_or("hc send failed")));
-    }
-    let esc = || {
-        let _ = hc_plain(&["keys", address, "esc"], Duration::from_secs(10));
-    };
-    read_off(|| screen_of(address), esc, Duration::from_secs(1), ANSWER_WITHIN).ok_or_else(|| format!("no answer showed within {} s", ANSWER_WITHIN.as_secs()))
-}
-
-/// The answer the overlay shows within `within`, looked for every `every`,
-/// and the overlay closed (`esc`), also when no answer came or it is still
-/// being written: what is typed into the session while it shows is lost.
-fn read_off(screen: impl Fn() -> String, esc: impl Fn(), every: Duration, within: Duration) -> Option<String> {
-    let started = Instant::now();
-    let (mut last, mut same) = (String::new(), 0);
-    let answer = loop {
-        thread::sleep(every);
-        match btw_answer(&screen()) {
-            // The same answer three looks running: written out.
-            Some(a) if !at_work(&a) => {
-                same = if a == last { same + 1 } else { 0 };
-                if same >= 2 {
-                    break Some(a);
-                }
-                last = a;
-            }
-            Some(_) => {}
-            // Shown and gone already (closed by hand): what was read is the answer.
-            None if !last.is_empty() => break Some(last.clone()),
-            None => {}
-        }
-        if started.elapsed() > within {
-            break (!last.is_empty()).then_some(last.clone());
-        }
-    };
-    // Closed only while it shows: Esc to a turn without it would stop the turn.
-    if btw_answer(&screen()).is_some() {
-        esc();
-    }
-    answer
 }
 
 /// What the transcript says of its turn, in a few sentences: the fallback.
@@ -164,8 +123,9 @@ pub fn from_transcript(name: &str, status: &str, p: Option<&Progress>, now: u64)
 }
 
 /// `tower progress <session> [question]`: asked aside, or read from its
-/// transcript. `by`: who asks (user, brain, phone), kept with it.
-pub fn ask(session: &str, question: &str, by: &str) -> Result<Value> {
+/// transcript. `by`: who asks (user, brain, phone), kept with it. `from`:
+/// the session it is asked in, for an answer that comes late.
+pub fn ask(session: &str, question: &str, by: &str, from: Option<&str>) -> Result<Value> {
     let Some(t) = hc::get(session) else { bail!("no session {session}") };
     let address = t["address"].as_str().unwrap_or(session).to_string();
     let name = hc::spoken_name(&t);
@@ -179,7 +139,7 @@ pub fn ask(session: &str, question: &str, by: &str) -> Result<Value> {
     });
     record(&address, &question, &format!("asked:{by}"));
     let (via, answer, why) = if status == "working" && app == "claude-code" {
-        match btw(&address, &question) {
+        match super::aside::ask(&address, &question, from.filter(|f| *f != address)) {
             Ok(a) => ("btw", a, None),
             Err(why) => ("transcript", from_transcript(&name, &status, progress.as_ref(), now), Some(why)),
         }
@@ -197,7 +157,7 @@ pub fn ask(session: &str, question: &str, by: &str) -> Result<Value> {
 
 /// Into the history, as the session's (`progress`): the question
 /// (`asked:<by>`) and its answer (`btw` or `transcript`), shown in its thread.
-fn record(address: &str, text: &str, status: &str) {
+pub fn record(address: &str, text: &str, status: &str) {
     if cfg!(test) {
         return;
     }
@@ -205,8 +165,13 @@ fn record(address: &str, text: &str, status: &str) {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    /// The answer of the panel on `screen`, if it shows one.
+    fn btw_answer(screen: &str) -> Option<String> {
+        panel(screen).map(|p| p.answer)
+    }
 
     /// The overlay as a working session showed it (Claude Code 2.1.325, read through Herdr).
     const SCREEN: &str = "✽ Counting lines in src/browsers.rs… (30s · ↓ 2.8k tokens)
@@ -229,32 +194,47 @@ mod tests {
         // A /btw in its scrollback with no overlay under it isn't one.
         assert_eq!(btw_answer("❯ /btw old question\n⏺ an answer\n❯ "), None);
         // While it answers.
-        assert!(at_work("✻ Answering…") && !at_work("I'm on item 2."));
+        assert!(at_work("✻ Answering…") && !at_work("I'm on item 2.") && !at_work("- Heron, blue - Tern, red …"));
         assert_eq!(btw_answer("▔▔▔▔▔▔\n    /btw how is it going?\n\n    ↑/↓ to scroll · Esc to close").as_deref(), Some(""));
     }
 
     /// The overlay as Claude Code 2.1.355 draws it: `footer` in small
     /// letters, the question cut at the edge, those asked before above it.
-    fn panel(before: &[&str], question: &str, body: &str, footer: &str) -> String {
+    pub fn drawn(before: &[&str], question: &str, body: &str, footer: &str) -> String {
         let before: String = before.iter().map(|q| format!("  /btw {q}\n")).collect();
         format!("❯ Paint the boat shed.\n\n  Ran 1 shell command\n\n✻ Painting… (12s · ↓ 86 tokens)\n▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔\n{before}  /btw {question}\n\n{body}\n\n  {footer}\n")
     }
 
     #[test]
     fn the_overlay_is_read_as_claude_code_draws_it_now() {
-        let one = panel(&[], "How is it going? In two or three short sen…", "    The doors are done, and the roof is drying.\n    The windows are left.", "c to copy · f to fork · esc to close");
+        let one = drawn(&[], "How is it going? In two or three short sen…", "    The doors are done, and the roof is drying.\n    The windows are left.", "c to copy · f to fork · esc to close");
         assert_eq!(btw_answer(&one).as_deref(), Some("The doors are done, and the roof is drying. The windows are left."));
         // Asked more than once: the last one is the one it answers.
-        let two = panel(&["is the roof tight?"], "and the doors?", "    Both hang.", "tab to browse · c to copy · f to fork · x to clear history · esc to close");
+        let two = drawn(&["is the roof tight?"], "and the doors?", "    Both hang.", "tab to browse · c to copy · f to fork · x to clear history · esc to close");
         assert_eq!(btw_answer(&two).as_deref(), Some("Both hang."));
-        let writing = panel(&["is the roof tight?"], "and the doors?", "    ✳ Answering…", "tab to browse · x to clear history · esc to close");
+        let writing = drawn(&["is the roof tight?"], "and the doors?", "    ✳ Answering…", "tab to browse · x to clear history · esc to close");
         assert!(at_work(&btw_answer(&writing).unwrap()));
+    }
+
+    /// From the seventh on, the questions before it are cut, and a line above
+    /// them says how many.
+    #[test]
+    fn a_panel_is_read_however_many_were_asked_before() {
+        let five = ["one?", "two?", "three?", "four?", "five?"];
+        let shown = drawn(&five, "is the roof tight?", "    It is.", "c to copy · f to fork · esc to close");
+        let cut = shown.replacen("  /btw one?\n", "  (+12 earlier /btw)\n  /btw one?\n", 1);
+        assert_ne!(shown, cut);
+        let read = Some(Panel { question: "is the roof tight?".into(), answer: "It is.".into(), request: false });
+        assert_eq!((panel(&shown), panel(&cut)), (read.clone(), read));
+        // Only that line, and only with a question under it.
+        assert_eq!(panel(&shown.replacen("  /btw one?\n", "  Shortcuts\n  /btw one?\n", 1)), None);
+        assert_eq!(panel("▔▔▔▔▔▔▔▔\n  (+12 earlier /btw)\n    It is.\n\n  esc to close"), None);
     }
 
     /// An Esc for an overlay that isn't there would stop the session's turn.
     #[test]
     fn words_about_the_overlay_are_no_overlay() {
-        let shown = panel(&[], "is the roof tight?", "    It is.", "c to copy · f to fork · esc to close");
+        let shown = drawn(&[], "is the roof tight?", "    It is.", "c to copy · f to fork · esc to close");
         assert!(btw_answer(&shown).is_some());
         // The conversation quotes one, and the session works on under it.
         assert_eq!(btw_answer(&format!("{shown}\n✻ Painting… (30s)\n❯ \n  ⏵⏵ auto mode on · esc to interrupt")), None);
@@ -263,30 +243,17 @@ mod tests {
         assert_eq!(btw_answer("  /btw is the roof tight?\n▔▔▔▔▔▔▔▔\n  Shortcuts\n    ? for help\n  esc to close"), None);
     }
 
-    /// `read_off` over `screens`, one a look (the last one stays), until an
-    /// Esc closes it: the answer, and how often Esc was pressed.
-    fn looked(screens: &[String], within: Duration) -> (Option<String>, u32) {
-        let (n, escs) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
-        let look = || {
-            let i = n.replace(n.get() + 1);
-            if escs.get() > 0 { "❯ ".to_string() } else { screens[i.min(screens.len() - 1)].clone() }
-        };
-        let answer = read_off(look, || escs.set(escs.get() + 1), Duration::from_millis(1), within);
-        (answer, escs.get())
-    }
-
+    /// The panel's own words are no part of the answer: what waits behind it
+    /// is said, and so is that the answer goes on below what the window shows.
     #[test]
-    fn the_overlay_is_closed_whatever_became_of_the_answer() {
-        const LONG: Duration = Duration::from_secs(20);
-        let small = "c to copy · f to fork · esc to close";
-        let (writing, half, whole) = (panel(&[], "is it tight?", "    ✻ Answering…", "esc to close"), panel(&[], "is it tight?", "    The roof", small), panel(&[], "is it tight?", "    The roof is.", small));
-        // Written out: read, and closed with one Esc.
-        assert_eq!(looked(&["❯ ".into(), writing.clone(), half, whole.clone()], LONG), (Some("The roof is.".into()), 1));
-        // Still being written when the time is up: no answer, and closed all the same.
-        assert_eq!(looked(&[writing], Duration::from_millis(30)), (None, 1));
-        // Never there, or closed by hand: no Esc, it would stop the turn.
-        assert_eq!(looked(&["❯ ".into()], Duration::from_millis(30)), (None, 0));
-        assert_eq!(looked(&[whole, "❯ ".into()], LONG), (Some("The roof is.".into()), 0));
+    fn what_the_panel_says_itself_is_no_answer() {
+        let behind = drawn(&[], "is the roof tight?", "    It is.\n    All of it.\n\n  A request is waiting for your answer. It shows once this panel closes.", "c to copy · f to fork · esc to close");
+        assert_eq!(panel(&behind), Some(Panel { question: "is the roof tight?".into(), answer: "It is. All of it.".into(), request: true }));
+        let long = drawn(&["and the doors?"], "name forty boats, one per line, each with its col…", "    1. Heron - blue\n\n    2. Tern - red                    ↓", "↑/↓ to scroll · c to copy · f to fork · esc to close");
+        assert_eq!(panel(&long), Some(Panel { question: "name forty boats, one per line, each with its col…".into(), answer: "1. Heron - blue\n2. Tern - red …".into(), request: false }));
+        // An answer that says such words itself asks nothing.
+        let said = drawn(&[], "what now?", "    A request is waiting for your answer.", "esc to close");
+        assert!(!panel(&said).unwrap().request);
     }
 
     #[test]

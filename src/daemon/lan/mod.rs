@@ -1605,7 +1605,7 @@ impl Lan {
                 }
                 let body = req.json().unwrap_or_default();
                 let question = body["question"].as_str().map(clean_text).unwrap_or_default();
-                match super::progress::ask(address, question.trim(), "phone") {
+                match super::progress::ask(address, question.trim(), "phone", None) {
                     Ok(v) => Response::json(200, &v),
                     Err(e) => {
                         let msg = format!("{e:#}");

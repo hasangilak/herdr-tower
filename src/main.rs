@@ -2895,7 +2895,12 @@ fn queue_cmd(args: &[String]) -> Result<()> {
             if items.is_empty() {
                 println!("Nothing queued.");
             }
-            let status = |s: &str| hc::get(s).filter(|t| t["state"] == "live").map(|t| hc::status_word(&t).unwrap_or_default());
+            let status = |s: &str| {
+                let word = hc::get(s).filter(|t| t["state"] == "live").map(|t| hc::status_word(&t).unwrap_or_default())?;
+                // Free, and still nothing goes in: why.
+                let why = v["in_the_way"][s].as_str().filter(|_| hc::SessionStatus::parse(&word).ready());
+                Some(why.map_or(word.clone(), |why| format!("{word}, but {why}")))
+            };
             for line in daemon::sendq::describe(&items, status) {
                 println!("{line}");
             }
@@ -3523,7 +3528,8 @@ fn progress_cmd(session: Option<&str>, question: &str, by: &str, json_out: bool)
     if !protocol::is_running() {
         bail!("the tower's voice isn't running (tower up): it asks the sessions");
     }
-    let r = protocol::send(&Request::Progress { session: session.into(), question: question.into(), by: by.into() })?;
+    let from = std::env::var("HC_TERMINAL_ID").unwrap_or_default();
+    let r = protocol::send(&Request::Progress { session: session.into(), question: question.into(), by: by.into(), from })?;
     if !r.ok {
         bail!("{}", r.error.unwrap_or_default());
     }

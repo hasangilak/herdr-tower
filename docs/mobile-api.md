@@ -975,7 +975,8 @@ it, as `tower progress` does. Body (optional): `{"question": "is the
 migration nearly done?"}` (none: what is done, what it does now, what is
 left). A working Claude Code session answers it as its `/btw` side question
 while its turn goes on; any other is answered from its transcript. It can
-take up to ~90 s:
+take up to ~90 s. An answer that comes later than that goes into the record,
+as this one does:
 
 ```
 200 { "session": "t7", "name": "api", "status": "working",
@@ -1616,6 +1617,10 @@ when a phone is the voice). The app needs neither to notify.
 An answer to a session that is still working waits until its turn ends. That
 can take an hour. Until then it can be taken back, not only in the first four
 seconds.
+One to a session at rest waits the same way while a side question's panel is
+open there: what is typed under it would be lost. It goes in once that is
+closed, within half an hour; after that it isn't sent any more, and the user
+has their words back in a note.
 
 `answers_waiting` lists those answers, oldest first, in `GET /v1/decisions`
 (for a space: that space's) and in the state and its `state` event (all of

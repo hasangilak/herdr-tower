@@ -102,6 +102,9 @@ pub(super) struct Going {
     /// This run types it now. (Never in the file: what a start finds there, nobody types any more.)
     #[serde(skip)]
     typing: bool,
+    /// The user answered in the session's terminal while it was typed: should not a key of it have gone, it isn't sent.
+    #[serde(skip)]
+    moot: bool,
     /// When this run found it in the file: it is looked for from then on.
     #[serde(skip)]
     found_ms: u64,
@@ -109,7 +112,7 @@ pub(super) struct Going {
 
 impl Going {
     fn new(session: &str, reply: Reply, typed: String, typed_ms: u64) -> Going {
-        Going { session: session.into(), reply, typed, typed_ms, from: vec![], beside: false, back_ms: None, told_ms: None, also: None, again: false, typing: false, found_ms: 0 }
+        Going { session: session.into(), reply, typed, typed_ms, from: vec![], beside: false, back_ms: None, told_ms: None, also: None, again: false, typing: false, moot: false, found_ms: 0 }
     }
 
     /// It is on its way in, as far as anybody knows.
@@ -272,6 +275,37 @@ impl In {
     }
 }
 
+/// What became of an answer that was to be typed (`Asks::type_in`, `type_own`).
+#[derive(Debug)]
+pub(super) enum Went {
+    /// It was typed. The user's is looked for next.
+    In(Option<Going>),
+    /// Not a key of it went: it waits, as for a session at work (`back_to_wait`).
+    Waits,
+    /// Not typed, and nothing more is to be done: it is answered.
+    Not,
+}
+
+/// Not a key of an answer went, by the error it came to: a side question's panel is open there (from a phone nobody
+/// can close it), or its session began to work just then. (Never of one that was typed once: `until_in`.)
+fn not_a_key(e: &anyhow::Error) -> bool {
+    e.is::<crate::daemon::aside::InTheWay>() || e.is::<AtWork>()
+}
+
+impl Inner {
+    /// The answer that waits for `address`, or that waited and is typed this moment.
+    pub(super) fn on_its_way(&self, address: &str) -> Option<Reply> {
+        let typed = || self.going.iter().find(|g| g.session == address && g.typing && !g.beside).map(|g| &g.reply);
+        self.replies.get(address).or_else(typed).cloned()
+    }
+
+    /// The user answered in the terminal of `address` what `r` is to answer, which is typed this moment. False: it isn't.
+    pub(super) fn is_moot(&mut self, address: &str, r: &Reply) -> bool {
+        let typed = self.going.iter_mut().find(|g| g.session == address && g.typing && g.reply.set == r.set && g.reply.at_ms == r.at_ms);
+        typed.map(|g| g.moot = true).is_some()
+    }
+}
+
 impl Asks {
     /// The user's answer `text` to `set` is the one that goes in now: `take`
     /// it, in the same moment as it is seen that no other does. Some: the very
@@ -320,15 +354,70 @@ impl Asks {
         self.going(set).is_some_and(|g| g.told_ms.is_some()) && self.get(set).is_some_and(|s| s.state.phase == Phase::Open)
     }
 
+    /// Not a key of the answer `g` went (`not_a_key`): it waits for that, as one behind a turn does, taken out of
+    /// what goes in and put into what waits in one step. Its question is looked at once more in that step (but for
+    /// one that `waited` already, whose card says since then that it is answered): to find a panel there takes a
+    /// while, and a session that began to work just then mostly did so on the user's answer in its terminal. The one
+    /// given meanwhile counts, and this one comes too late. None: another one was given on its card, in other words;
+    /// it is a lost one then, and the card has both.
+    fn back_to_wait(&self, g: &Going, waited: bool, turn: Option<u64>) -> Result<Option<Went>> {
+        let who = if g.reply.name.is_empty() { &g.session } else { &g.reply.name };
+        let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(at) = i.going.iter().position(|o| o.is(g)) else { return Ok(Some(Went::Not)) };
+        if i.going[at].also.is_some() {
+            return Ok(None);
+        }
+        let moot = i.going.remove(at).moot;
+        let late = if waited {
+            None
+        } else if let Some(s) = i.sets.iter_mut().find(|s| s.id == g.reply.set) {
+            // (On its card in the same step: from here on no other answer passes.)
+            card::apply(s, &Ev::Reply { queued: true }).err().map(|e| match e {
+                Refused::AnsweredAlready => anyhow::Error::new(Late(format!("already answered: {} is answered already", s.id))),
+                e => anyhow::Error::new(e).context(s.id.clone()),
+            })
+        } else {
+            i.past.iter().rev().find(|p| p.id == g.reply.set).and_then(|p| match &p.state.phase {
+                Phase::Closed { why } => Some(anyhow::Error::new(Late(why.late(&g.reply.set, who)))),
+                _ => None,
+            })
+        };
+        // (One waits for a session at a time: the answer that was given last. The other goes back, if it is to another question.)
+        let mut other = None;
+        if late.is_none() && !moot {
+            let mut goes = Reply { turn: g.reply.turn.max(turn), ..g.reply.clone() };
+            if let Some(o) = i.replies.remove(&g.session) {
+                let (last, first) = if o.at_ms > goes.at_ms { (o, goes) } else { (goes, o) };
+                other = Some(first).filter(|f| f.set != last.set);
+                goes = last;
+            }
+            i.replies.insert(g.session.clone(), goes);
+        }
+        drop(i);
+        self.save();
+        self.refresh_waiting();
+        if let Some(e) = late {
+            return Err(e);
+        }
+        if moot {
+            self.answered_in_its_terminal(&g.session, &g.reply);
+            return Ok(Some(Went::Not));
+        }
+        if let Some(old) = other {
+            self.not_in(&g.session, &old, "an answer to its next question took its place");
+        }
+        Ok(Some(Went::Waits))
+    }
+
     /// Types the user's answer `r` into its session (`typed`: its words
     /// there; `t`: its terminal; `waited`: for its session's turn to end).
     /// It is looked for next (`look_first`), once its card says that it is
-    /// answered. None: nothing more is to be done.
+    /// answered.
     ///
     /// An answer that was typed and not taken (`NotStarted`) is a lost one
     /// like any other: it may come late.
-    pub(super) fn type_in(&self, address: &str, mut r: Reply, typed: String, t: Option<&Value>, waited: bool) -> Result<Option<Going>> {
-        r.turn = t.and_then(turn_of);
+    pub(super) fn type_in(&self, address: &str, mut r: Reply, typed: String, t: Option<&Value>, waited: bool) -> Result<Went> {
+        let turn = std::mem::replace(&mut r.turn, t.and_then(turn_of));
         let (card, text) = (r.card.clone().map(|c| c.into_set()), r.text.clone());
         let mut g = Going::new(address, r, questions::clean_text(&typed), crate::history::now_ms());
         (g.from, g.beside) = ((self.arrivals.places)(address), !waited);
@@ -347,15 +436,21 @@ impl Asks {
         }
         self.save();
         if one?.is_some() {
-            return Ok(None);
+            return Ok(Went::Not);
         }
         let went = (self.types)(address, &typed);
         self.is_typed(&g);
-        let Err(e) = went else { return Ok(Some(g)) };
+        let Err(e) = went else { return Ok(Went::In(Some(g))) };
+        if not_a_key(&e)
+            && let Some(went) = self.back_to_wait(&g, waited, turn)?
+        {
+            eprintln!("[questions] {address}: the answer to {} isn't typed yet: {e:#}", g.reply.set);
+            return Ok(went);
+        }
         let not_taken = e.is::<NotStarted>();
         // (An error may come after the text went in: then it is no lost one, and typed again it would be there twice.)
         if self.is_there(&g) == Ok(Some(true)) || not_taken && (self.arrivals.by_hand)(address, &g.typed, &g.from) == Some(Hand::Behind) {
-            return Ok(Some(g));
+            return Ok(Went::In(Some(g)));
         }
         // (One that waited: nobody sits there to read what went wrong. And one that was given again
         // meanwhile, in the same words or in others: whoever did so reads no error.)
@@ -369,16 +464,16 @@ impl Asks {
             self.look_for(&g.reply.set, None);
         }
         // (The user has heard by now, unless it is there: whoever reads this says it no more, `heard`.)
-        if waited { Ok(None) } else { Err(if not_taken { e } else { anyhow::anyhow!("{e:#} {TOLD}") }) }
+        if waited { Ok(Went::Not) } else { Err(if not_taken { e } else { anyhow::anyhow!("{e:#} {TOLD}") }) }
     }
 
     /// Types the tower's own answer `r`, kept in the file from before the
     /// first key. False: another answer is on its way in, and nothing was
     /// typed. Once it is written down that it went in, `own_is_in`.
-    pub(super) fn type_own(&self, address: &str, r: Reply, typed: &str) -> Result<bool> {
+    pub(super) fn type_own(&self, address: &str, r: Reply, typed: &str) -> Result<Went> {
         let mut g = Going::new(address, r, questions::clean_text(typed), crate::history::now_ms());
         (g.from, g.typing) = ((self.arrivals.places)(address), true);
-        let free = {
+        let (free, waited) = {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             // (Another answer went in while Herdr was asked. One that waited is its card's answer itself.)
             // (By its time: another one may be there that is only being told that it can't go in, `due_reply`.)
@@ -392,14 +487,21 @@ impl Asks {
             if free {
                 keep(&mut i, g.clone());
             }
-            free
+            (free, waited)
         };
         self.save();
         if !free {
-            return Ok(false);
+            return Ok(Went::Not);
         }
-        (self.types)(address, typed).inspect_err(|_| drop(self.take_going(&g)))?;
-        Ok(true)
+        let Err(e) = (self.types)(address, typed) else { return Ok(Went::In(None)) };
+        if not_a_key(&e)
+            && let Some(went) = self.back_to_wait(&g, waited, None)?
+        {
+            eprintln!("[questions] {address}: the tower's own answer to {} isn't typed yet: {e:#}", g.reply.set);
+            return Ok(went);
+        }
+        self.take_going(&g);
+        Err(e)
     }
 
     /// The typing of `g` is over, whatever came of it.
@@ -1610,10 +1712,10 @@ mod tests {
         let (told, new) = (Reply::to(&q, YES, None, &SessionStatus::Idle, false, now - 5_000), Reply::to(&q, NO, None, &SessionStatus::Idle, false, now));
         s.a.transition(&q.id, &Ev::Reply { queued: false }).unwrap();
         s.a.inner.lock().unwrap().taken.insert(q.session.clone(), told.clone());
-        assert!(!s.a.type_own(&q.session, new, NO).unwrap() && s.typed.lock().unwrap().is_empty());
+        assert!(matches!(s.a.type_own(&q.session, new, NO), Ok(Went::Not)) && s.typed.lock().unwrap().is_empty());
         assert_eq!(s.a.inner.lock().unwrap().taken.len(), 1, "that one is told of still");
         // (The very one that waited goes in: its card says that it is answered since it was given.)
-        assert!(s.a.type_own(&q.session, told, YES).unwrap());
+        assert!(matches!(s.a.type_own(&q.session, told, YES), Ok(Went::In(None))));
         assert!(s.a.inner.lock().unwrap().taken.is_empty());
     }
 

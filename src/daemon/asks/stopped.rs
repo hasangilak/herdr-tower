@@ -435,7 +435,7 @@ fn a_towers_waiting_answer_steps_back_for_the_users() {
         Ok(())
     });
     let g = mine.type_in(HERE, Reply::to(&q, YES, None, &SessionStatus::Done, true, crate::history::now_ms()), YES.into(), None, true).unwrap();
-    assert!(g.is_some() && r.typed() == [YES] && r.a.inner.lock().unwrap().went_in.is_empty(), "{:?}", r.typed());
+    assert!(matches!(g, landed::Went::In(Some(_))) && r.typed() == [YES] && r.a.inner.lock().unwrap().went_in.is_empty(), "{:?}", r.typed());
     assert!(r.a.waiting_answers().is_empty() && Saved::load(&dir.0.join("questions.json")).replies.is_empty());
 }
 
