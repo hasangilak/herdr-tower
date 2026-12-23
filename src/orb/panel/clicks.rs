@@ -754,9 +754,12 @@ fn rules_page<'a>(cx: &'a mut TestAppContext, title: &str) -> Win<'a> {
     w
 }
 
-/// (One test: both change the run's one list of rules.)
+/// Whoever changes the run's one list of rules.
+static RULES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[gpui::test]
 fn a_double_click_on_a_rules_delete_only_asks_and_on_undo_undoes_one(cx: &mut TestAppContext) {
+    let _alone = RULES.lock().unwrap_or_else(|e| e.into_inner());
     add_rule("Click rule");
     {
         let mut w = rules_page(cx, "Click rule");
@@ -1775,9 +1778,11 @@ fn key(w: &mut Win, key: &'static str) {
     w.draw();
 }
 
-/// Twice, one right behind the other. False: the machine stalled in between, so the second may count as a calm one.
-fn twice(w: &mut Win, k: &'static str) -> bool {
-    let at = Instant::now();
+/// Twice, one right behind the other, in a window that hangs for `hang` ms as it draws after the first. False: the
+/// machine stalled beside that, so the second may count as a calm one.
+fn twice(w: &mut Win, k: &'static str, hang: u64) -> bool {
+    let at = Instant::now() + Duration::from_millis(hang);
+    HANG.set(hang);
     key(w, k);
     key(w, k);
     !stalled(at)
@@ -1838,7 +1843,7 @@ fn enter_twice_on_resolve_doesnt_close_it_anyway(cx: &mut TestAppContext) {
     tab_to(&mut w, "resolve-go");
     // (It came up only just now, as for a click.)
     wait(READ);
-    if !twice(&mut w, "enter") {
+    if !twice(&mut w, "enter", 0) {
         return;
     }
     assert_eq!(told(), ["space resolve shop"]);
@@ -1954,7 +1959,7 @@ fn enter_twice_doesnt_merge(cx: &mut TestAppContext) {
     }
 }
 
-/// Enter twice on "Remove" of a paired phone only asks.
+/// Enter twice on "Remove" of a paired phone only asks, also in a window that hangs in between.
 #[gpui::test]
 fn enter_twice_on_a_phones_remove_only_asks(cx: &mut TestAppContext) {
     use crate::daemon::lan::auth::Devices;
@@ -1966,29 +1971,35 @@ fn enter_twice_on_a_phones_remove_only_asks(cx: &mut TestAppContext) {
     d.add("A phone", 1);
     d.save_to(&path).unwrap();
     let there = || Devices::load_from(&path).unwrap().devices.len();
-    let mut w = Win::open(cx, "k-phone", Choice::Night, true, vec![], vec![]);
-    go(&mut w, crate::orb::nav::Scope::Phone);
-    tab_to(&mut w, &format!("revoke-{}", d.devices[0].id));
-    if !twice(&mut w, "enter") {
-        return;
+    for hang in [0, 900] {
+        d.save_to(&path).unwrap();
+        let mut w = Win::open(cx, "k-phone", Choice::Night, true, vec![], vec![]);
+        go(&mut w, crate::orb::nav::Scope::Phone);
+        tab_to(&mut w, &format!("revoke-{}", d.devices[0].id));
+        if !twice(&mut w, "enter", hang) {
+            continue;
+        }
+        assert_eq!(there(), 1, "hangs {hang}: it was removed, unasked");
+        wait(READ);
+        key(&mut w, "enter");
+        assert_eq!(there(), 0, "hangs {hang}: a calm Enter on \"Remove it?\" is dead");
     }
-    assert_eq!(there(), 1, "it was removed, unasked");
-    wait(READ);
-    key(&mut w, "enter");
-    assert_eq!(there(), 0, "a calm Enter on \"Remove it?\" is dead");
 }
 
-/// Enter twice on "Delete" of a rule only asks.
+/// Enter twice on "Delete" of a rule only asks, also in a window that hangs in between.
 #[gpui::test]
 fn enter_twice_on_a_rules_delete_only_asks(cx: &mut TestAppContext) {
-    add_rule("Key rule");
-    let mut w = rules_page(cx, "Key rule");
-    tab_to(&mut w, "behavior-delete");
-    if !twice(&mut w, "enter") {
-        return;
+    let _alone = RULES.lock().unwrap_or_else(|e| e.into_inner());
+    for (hang, rule) in [(0, "Key rule"), (900, "Slow key rule")] {
+        add_rule(rule);
+        let mut w = rules_page(cx, rule);
+        tab_to(&mut w, "behavior-delete");
+        if !twice(&mut w, "enter", hang) {
+            continue;
+        }
+        assert_eq!(rules_named(rule), 1, "{rule}: it was deleted, unasked");
+        wait(READ);
+        key(&mut w, "enter");
+        assert_eq!(rules_named(rule), 0, "{rule}: a calm Enter on \"Delete it?\" is dead");
     }
-    assert_eq!(rules_named("Key rule"), 1, "it was deleted, unasked");
-    wait(READ);
-    key(&mut w, "enter");
-    assert_eq!(rules_named("Key rule"), 0, "a calm Enter on \"Delete it?\" is dead");
 }
