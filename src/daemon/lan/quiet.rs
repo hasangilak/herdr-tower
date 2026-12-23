@@ -774,7 +774,10 @@ mod tests {
                     Ok(())
                 }),
             };
-            askback::first(&self.decisions, id, body, submit, reads, then).map_or_else(now, Ok)
+            askback::given(&self.decisions, id, body, submit, reads, then, now)
+        }
+        fn book(&self) -> &Decisions {
+            &self.decisions
         }
         fn card_of(&self, set: &str) -> Option<String> {
             self.decisions.for_question(set).into_iter().next()
@@ -1475,6 +1478,53 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
             assert!(says() && offers(), "page {page}: {:?}", card());
         }
+    }
+
+    /// The user typed something on a card that nobody has yet, and answers it otherwise: on the
+    /// card, or on the question's own page. In: it has the place of what they typed before, also of
+    /// words still being read. Refused: that is theirs again when the card is over.
+    #[test]
+    fn an_answer_on_a_questions_own_page_takes_the_place_of_what_was_typed_before() {
+        const OLDER: &str = "yes, why not, but leave the small boats out?";
+        let r = rig("page-instead");
+        let said: Arc<Mutex<Vec<String>>> = Arc::default();
+        let s = said.clone();
+        r.tower.decisions.on_back(move |_, line| s.lock().unwrap().push(line.to_string()));
+        for page in [false, true] {
+            for how in ["being read", "refused", "a question no tower had"] {
+                for is_in in [true, false] {
+                    let at = format!("page {page}, {how}, in {is_in}");
+                    let set = r.tower.asks.waiting(&format!("tw-lan-quiet-i{page}{}{is_in}", how.len()), "boats", None, "The list is ready. Shall I sort it by name?", "Sort it by name?", "", false).unwrap();
+                    r.tower.decisions.sync_questions(&r.tower.asks.list(), &|_| crate::decisions::State::Stopped, &|| true);
+                    let id = r.tower.decisions.for_question(&set.id)[0].clone();
+                    r.tower.decisions.change(|b, now| {
+                        let typed = b.read_words(&id, OLDER, &[], now).unwrap();
+                        match how {
+                            "refused" => {
+                                b.words_read(&id, typed, true).unwrap();
+                                b.not_in(&id, typed, "its dialog can't be read right now", now);
+                            }
+                            "a question no tower had" => {
+                                b.words_read(&id, typed, false).unwrap();
+                                b.asked_nobody(&id, typed, "brain-absent", now);
+                            }
+                            _ => {}
+                        }
+                    });
+                    // (Their first answer is there after all: the same words once more are in.)
+                    if is_in {
+                        r.tower.asks.first_came_late(&set, "Yes, by name.");
+                    }
+                    let to = if page { format!("/v1/questions/{}/answer", set.id) } else { format!("/v1/decisions/{id}/answer") };
+                    let (st, v) = r.post(&to, &json!({ "answers": [{ "tab": 0, "choice": { "options": [], "other": "Yes, by name." } }], "shown_ms": 900 }).to_string());
+                    assert_eq!(st == 200, is_in, "{at}: {v}");
+                    r.tower.decisions.change(|b, now| b.close(&id, crate::decisions::State::Stopped, now));
+                    let now: Vec<String> = std::mem::take(&mut *said.lock().unwrap());
+                    assert_eq!(now.iter().filter(|l| l.contains(OLDER)).count(), usize::from(!is_in), "{at}: {now:?}");
+                }
+            }
+        }
+        r.end();
     }
 
     /// An app that says how long the card stood still is taken at its word.

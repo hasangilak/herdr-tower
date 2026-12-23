@@ -1940,10 +1940,7 @@ impl Daemon {
             answer: Box::new(move || me.decide_now(&i, &b, submit)),
             ask: Box::new(|space, text| brains::note(space, text, true)),
         };
-        match askback::first(&self.decisions, id, body, submit, askback::model(), then) {
-            Some(v) => Ok(v),
-            None => askback::instead(&self.decisions, id, body, submit, || self.decide_now(id, body, submit)),
-        }
+        askback::given(&self.decisions, id, body, submit, askback::model(), then, || self.decide_now(id, body, submit))
     }
 
     /// Carries an answer out, as it stands.

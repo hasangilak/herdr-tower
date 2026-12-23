@@ -1986,7 +1986,12 @@ impl Lan {
                 }
             };
         }
-        match self.ctx.asks.answer(id, &answers, submit) {
+        let answer = || self.ctx.asks.answer(id, &answers, submit);
+        let done = match self.tower() {
+            Some(t) => super::askback::instead_of_its_card(t.book(), id, &given, submit, answer),
+            None => answer(),
+        };
+        match done {
             Ok(set) => Response::json(200, &json!({ "ok": true, "id": set.id, "submitted": submit })),
             Err(e) => {
                 let msg = format!("{e:#}");

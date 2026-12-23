@@ -20,7 +20,7 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use super::hub::Hub;
-use crate::daemon::decisions::Refused;
+use crate::daemon::decisions::{Decisions, Refused};
 use crate::launch::Plan;
 
 pub trait Tower: Send + Sync {
@@ -32,6 +32,9 @@ pub trait Tower: Send + Sync {
     fn decision(&self, id: &str) -> Option<Value>;
     /// `tower answer <decision>`: `{"choice": n}`, `{"other": "…"}`, or its question's answers.
     fn answer(&self, id: &str, body: &Value, submit: bool) -> Result<Value, Refused>;
+    /// The decisions themselves: an answer on a question's own page takes the
+    /// place of what was typed on its card (`askback::instead_of_its_card`).
+    fn book(&self) -> &Decisions;
     /// The open decision that stands for a question set.
     fn card_of(&self, set: &str) -> Option<String>;
     /// `tower take-back <decision or question set>`, by the user.

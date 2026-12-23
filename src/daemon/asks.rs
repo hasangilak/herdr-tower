@@ -1371,7 +1371,16 @@ impl Asks {
             let why = why.replace("your answer", "it");
             return (self.brain)(&format!("[queue] {address} ({who}) didn't get your own answer{asked}: {why}. {now} It said: \"{words}\"."));
         }
+        self.other_not_in(&r.set, &format!("that one didn't reach {who} either"));
         self.tell(address, &format!("Your reply to {who} didn't go in: {why}.\n\nYou wrote: \"{words}\""));
+    }
+
+    /// The user's answer to `set` isn't in, and its question is over: what they
+    /// typed on its card before that is theirs again (`how`: see `Book::other_not_in`).
+    fn other_not_in(&self, set: &str, how: &str) {
+        if let Some(d) = self.decisions.get() {
+            d.other_not_in(set, how);
+        }
     }
 
     /// The tower's own answer `r` didn't go in, for `why`, and its question is

@@ -45,6 +45,10 @@ impl Tower for Daemon {
         self.decide(id, body, submit)
     }
 
+    fn book(&self) -> &super::decisions::Decisions {
+        &self.decisions
+    }
+
     fn card_of(&self, set: &str) -> Option<String> {
         self.decisions.for_question(set).into_iter().next()
     }

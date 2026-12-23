@@ -792,6 +792,15 @@ impl Decision {
         any
     }
 
+    /// The user types `words` once more: the same ones from before, that nobody
+    /// has, are over with it, unless a file came with them that doesn't come now.
+    fn says_again(&mut self, words: &str, files: &[String]) {
+        let said = crate::daemon::typed::words(words);
+        let same = |w: &str, f: &[String]| !said.is_empty() && crate::daemon::typed::words(w) == said && f.iter().all(|f| files.contains(f));
+        self.asked_back.retain(|a| !(a.with_nobody() && same(&a.words, &a.files)));
+        self.nobodys.retain(|n| n.going || !same(&n.words, &n.files));
+    }
+
     /// What the user typed on it that nobody has: theirs again, when the card
     /// is over by itself. Not what goes in at this moment (whoever carries it
     /// out says so), nor what they answered otherwise since.
@@ -2418,13 +2427,16 @@ impl Book {
     /// (a merge card stays as it is: words never close it). When they were
     /// typed, which names this reading; words typed before are read no longer
     /// (not on a merge card: each says something of its own there): these take
-    /// their place when they are an answer, else the user has those back.
+    /// their place when they are an answer, else the user has those back. The
+    /// very same words that nobody has yet are these: said once more, not twice.
     pub fn read_words(&mut self, id: &str, words: &str, files: &[String], now: u64) -> Option<u64> {
         let d = self.open.iter_mut().find(|d| d.id == id)?;
+        // (Before any goes: whoever still reads one of those names it by its time, and never means these.)
+        let last = d.asked_back.iter().map(|a| a.at_ms).chain(d.nobodys.iter().map(|n| n.at_ms)).max();
         if d.kind != Kind::Merge {
+            d.says_again(words, files);
             d.reads_no_more();
         }
-        let last = d.asked_back.iter().map(|a| a.at_ms).chain(d.nobodys.iter().map(|n| n.at_ms)).max();
         let at_ms = last.map_or(now, |t| now.max(t + 1));
         d.asked_back.push(AskedBack { words: words.trim().to_string(), files: files.to_vec(), at_ms, reading: true, ..Default::default() });
         if d.kind != Kind::Merge {
@@ -2479,11 +2491,11 @@ impl Book {
     }
 
     /// The answer typed on `id` at `at` is not the card's any more: it went
-    /// in, or it was said already what became of it.
+    /// in, or it was said already what became of it. (What it does to the words
+    /// before it is said by `answers_in` or `answers_not_else`.)
     pub fn went_in(&mut self, id: &str, at: u64) {
         if let Some(d) = self.open.iter_mut().chain(self.closed.iter_mut().rev()).find(|d| d.id == id) {
             d.nobodys.retain(|n| n.at_ms != at);
-            d.before = None;
         }
     }
 
@@ -2543,6 +2555,36 @@ impl Book {
         self.as_before(id, "that one couldn't go in either");
     }
 
+    /// The answer that had the place of what the user typed on `id` before
+    /// isn't in after all (`how`: "that one didn't reach shop app either"),
+    /// and nothing brings its card back: what they typed before is theirs
+    /// again. (With the card back, `answer_back` does it.) Once: with several
+    /// sessions, for the first of them that didn't get it.
+    pub fn other_not_in(&mut self, id: &str, how: &str) {
+        let Some(d) = self.open.iter_mut().chain(self.closed.iter_mut().rev()).find(|d| d.id == id) else { return };
+        // (While another one is carried out, that one has the place.)
+        if let Some(b) = &mut d.before {
+            b.else_ms = None;
+            return;
+        }
+        let Some(until) = d.else_ms.take() else { return };
+        let why = format!("you gave another answer meanwhile, and {how}");
+        if d.closed_ms.is_none() {
+            self.unread_back(id, &format!("{why} (its card is still open)"));
+        } else if d.state != State::Dismissed {
+            self.hidden_back(id, until, &why);
+        }
+    }
+
+    /// What was typed on the card `id`, over by now, up to `until`: an answer
+    /// had its place as the card closed, so nobody gave it back then. (What
+    /// they typed later was given back as it closed.)
+    fn hidden_back(&mut self, id: &str, until: u64, why: &str) {
+        let Some(d) = self.closed.iter().rev().find(|d| d.id == id) else { return };
+        let hidden = d.unheard().into_iter().filter(|n| n.at_ms <= until);
+        self.owed.extend(hidden.map(|of| Owed { card: id.to_string(), of, why: why.into(), ..Default::default() }));
+    }
+
     /// Nobody carries out any more what the last run did as it stopped, but
     /// for what is noted elsewhere (`noted_there`, called before this): as refused.
     pub fn nobody_carries_on(&mut self) {
@@ -2567,10 +2609,8 @@ impl Book {
         let until = std::mem::replace(&mut d.else_ms, before.else_ms);
         if d.closed_ms.is_none() {
             self.unread_back(id, &format!("you gave another answer meanwhile, and {why} (its card is still open)"));
-        } else if d.state != State::Dismissed {
-            // (What they typed later was given back as it closed.)
-            let hidden = d.unheard().into_iter().filter(|n| until.is_some_and(|t| n.at_ms <= t));
-            self.owed.extend(hidden.map(|of| Owed { card: id.to_string(), of, why: OVER.into(), ..Default::default() }));
+        } else if let Some(until) = until.filter(|_| d.state != State::Dismissed) {
+            self.hidden_back(id, until, OVER);
         }
     }
 

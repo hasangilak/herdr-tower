@@ -1500,6 +1500,16 @@ impl Decisions {
         Some((raised.id, told))
     }
 
+    /// The user's answer to the question set `set` isn't in after all, and no
+    /// card comes back for it (`Book::other_not_in`).
+    pub fn other_not_in(&self, set: &str, how: &str) {
+        self.change(|b, _| {
+            if let Some(id) = b.of_question(set).map(|d| d.id.clone()) {
+                b.other_not_in(&id, how);
+            }
+        });
+    }
+
     /// The answer to the question set `set` was taken back: the decision it
     /// answered waits for the user again, and says so (`why`), asked anew
     /// since `anew` (`asks::Word::anew`). `open`: the question as it is open
