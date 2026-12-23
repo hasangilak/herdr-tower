@@ -2531,8 +2531,9 @@ mod tests {
 
     #[test]
     fn one_the_user_ends_in_its_first_minute_stays_ended_and_the_history_says_so() {
-        for (i, (secs, shell)) in [(5, false), (20, true), (50, false), (50, true)].into_iter().enumerate() {
+        for (i, (secs, shell)) in [(3, false), (5, false), (20, true), (50, false), (50, true)].into_iter().enumerate() {
             let end = move |s: &mut Sim| if shell { s.shell = true } else { s.gone = true };
+            // (After 3 s its question was seen once: that is enough.)
             let b = into(Bench::new(&format!("rsf{i}")).with(|s| s.does = Does::Asks), secs * 1000, end);
             b.pass(3);
             assert_eq!(
