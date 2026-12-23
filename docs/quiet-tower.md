@@ -905,11 +905,17 @@ card, means the card is still the user's but not now. Holding it
   tower's raise about one, when the user puts that on hold: the PRs it means
   are held as a merge card's own are (`Decision::merges_meant`,
   `Hold::merges`).
-  - The one it names, when it names one that is known. Else, as soon as a merge
-    is spoken of in it, every open PR of its session, and those it names; its
-    session has none: every open one of its space. A PR too many waits for a
-    press; one too few would be merged against the user's word. The one it
-    names is merged: nothing waits with it any more.
+  - The one it names, when each word of the question is about the merge of just
+    that one ("Is PR #61 ready to be merged?"; `asks_just_that_merge`). Any
+    other word may mean another one ("… and the docs", "… first?"), and so may
+    an answer. Then, as with a question that names none, every open PR of its
+    session waits, and those it names; its session has none: every open one of
+    its space. A PR too many waits for a press; one too few would be merged
+    against the user's word. The one it names is merged: nothing waits with it
+    any more.
+  - It asks for a merge when it, its message or an answer says so ("merge",
+    "be merged"), and in other words ("go in", "land", "into dev", …) where a PR
+    is named. A PR that another question names waits with that one, alone.
   - Its row under "On hold", `tower hold`'s answer and the phone's `hold` say
     which. They are looked up again at each look, so a PR that comes later is
     held too, and while none is known, each one it may mean is.

@@ -920,14 +920,22 @@ impl Decision {
         self.kind != Kind::Merge && self.held() && !self.held_by_itself()
     }
 
-    /// What it asks, with its answers and its message, speaks of a merge that may be to come.
+    /// What it asks, with its answers and its message, speaks of a merge that may be to come. (In other words than
+    /// "merge" only where it or its message names a PR.)
     pub fn speaks_of_a_merge(&self) -> bool {
-        self.options.iter().map(|o| o.label.as_str()).chain([self.title.as_str(), self.read()]).any(speaks_of_a_merge)
+        let asks = || self.answers_say().chain([self.title.as_str()]);
+        let names = |text: &str| named_prs(text) != Default::default();
+        asks().chain([self.read()]).any(speaks_of_a_merge) || asks().any(brings_in) && asks().chain([self.read()]).any(names)
+    }
+
+    /// What its answers say, and what they send.
+    fn answers_say(&self) -> impl Iterator<Item = &str> {
+        self.options.iter().flat_map(|o| [o.label.as_str(), o.text.as_str(), o.picks.as_str()]).chain(self.sends.iter().map(|s| s.text.as_str()))
     }
 
     /// The open PRs of `prs` whose merge this asks for, to hold them with it. (Not for the user's yes: that is
     /// `merge_asked`, which is sure of what it takes. Here a PR too many waits for the user's press, and one too few
-    /// is merged against their word.) The one it asks for, when that is sure (`names_the_merge`) and it is known. Else,
+    /// is merged against their word.) The one it asks for, when that is sure (`asks_just_that_merge`) and it is known. Else,
     /// when it speaks of a merge at all, each one it or its message names and each open one of its sessions; of its
     /// space, when there is none of those. And one it names in another question ("which colour for the door in #61?").
     pub fn merges_meant<'a>(&self, prs: &'a [Pr]) -> Vec<&'a Pr> {
@@ -944,7 +952,7 @@ impl Decision {
     fn merge_meant<'a>(&self, prs: &'a [Pr]) -> (Vec<&'a Pr>, Vec<&'a Pr>) {
         let here = |p: &Pr| self.space.is_some() && space_part(p.space.as_deref()) == space_part(self.space.as_deref());
         let own = |p: &Pr| !p.session.is_empty() && self.sessions.iter().any(|w| w.address == p.session);
-        let named = |text: &str| -> (usize, Vec<&'a Pr>) {
+        let named = |text: &str| -> Vec<&'a Pr> {
             let (links, numbers) = named_prs(text);
             let mut out: Vec<&Pr> = prs.iter().filter(|p| links.contains(&p.key().to_lowercase())).collect();
             for n in &numbers {
@@ -952,13 +960,14 @@ impl Decision {
                 let mine = with.iter().any(|p| own(p));
                 out.extend(with.into_iter().filter(|p| own(p) || !mine));
             }
-            (links.len() + numbers.len(), out)
+            out
         };
-        let (names, asked) = named(&self.title);
+        let asked = named(&self.title);
         let speaks = self.speaks_of_a_merge();
-        let sure = |p: &&Pr| names_the_merge(&self.title) || merge_ask(&self.title, "", &p.repo, p.number, &p.base);
+        let asks = speaks_of_a_merge(&self.title) || brings_in(&self.title);
+        let sure = |p: &&Pr| asks && asks_just_that_merge(&self.title, p, &[]) && self.answers_say().all(|a| is_of_that_merge(a, p));
         // (Cut off, what it asks may name another.)
-        let whole = names == 1 && self.tabs <= 1 && !self.title.contains('…');
+        let whole = self.tabs <= 1 && !self.title.contains('…') && !self.title.contains("...");
         if !speaks || whole && asked.iter().any(|p| p.open() && sure(p)) {
             return (asked.into_iter().filter(|p| p.open()).collect(), vec![]);
         }
@@ -966,7 +975,7 @@ impl Decision {
             return (vec![], asked);
         }
         let mut meant = asked;
-        meant.extend(named(self.read()).1);
+        meant.extend(named(self.read()));
         meant.extend(prs.iter().filter(|p| own(p)));
         if !meant.iter().any(|p| p.open()) {
             meant.extend(prs.iter().filter(|p| here(p)));
@@ -2353,18 +2362,82 @@ fn named_prs(text: &str) -> (Vec<String>, Vec<u64>) {
     (links, once)
 }
 
-/// `text`, which names one PR, asks for the merge of just that one: it stands right after the only "merge" there, and
-/// nothing is said of another ("after you merge #61, may the next one go in?").
-fn names_the_merge(text: &str) -> bool {
-    const OTHERS: &[&str] = &["next", "other", "others", "rest", "another", "both", "all", "each", "every", "them", "they", "these", "those", "following", "then", "after", "before", "once", "until", "when", "if", "or"];
-    const BETWEEN: &[&str] = &["pr", "pull", "request", "the", "release", "of", "our", "my", "its"];
+/// `text` asks for the merge of `pr` and can mean no other: each word of it is one that such a sentence is made of, in
+/// its place. So "Merge #61 and the docs?", "… with its follow-up?" and "… first?" aren't sure. (Not by the words that
+/// mean others: no list of those is ever whole.) `more`: words that are fine there too.
+fn asks_just_that_merge(text: &str, pr: &Pr, more: &[&str]) -> bool {
+    const WORDS: &[&str] = &[
+        "merge", "merging", "mergen", "squash", "rebase", "land", "ship", "approve", "go", "please", "now", "today", "just", "only", "the", "i", "we", "you", "me",
+        "us", "can", "could", "may", "should", "shall", "will", "would", "do", "want", "is", "be", "ready", "green", "good", "ok", "okay", "yes", "to", "into", "your", "yours",
+        "soll", "kann", "darf", "ich", "wir", "bitte", "jetzt", "den", "nach",
+    ];
+    const TO: &[&str] = &["to", "into", "in", "nach"];
+    let (repo, n) = (pr.repo.to_lowercase(), format!("#{}", pr.number));
+    let short = repo.rsplit('/').next().unwrap_or(&repo).to_string();
+    let mut low = text.to_lowercase();
+    for (said, plain) in [(format!("https://github.com/{repo}/pull/{}", pr.number), n.as_str()), (format!("{repo}{n}"), &n), (format!("{short}{n}"), &n)] {
+        low = low.replace(&said, plain);
+    }
+    for (said, plain) in [("gh pr merge", "merge"), ("--delete-branch", ""), ("go ahead and merge", "merge"), ("squash and merge", "merge"), ("rebase and merge", "merge"), ("approve and merge", "merge"), ("is it ok to", ""), ("is it okay to", "")] {
+        low = low.replace(said, plain);
+    }
+    let words: Vec<&str> = low.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let base = pr.base.to_lowercase();
+    let base: Vec<&str> = base.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let number = |w: &str| w.parse() == Ok(pr.number);
+    // (The word before the PR, or before its base, "pr" and "the" left out.)
+    let before = |i: usize| words[..i].iter().rev().find(|w| !["pr", "pull", "request", "the", "den"].contains(w)).copied().unwrap_or("");
+    let next = |i: usize| words.get(i + 1).copied().unwrap_or("");
+    let mut i = 0;
+    while i < words.len() {
+        let w = words[i];
+        // (Its base, after "into": "main" in "Merge main into #61?" is what goes in there.)
+        if !base.is_empty() && words[i..].starts_with(&base) && TO.contains(&before(i)) {
+            i += base.len();
+            continue;
+        }
+        let fine = match w {
+            _ if number(w) => ![TO, &["for", "from", "on"]].concat().contains(&before(i)),
+            "pr" | "pull" | "request" => words[i..].iter().find(|w| !["pr", "pull", "request"].contains(w)).is_some_and(|w| number(w)),
+            "in" => ["go", "goes", "going"].contains(&before(i)) || !base.is_empty() && words[i + 1..].starts_with(&base),
+            "goes" | "going" => ["in", "into"].contains(&next(i)),
+            "merged" => ["be", "get", "gets", "being"].contains(&before(i)),
+            "get" | "gets" | "being" => next(i) == "merged",
+            "waiting" | "waits" => ["for", "on"].contains(&next(i)),
+            "for" | "on" => ["you", "your", "yours", "me", "us"].contains(&next(i)),
+            _ => WORDS.contains(&w) || more.contains(&w),
+        };
+        if !fine {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// `text`, an answer to what asks for the merge of `pr`, is about no other: it names none, and each word of a yes, or
+/// of what it says of a merge, is about that one. (Any other answer is free: "Look at the door first".)
+fn is_of_that_merge(text: &str, pr: &Pr) -> bool {
+    const FINE: &[&str] = &["it", "this", "that", "not", "yet", "later", "don", "t", "no", "wait", "commit", "a", "ja", "yeah", "yep", "sure", "ahead"];
+    let (links, numbers) = named_prs(text);
+    let words: Vec<String> = text.to_lowercase().split(|c: char| !c.is_alphanumeric()).map(String::from).collect();
+    let others = words.iter().any(|w| ["prs", "both", "all"].contains(&w.as_str())) || words.iter().any(|w| w == "pr") && links.is_empty() && numbers.is_empty();
+    let yes = words.iter().find(|w| !w.is_empty()).is_some_and(|w| ["yes", "yeah", "yep", "ja", "ok", "okay", "sure", "go", "do", "please", "bitte"].contains(&w.as_str()));
+    !others && links.iter().all(|k| *k == pr.key().to_lowercase()) && numbers.iter().all(|n| *n == pr.number) && (!yes && !speaks_of_a_merge(text) && !brings_in(text) || asks_just_that_merge(text, pr, FINE))
+}
+
+/// `text`, about a PR, speaks of its merge in other words: "Can #61 go in?", "Shall it land?", "#61 into dev?", "Is it
+/// good to go?".
+fn brings_in(text: &str) -> bool {
     let low = text.to_lowercase();
-    let words: Vec<&str> = low.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '#')).filter(|w| !w.is_empty()).collect();
-    let merges: Vec<usize> = (0..words.len()).filter(|i| ["merge", "merging"].contains(&words[*i])).collect();
-    let [at] = merges[..] else { return false };
-    let next = words[at + 1..].iter().find(|w| !BETWEEN.contains(w));
-    let named = next.is_some_and(|w| w.trim_start_matches('#').parse::<u64>().is_ok() || w.contains('#') || !crate::prs::links(w).is_empty());
-    named && !words.iter().any(|w| OTHERS.contains(w))
+    let words: Vec<&str> = low.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let to = |w: &str| ["in", "into", "to", "nach"].contains(&w);
+    words.iter().any(|w| ["land", "lands", "landing", "ship", "ships", "shipping", "squash", "approve", "rein"].contains(w))
+        || words.last() == Some(&"go")
+        || words.windows(2).any(|w| {
+            ["go", "goes", "going", "get", "gets", "take", "bring", "let", "pull"].contains(&w[0]) && ["in", "into"].contains(&w[1])
+                || to(w[0]) && ["dev", "develop", "main", "master", "staging", "production"].contains(&w[1])
+        })
 }
 
 /// `text` has a word of a merge that may be to come: "merge", "merging", "be merged".
@@ -7912,6 +7985,56 @@ mod tests {
             ("Merge https://github.com/acme/shop/pull/64 now?", "", "t7", vec![64]),
             ("Merge #63?", "", "t7", vec![63]),
             ("#61 is waiting for your merge.", "", "t7", vec![61]),
+            ("Shall I go ahead and merge #61 now?", "", "t7", vec![61]),
+            ("Is it OK to merge acme/shop#61 into dev?", "", "t7", vec![61]),
+            ("Is PR #61 ready to be merged?", "", "t7", vec![61]),
+            ("#61 is waiting for you to merge.", "", "t7", vec![61]),
+            ("May #61 get merged?", "", "t7", vec![61]),
+            ("Is #61 good to go?", "The docs were #62.", "t7", vec![61]),
+            ("gh pr merge 61 --squash --delete-branch", "", "t7", vec![61]),
+            ("Soll ich den PR #61 jetzt in dev mergen?", "", "t7", vec![61]),
+            // It names one, and may mean another.
+            ("Merge #61 and the docs PR?", "", "t7", vec![61, 62]),
+            ("Merge #61 and the docs?", "", "t7", vec![61, 62]),
+            ("Merge #61 with its follow-up?", "", "t7", vec![61, 62]),
+            ("Merge #61 and what builds on it?", "", "t7", vec![61, 62]),
+            ("Merge #61 together with the phone's part?", "", "t7", vec![61, 62]),
+            ("Merge #61, and the docs PR too?", "The docs are #62.", "t7", vec![61, 62]),
+            ("#61 and the docs PR are waiting for your merge.", "The docs are #62.", "t7", vec![61, 62]),
+            ("Please merge #61, the docs PR as well.", "", "t7", vec![61, 62]),
+            ("Merge #61 first?", "#62 builds on it.", "t7", vec![61, 62]),
+            ("Can #61 and the docs PR go in?", "", "t7", vec![61, 62]),
+            ("Can #61 and the docs PR be merged?", "", "t7", vec![61, 62]),
+            ("#61 and the docs into dev?", "", "t7", vec![61, 62]),
+            ("#61 and the docs: good to go?", "", "t7", vec![61, 62]),
+            ("Shall #61 land with the docs?", "", "t7", vec![61, 62]),
+            ("Can it go in?", "The cart is done: #61.", "t7", vec![61, 62]),
+            ("Merge #61 und den zweiten PR?", "", "t7", vec![61, 62]),
+            ("Soll ich #61 und den Rest mergen?", "", "t7", vec![61, 62]),
+            ("Merge 61 & 62?", "", "t7", vec![61, 62]),
+            ("Merge #61+62?", "", "t7", vec![61, 62]),
+            ("Merge #61/#62?", "", "t7", vec![61, 62]),
+            ("Merge #61-#62?", "", "t7", vec![61, 62]),
+            ("Merge PRs 61 and 62?", "", "t7", vec![61, 62]),
+            ("Merge #61 plus the docs PR now?", "", "t7", vec![61, 62]),
+            ("Please merge #61 and the docs PR.", "The docs are #62.", "t7", vec![61, 62]),
+            ("Merge #61 to dev and deploy it?", "", "t7", vec![61, 62]),
+            ("Merge https://github.com/acme/shop/pull/61 https://github.com/acme/docs/pull/61?", "", "t7", vec![61, 62]),
+            ("Which colour for the door in #61?", "#62 is ready to merge.", "t7", vec![61, 62]),
+            ("Merge PRs 61, 62?", "", "t7", vec![61, 62]),
+            ("Merge docs#61?", "", "t7", vec![61, 62]),
+            ("Merge this into #61?", "", "t7", vec![61, 62]),
+            ("Merge dev into PR #61?", "", "t7", vec![61, 62]),
+            ("Merge #61, the PR?", "", "t7", vec![61, 62]),
+            ("Merge #61 ...", "", "t7", vec![61, 62]),
+            ("Merge #61 into main?", "", "t7", vec![61, 62]),
+            ("#61 was merged: may I go on to merge?", "", "t7", vec![61, 62]),
+            ("Merge the PR now? #61 is green.", "", "t7", vec![61, 62]),
+            ("Merge now? #61 is waiting.", "", "t7", vec![61, 62]),
+            ("Merge dev for #61?", "", "t7", vec![61, 62]),
+            ("Merge #61 for the docs?", "", "t7", vec![61, 62]),
+            ("#61 is in: merge now?", "", "t7", vec![61, 62]),
+            ("Is #61 ready?", "I would merge both now.", "t7", vec![61, 62]),
             // None, or several, or one that isn't known, or not open any more.
             ("Shall I merge it?", "The cart is done: #61.", "t7", vec![61, 62]),
             ("Merge #61 and #62?", "", "t7", vec![61, 62]),
@@ -7923,6 +8046,8 @@ mod tests {
             ("Merge #60, please", "#61 comes after it.", "t7", vec![]),
             ("Merge #60 and #61?", "", "t7", vec![61, 62]),
             ("After #60 went in, may I merge this one?", "", "t7", vec![61, 62]),
+            ("#60 is in: merge now?", "", "t7", vec![61, 62]),
+            ("Merge #60 first?", "", "t7", vec![61, 62]),
             ("Once #61 is in, shall I merge the next one?", "", "t7", vec![61, 62]),
             ("Merge #61 and merge the docs?", "", "t7", vec![61, 62]),
             ("Once you merge #61, can the next one go in?", "", "t7", vec![61, 62]),
@@ -7954,6 +8079,36 @@ mod tests {
             let mut sorted = means.clone();
             sorted.sort();
             assert_eq!(holds(&b.open[0]), sorted, "{title}");
+        }
+        // What an answer says, or sends, may be about another one too.
+        for (label, sent, means) in [
+            ("Merge it", "", vec![61]),
+            ("Squash and merge", "", vec![61]),
+            ("Merge PR #61", "Merge #61 now, please.", vec![61]),
+            ("Not yet", "Wait until the paint is dry.", vec![61]),
+            ("Merge both", "", vec![61, 62]),
+            ("Yes, and #62 too", "", vec![61, 62]),
+            ("Yes, with the docs PR", "", vec![61, 62]),
+            ("Yes, and the follow-up too", "", vec![61, 62]),
+            ("Ja, mit der Doku", "", vec![61, 62]),
+            ("OK, with the docs", "", vec![61, 62]),
+            ("Land it with the docs", "", vec![61, 62]),
+            ("Yes, and let the docs go in too", "", vec![61, 62]),
+            ("Yes, please", "", vec![61]),
+            ("Go ahead", "", vec![61]),
+            ("Approve and merge", "", vec![61]),
+            ("Yes, merge it now", "", vec![61]),
+            ("Yes", "Merge #61 and the docs.", vec![61, 62]),
+        ] {
+            let d = Decision {
+                kind: Kind::Raised,
+                title: "Merge #61 now?".into(),
+                options: vec![Opt { label: label.into(), text: sent.into(), ..Default::default() }, Opt { label: "Look at the door first".into(), ..Default::default() }],
+                space: Some("Shop".into()),
+                sessions: vec![Who::new("t7", "web")],
+                ..Default::default()
+            };
+            assert_eq!(d.merges_meant(&all).iter().map(|p| p.number).collect::<Vec<_>>(), means, "{label} | {sent}");
         }
         assert_eq!(in_numbers(&["acme/shop#61".into(), "acme/shop#62".into()]), "#61 and #62");
         assert_eq!(in_numbers(&["acme/shop#61".into(), "acme/docs#4".into(), "acme/shop#7".into()]), "shop#61, docs#4 and shop#7");
