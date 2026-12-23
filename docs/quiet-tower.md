@@ -2103,7 +2103,8 @@ known** (`src/kept.rs`), and that is never taken for empty:
   open PRs lose theirs and are the user's to merge; without the PRs those
   of the last day are found again.
 
-A write that fails (a full disk) is tried again until it is kept.
+A write that fails (a full disk) is tried again until it is kept, and
+nothing of a failed try stays on the disk.
 
 ## PR review: every PR gets a reviewer, and the two agree
 

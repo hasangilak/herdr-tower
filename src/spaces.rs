@@ -157,8 +157,7 @@ pub fn save_to(ui_dir: &Path, s: &Spaces) -> std::io::Result<()> {
     std::fs::create_dir_all(ui_dir)?;
     // Written beside the watched folder, then moved in: the orb wakes once.
     let tmp = ui_dir.parent().unwrap_or(ui_dir).join(format!(".spaces.json.{}", std::process::id()));
-    std::fs::write(&tmp, kept::bytes(s)?)?;
-    std::fs::rename(&tmp, path_in(ui_dir))
+    crate::save::by(&tmp, &path_in(ui_dir), &kept::bytes(s)?)
 }
 
 /// Reads `spaces.json`, changes it and writes it back when it changed, one
@@ -1363,10 +1362,10 @@ fn the_planners_own_space_is_never_a_space_to_open_in() {
             let ui = dir.join(n.to_string()).join("ui");
             std::fs::create_dir_all(&ui).unwrap();
             let file = path_in(&ui);
-            std::fs::write(&file, good).unwrap();
+            crate::save::whole(&file, good).unwrap();
             let bad = match how {
                 "another word" => {
-                    std::fs::write(&file, String::from_utf8_lossy(good).replace("closed", "paused")).unwrap();
+                    crate::save::whole(&file, String::from_utf8_lossy(good).replace("closed", "paused")).unwrap();
                     held(&file)
                 }
                 _ => spoil(&file, how),
@@ -1401,7 +1400,7 @@ fn the_planners_own_space_is_never_a_space_to_open_in() {
         let ui = dir.join("ui");
         std::fs::create_dir_all(&ui).unwrap();
         let good = br#"{"agendas": {"Shop": "Ship the checkout"}}"#;
-        std::fs::write(path_in(&ui), good).unwrap();
+        crate::save::whole(path_in(&ui), good).unwrap();
         assert_eq!(load_from(&ui).agendas.len(), 1);
         let bad = spoil(&path_in(&ui), "cut off");
         let to = go_on_without(&ui).unwrap().unwrap();

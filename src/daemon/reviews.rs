@@ -2161,6 +2161,8 @@ mod tests {
         let kept = || Book::load_from(&folder.join("reviews.json")).get("o/app#12").unwrap().status;
         assert_eq!(kept(), reviews::Status::Reviewing);
         std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::save::tests::with_room(40, || (0..3).for_each(|_| reviews.save_again()));
+        assert_eq!((kept(), std::fs::read_dir(&folder).unwrap().count()), (reviews::Status::Reviewing, 1), "a full disk: nothing of it stays");
         reviews.save_again();
         assert_eq!(kept(), reviews::Status::Agreed);
         let _ = std::fs::remove_dir_all(base);

@@ -2245,8 +2245,7 @@ impl Prs {
         static WRITES: AtomicU64 = AtomicU64::new(0);
         let n = WRITES.fetch_add(1, Ordering::Relaxed);
         let tmp = self.path.parent().and_then(Path::parent).unwrap_or(Path::new(".")).join(format!(".prs.json.{}.{n}", std::process::id()));
-        std::fs::write(&tmp, crate::kept::bytes(&f)?)?;
-        std::fs::rename(&tmp, &self.path)
+        crate::save::by(&tmp, &self.path, &crate::kept::bytes(&f)?)
     }
 
     /// Puts `pr` in as a new one and tells who listens (`op`), `first` before
@@ -4176,6 +4175,11 @@ remote:   https://github.com/acme/shop/pull/new/feat/titles", "2026-12-11T10:55:
         prs.save_again();
         assert_eq!(std::fs::read(path_in(&ui)).unwrap(), before);
         std::fs::set_permissions(&ui, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // (On a full disk no try leaves a piece of it: it is tried every few seconds.)
+        let all = || std::fs::read_dir(ui.parent().unwrap()).unwrap().count() + std::fs::read_dir(&ui).unwrap().count();
+        let files = all();
+        crate::save::tests::with_room(40, || (0..3).for_each(|_| prs.save_again()));
+        assert_eq!((all(), std::fs::read(path_in(&ui)).unwrap()), (files, before));
         prs.save_again();
         assert!(Prs::at(path_in(&ui), gh).get("o/app#1").unwrap().stopped_ms.is_some());
         // Nothing more is written once it is kept.

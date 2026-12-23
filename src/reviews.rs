@@ -626,9 +626,7 @@ impl Book {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+        Ok(crate::save::by(&tmp, path, &crate::kept::bytes(self)?)?)
     }
 
     pub fn get(&self, key: &str) -> Option<&Review> {

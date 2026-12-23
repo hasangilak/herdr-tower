@@ -790,6 +790,8 @@ space's sessions that names it ("#786" or its link). A PR:
   "waiting": true,                   // its session ended its turn on it, or asked the user to merge
   "found_ms": 1794238300000, "checked_ms": 1794238390000,
   "closed_ms": null,
+  "stopped_ms": 1794238400000,       // the user stopped a "Merge all" that still had it to merge: the tower doesn't merge it
+                                     // by itself until they press for it again; absent otherwise. Its Merge button works as ever.
   "merged_by": null,                 // mac | phone:<device> | tower (auto-merge) | github, once merged
   "merge": {                         // whether the Merge button works now
     "can": true,
@@ -1112,6 +1114,15 @@ the answer out itself: each session resumes its own conversation where it
 was. The answer's `reopen` says how each one went (`reopened`: `name`,
 `space`, `address`, `how`: `typed`, `tab`, `space` or `failed` with
 `why`). Dismissing it is "not now". It never offers a rule.
+
+**A file of the tower's that can't be read.** When the file with the
+spaces' goals, the PRs or the reviews can't be read for a minute, one
+decision per file says which, why, and what waits: kind `choice`, `why`
+`unread`, no `space`, no `sessions`. Its options ("Wait for it", "Go on
+without it") are answered like any choice, and none is the tower's pick.
+Going on without it puts the file aside under another name, never deletes
+it. The decision ends by itself (`stopped`) once the file reads again.
+What depends on the file waits meanwhile: `prs` may be empty until then.
 
 Example:
 
