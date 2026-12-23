@@ -365,7 +365,7 @@ fn claim_and_ask(prs: &Prs, was: &Option<Fix>, pr: &Pr, what: &str, tries: u32, 
     let k = pr.key();
     let checks = what == CHECKS;
     // The logs first: it can take a while, and what it is asked about has to be true when it is.
-    let quotes: Vec<(Run, Option<String>)> = pr.failed.iter().filter(|_| checks).flat_map(|f| f.runs.iter().flatten()).filter(|r| r.came == failed::Came::Failed).map(|r| (r.clone(), hands.lines(&pr.repo, r))).collect();
+    let quotes: Vec<(Run, Option<String>)> = failed::to_repair(pr).filter(|_| checks).map(|r| (r.clone(), hands.lines(&pr.repo, r))).collect();
     let claim = Fix::claim(pr, what, tries, now);
     let still = |p: &Pr| p.fix == *was && (!checks || p.head_sha == pr.head_sha && failed::real(p));
     let claimed = prs.swap(&k, still, |p| {
@@ -476,7 +476,9 @@ fn ask(pr: &Pr, what: &str, tries: u32, quotes: &[(Run, Option<String>)], hands:
 /// to it (nothing sent twice). Is it theirs since its session is too busy
 /// to read the notice, that is taken back, and another one is asked. Its merge card comes back once GitHub says it
 /// merges cleanly. The PR as it is now, and whether someone was asked now.
-pub fn resolve(prs: &Prs, hands: &dyn Hands, key: &str, by: &str, now: u64) -> Result<(Pr, bool)> {
+/// `shown`: what the card showed the button to send, when the press says so. Only that goes in
+/// (`fixes::still`), also when the PR changes while its log is read.
+pub fn resolve(prs: &Prs, hands: &dyn Hands, key: &str, shown: Option<&str>, by: &str, now: u64) -> Result<(Pr, bool)> {
     // The fix whose session was too busy to read its notice, once that is taken back.
     let mut busy: Option<Fix> = None;
     loop {
@@ -499,6 +501,7 @@ pub fn resolve(prs: &Prs, hands: &dyn Hands, key: &str, by: &str, now: u64) -> R
             eprintln!("[fixes] {key}: {by} asks to resolve it; {} already", if f.to.is_empty() { "somebody is being asked".into() } else { format!("{} is on it", f.to) });
             return Ok((pr.clone(), false));
         }
+        fixes::still(&pr, shown)?;
         let mut was = pr.fix.clone();
         let unread = pr.fix.as_ref().filter(|f| f.busy()).and_then(|f| Some((f, f.queued?)));
         if let Some((f, id)) = unread {
@@ -758,6 +761,11 @@ mod tests {
     use super::*;
     use crate::fixes::FIX_MS;
     use std::sync::Mutex;
+
+    /// A press that says nothing of what its card showed.
+    fn resolve(prs: &Prs, hands: &dyn Hands, key: &str, by: &str, now: u64) -> Result<(Pr, bool)> {
+        super::resolve(prs, hands, key, None, by, now)
+    }
 
     /// Sessions that are there or not, and what each was told.
     #[derive(Default)]
@@ -1511,8 +1519,9 @@ mod tests {
         hands.queue.lock().unwrap().clear();
         tick(&prs, &hands, 5 * 60_000);
         let f = prs.get("eyzhub/eyzflow#841").unwrap().fix.unwrap();
-        assert_eq!((f.queued, f.asked_ms), (None, 5 * 60_000));
-        tick(&prs, &hands, 5 * 60_000 + FIX_MS - 1);
+        // (A look counts what it takes itself, so on a busy Mac that is some milliseconds later.)
+        assert!(f.queued.is_none() && (5 * 60_000..6 * 60_000).contains(&f.asked_ms), "{f:?}");
+        tick(&prs, &hands, f.asked_ms + FIX_MS - 10_000);
         assert_eq!(hands.told.lock().unwrap().len(), 1);
         // Its push still conflicts: asked once for that head, however often it is looked at.
         prs.put(pr("conflicting", "dirty", "a2"), "update");
@@ -1862,6 +1871,104 @@ mod tests {
         }
         let p = s.at("a1", "failing", 7);
         assert!(p.ready_for_user() && back(&p).unwrap().starts_with("the tower stopped before it had asked anybody"));
+    }
+
+    /// A PR's button on its merge card says what it sends: its session gets that, to the letter,
+    /// with the log's lines where they were left out.
+    #[test]
+    fn a_repairs_button_says_what_it_sends() {
+        let said = |p: &Pr| crate::decisions::PrRef::of(p).repair;
+        let prs = store("says-what-it-sends");
+        let p = Pr { session: "t5".into(), ..shop_pr(12, "a1") };
+        prs.put(p.clone(), "found");
+        let hands = Fake { alive: vec!["t5".into()], ..Default::default() };
+        let entry = said(&p).unwrap();
+        assert_eq!((entry.question.as_str(), entry.label.as_str()), (SHOP, "Resolve conflicts"));
+        assert!(entry.note.starts_with("If another session gets this") && !entry.note.contains("log"), "{}", entry.note);
+        // Only while that is what it would send; from one that doesn't say what was shown, as it is.
+        assert!(fixes::still(&p, Some(&entry.text)).is_ok() && fixes::still(&p, None).is_ok());
+        assert!(fixes::still(&Pr { head: "menu-pictures".into(), ..p.clone() }, Some(&entry.text)).is_err());
+        assert!(resolve(&prs, &hands, SHOP, "mac", 1_000).unwrap().1);
+        assert!(fixes::still(&prs.get(SHOP).unwrap(), Some(&entry.text)).is_ok(), "somebody is on it: the press itself says so");
+        assert_eq!(hands.told.lock().unwrap().iter().map(|(_, t)| t.clone()).collect::<Vec<_>>(), [entry.text]);
+        assert_eq!(said(&prs.get(SHOP).unwrap()), None, "its session is on it: no button");
+        // With no session of its own it is worded for another one from the start.
+        let entry = said(&Pr { session: String::new(), ..p }).unwrap();
+        assert!(entry.text.contains("It isn't your PR") && entry.note.is_empty());
+
+        let s = Shop::new("says-what-a-repair-sends", false);
+        s.at("a1", "failing", 0);
+        let p = s.at("a1", "failing", 5);
+        let entry = said(&p).unwrap();
+        assert_eq!(entry.label, "Have it repaired");
+        assert!(entry.note.starts_with("The log is read when you press.") && entry.text.contains("[the lines of its log"), "{entry:?}");
+        assert!(resolve(&s.prs, &s, SHOP, "mac", 60_000).unwrap().1);
+        let told = s.hands.told.lock().unwrap().iter().map(|(_, t)| t.clone()).collect::<Vec<_>>();
+        let (before, after) = entry.text.split_once("[the lines of its log that say what failed]").unwrap();
+        assert!(told.len() == 1 && told[0].starts_with(before) && told[0].ends_with(after) && !told[0].contains("[the lines"), "{told:?}");
+    }
+
+    /// Its session ended and another one is at its address: that is told as any other one that has to
+    /// leave its own branch alone, and the button says so. What it said before is another text.
+    #[test]
+    fn a_repairs_button_says_what_a_stranger_at_the_address_hears() {
+        let said = |p: &Pr| crate::decisions::PrRef::of(p).repair.unwrap();
+        for free in [true, false] {
+            let prs = store(&format!("says-to-a-stranger-{free}"));
+            let its = Pr { session: "t5".into(), ..shop_pr(12, "a1") };
+            let p = Pr { strangers: vec!["t5".into()], ..its.clone() };
+            prs.put(p.clone(), "found");
+            let hands = Fake { alive: vec!["t5".into()], idle: free.then(|| ("t5".into(), "shop-two".into())), can_start: true, ..Default::default() };
+            let (before, now) = (said(&its), said(&p));
+            assert!(before.text != now.text && now.text.contains("It isn't your PR") && now.note.is_empty(), "{now:?}");
+            let no = super::resolve(&prs, &hands, SHOP, Some(&before.text), "mac", 1_000).unwrap_err();
+            assert!(no.is::<fixes::Other>() && prs.get(SHOP).unwrap().fix.is_none(), "{no:#}");
+            assert!(super::resolve(&prs, &hands, SHOP, Some(&now.text), "mac", 2_000).unwrap().1);
+            let told: Vec<(String, String)> = hands.told.lock().unwrap().clone();
+            let started: Vec<String> = hands.started.lock().unwrap().iter().map(|(_, _, t)| t.clone()).collect();
+            assert_eq!((told, started), if free { (vec![("t5".into(), now.text)], vec![]) } else { (vec![], vec![now.text]) });
+        }
+    }
+
+    /// Only what the card showed goes in, also when the PR gets a new commit while the log is read: then
+    /// nobody is asked, and the button is there again with what it sends now.
+    #[test]
+    fn a_repair_worded_anew_while_its_log_is_read_isnt_sent() {
+        for says in [true, false] {
+            let s = Shop::new(&format!("moves-while-read-{says}"), false);
+            s.at("a1", "failing", 0);
+            let entry = crate::decisions::PrRef::of(&s.at("a1", "failing", 5)).repair.unwrap();
+            *s.meanwhile.lock().unwrap() = Some(Box::new(|prs: &Prs| {
+                prs.put(Pr { fix: None, ..cart("b2", "failing") }, "update");
+                let of = prs.get(SHOP).unwrap().checks.which.clone();
+                let runs = Some(vec![run("CI / print the menu", Came::Failed, "Print")]);
+                assert!(prs.swap(SHOP, |_| true, |p| p.failed = Some(failed::Failed { sha: "b2".into(), of: of.clone(), total: 1, runs: runs.clone(), ..Default::default() })));
+            }));
+            let press = |shown: Option<&str>| super::resolve(&s.prs, &s, SHOP, shown, "mac", 60_000).map(|(_, asked)| asked);
+            let told = || s.hands.told.lock().unwrap().iter().map(|(_, t)| t.clone()).collect::<Vec<_>>();
+            if !says {
+                assert!(press(None).unwrap() && told()[0].contains("CI / print the menu"));
+                continue;
+            }
+            let no = press(Some(&entry.text)).unwrap_err();
+            assert!(no.downcast_ref::<fixes::Other>().is_some(), "{no:#}");
+            let p = s.prs.get(SHOP).unwrap();
+            assert!(told().is_empty() && p.fix.is_none(), "{:?} {:?}", told(), p.fix);
+            let now = crate::decisions::PrRef::of(&p).repair.unwrap();
+            assert!(now.text != entry.text && press(Some(&now.text)).unwrap() && told().len() == 1);
+        }
+    }
+
+    /// Nor is a notice its session hasn't read taken back for a press that isn't carried out.
+    #[test]
+    fn a_press_that_isnt_carried_out_takes_no_notice_back() {
+        let s = Shop::new("not-carried-out", false);
+        s.at("a1", "failing", 0);
+        let busy = Fix { queued: Some(7), back: Some(fixes::BUSY.into()), ..Fix::claim(&s.at("a1", "failing", 5), CHECKS, 1, 0) };
+        let busy = Fix { asking: None, to: "t5".into(), ..busy };
+        assert!(busy.busy() && s.prs.swap_fix(SHOP, &s.prs.get(SHOP).unwrap().fix, Some(busy.clone())));
+        assert!(super::resolve(&s.prs, &s, SHOP, Some("another text"), "mac", 60_000).is_err());
+        assert!(s.prs.get(SHOP).unwrap().fix == Some(busy) && s.hands.withdrawn.lock().unwrap().is_empty());
     }
 
     /// At a press: its own session, else one that is free, else a new one; never whoever happens to be there.

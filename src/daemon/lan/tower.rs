@@ -92,9 +92,9 @@ pub trait Tower: Send + Sync {
     fn ask(&self, text: &str, phone: Option<String>, source: &str, space: Option<&str>) -> Result<()>;
     /// "Resolve conflicts" on PR `key` (`owner/repo#n`), by `by`: its session
     /// is asked to resolve them (`fixes::resolve`). The PR, its fix, whether
-    /// someone was asked now.
-    fn resolve_pr(&self, key: &str, by: &str) -> Result<Value> {
-        let _ = (key, by);
+    /// someone was asked now. `shown`: what the button was shown to send; another text by now is `fixes::Other`.
+    fn resolve_pr(&self, key: &str, shown: Option<&str>, by: &str) -> Result<Value> {
+        let _ = (key, shown, by);
         anyhow::bail!("this tower can't resolve a PR's conflicts")
     }
 }

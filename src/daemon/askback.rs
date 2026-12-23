@@ -543,6 +543,39 @@ pub(crate) mod tests {
         }
     }
 
+    /// A press that says what its card showed it to send is held to that by every door, and one that
+    /// is refused for it is an answer like any other that didn't go in: what the user typed before
+    /// comes back, once. The same press with what goes in now has its place.
+    #[test]
+    fn a_press_is_held_to_what_its_card_showed_by_every_door() {
+        const TEXT: &str = "Open it, and ring the bell.";
+        for by_card in [true, false] {
+            for (shown, goes) in [(json!("Open it."), false), (json!(""), false), (json!(TEXT), true)] {
+                let at = format!("by its card {by_card}, {shown}");
+                let (a, d, _) = crate::daemon::asks::tests::deciding(|| Level::Decisions);
+                let recs = json!([{ "question": "Want me to open the PR, or wait?", "options": [{ "label": "Open it", "why": "", "choice": { "other": TEXT } }] }]);
+                let session = format!("tw-shown-{by_card}-{goes}-{}", shown.as_str().unwrap().len());
+                let (set, card) = crate::daemon::asks::tests::open_question_with(&a, &d, &session, &recs);
+                let r = rig_of(d);
+                assert_eq!(r.d.get(&card).unwrap().view(false)["sends"][0]["text"], TEXT, "{at}");
+                r.d.change(|b, now| {
+                    let words = b.read_words(&card, WORDS, &[], now).unwrap();
+                    b.words_read(&card, words, true).unwrap();
+                    b.not_in(&card, words, "its dialog can't be read right now", now);
+                });
+                r.said.lock().unwrap().clear();
+                // (Their first answer is there after all, and it is this one: it is in.)
+                a.first_came_late(&a.get(&set).unwrap(), TEXT);
+                let body = json!({ "choice": 0, "label": "Open it", "sends": shown, "answers": [{ "tab": 0, "choice": { "other": TEXT } }], "by": "phone:d1" });
+                let v = r.give(&a, if by_card { &card } else { &set }, body);
+                assert!(if goes { v.is_ok() } else { matches!(&v, Err(Refused::Changed(why)) if why.contains("is another text now")) }, "{at}: {v:?}");
+                assert_eq!(r.state(&card), if goes { State::Answered } else { State::Open }, "{at}");
+                r.d.change(|b, now| b.close(&card, State::Stopped, now));
+                assert_eq!(whole_in(&r, WORDS), usize::from(!goes), "{at}: {:?}", log(&r.said));
+            }
+        }
+    }
+
     /// An answer that names a question goes to its card, with what it was given for: this question
     /// and no other one on that card. One no card stands for, or only filled in, goes past it.
     #[test]

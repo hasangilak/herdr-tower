@@ -1192,9 +1192,9 @@ impl Daemon {
                     Err(e) => Response::err(format!("{e:#}")),
                 };
             }
-            Request::ResolvePr { pr, by } => {
+            Request::ResolvePr { pr, sends, by } => {
                 let by = if by.trim().is_empty() { "cli".to_string() } else { by };
-                return match pr_key(&self.prs, &pr, None).and_then(|k| self.resolve_pr(&k, &by)) {
+                return match pr_key(&self.prs, &pr, None).and_then(|k| self.resolve_pr(&k, sends.as_deref(), &by)) {
                     Ok(v) => Response { ok: true, error: None, state: Some(v) },
                     Err(e) => Response::err(format!("{e:#}")),
                 };
@@ -1708,9 +1708,10 @@ impl Daemon {
     /// The user's "Resolve conflicts" on PR `key` (`fixes::resolve`), with
     /// this daemon's queue and sessions: the PR's view, its fix, its chip's
     /// line, and whether someone was asked now (false: one is on it already).
-    pub fn resolve_pr(&self, key: &str, by: &str) -> anyhow::Result<serde_json::Value> {
+    /// `shown`: what the card showed that button to send, when its sender says so.
+    pub fn resolve_pr(&self, key: &str, shown: Option<&str>, by: &str) -> anyhow::Result<serde_json::Value> {
         let hands = fixes::Real { sendq: self.sendq.clone(), gh: self.prs.gh().to_path_buf(), decisions: self.decisions.clone() };
-        let (pr, asked) = fixes::resolve(&self.prs, &hands, key, by, crate::history::now_ms())?;
+        let (pr, asked) = fixes::resolve(&self.prs, &hands, key, shown, by, crate::history::now_ms())?;
         Ok(serde_json::json!({ "pr": pr.view(), "fix": pr.fix, "line": crate::fixes::line(&pr), "asked": asked }))
     }
 

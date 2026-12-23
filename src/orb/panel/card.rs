@@ -363,7 +363,7 @@ pub(super) fn merge_answers(lines: &[Line], acts: Vec<(String, bool, MergeAct)>)
     });
     let mut at = past.unwrap_or(out.len());
     for l in lines {
-        if let Some(label) = super::prchip::resolve_label(&l.pr) {
+        if let Some(label) = crate::fixes::button(&l.pr) {
             let label = if lines.len() > 1 { format!("{label} in #{}", l.pr.number) } else { label.to_string() };
             let pick = past.is_some() && crate::failed::real(&l.pr) && !out.iter().any(|a| a.pick);
             out.insert(at, Answer::new(label, Press::Resolve(l.pr.key())).pick(pick));

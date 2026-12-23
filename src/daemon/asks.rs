@@ -7865,6 +7865,13 @@ pub(super) mod tests {
         (q.id.clone(), d.for_question(&q.id)[0].clone())
     }
 
+    /// `open_question`, with the tower's answers `recs` on its card.
+    pub fn open_question_with(a: &Asks, d: &super::super::decisions::Decisions, session: &str, recs: &Value) -> (String, String) {
+        let q = a.asked_after(text_q(session, "shop"), false);
+        a.recommend(&q.id, recs, Some("escalate"), "", false).unwrap();
+        (q.id.clone(), d.for_question(&q.id)[0].clone())
+    }
+
     /// An answer of the user's that waits in `session`: its question's id and its decision's (the phone's tests).
     pub fn waits_at_work(a: &Asks, d: &super::super::decisions::Decisions, session: &str) -> (String, String) {
         let q = answered_at_work(a, session, "Open it.", true);
@@ -8754,6 +8761,10 @@ pub(super) mod tests {
 
     /// The user's yes to card `id`, the way every screen sends it.
     fn says_yes(a: &Asks, d: &super::super::decisions::Decisions, id: &str) -> serde_json::Value {
+        press(a, d, id, &json!({ "other": "Yes, go ahead" })).unwrap()
+    }
+
+    fn press(a: &Asks, d: &super::super::decisions::Decisions, id: &str, body: &Value) -> Result<Value, super::super::decisions::Refused> {
         let carry = super::super::decisions::Carry {
             asks: a,
             send: &|_, _| bail!("nothing is queued for a question"),
@@ -8762,7 +8773,44 @@ pub(super) mod tests {
             accounts: &|_| unreachable!(),
             plan: &|_, _, _| unreachable!(),
         };
-        d.answer_with(id, &json!({ "other": "Yes, go ahead" }), true, &carry).unwrap()
+        d.answer_with(id, body, true, &carry)
+    }
+
+    /// A prompt's answer under the tower's words is held to what its card said it picks there. One that
+    /// showed something else, or nothing, never gets as far as the prompt.
+    #[test]
+    fn a_prompts_press_is_held_to_what_its_card_said() {
+        let (mut a, d, _) = deciding(|| crate::tell::Level::Decisions);
+        let looked = Arc::new(Mutex::new(0));
+        let n = looked.clone();
+        a.looks = Arc::new(move |_: &str| {
+            *n.lock().unwrap() += 1;
+            Shown::Unknown("no answer".into())
+        });
+        let set = a.upsert(perm("approve Bash: touch /tmp/qfix-perm-test"));
+        let no = set.tabs[0].options.iter().position(|o| o.label == "No").unwrap();
+        let recs = json!([{ "tab": 0, "options": [{ "label": "Make the file", "why": "", "choice": 0 }, { "label": "No", "why": "", "choice": no }] }]);
+        a.recommend(&set.id, &recs, Some("escalate"), "", false).unwrap();
+        let id = d.for_question(&set.id)[0].clone();
+        let card = d.get(&id).unwrap();
+        assert_eq!(card.view(false)["sends"], json!([{ "question": "", "tab": 0, "choice": 0, "label": "Make the file", "text": "Yes", "note": "" }]));
+        for (n, shown, goes) in [
+            (0, json!("Yes"), true),
+            (0, json!(["Yes"]), true),
+            (0, Value::Null, true),
+            (0, json!(""), false),
+            (0, json!("No"), false),
+            (1, json!(""), true),
+            (1, json!("Yes"), false),
+        ] {
+            *looked.lock().unwrap() = 0;
+            let r = press(&a, &d, &id, &json!({ "choice": n, "label": card.options[n].label, "sends": shown }));
+            // (Nothing is typed here: the session's prompt can't be read.)
+            use super::super::decisions::Refused;
+            assert!(if goes { matches!(r, Err(Refused::Questions(_))) } else { matches!(r, Err(Refused::Changed(_))) }, "{n}, {shown}: {r:?}");
+            assert_eq!(*looked.lock().unwrap() > 0, goes, "{n}, {shown}");
+            assert!(d.get(&id).unwrap().closed_ms.is_none());
+        }
     }
 
     fn cards(d: &super::super::decisions::Decisions) -> Vec<serde_json::Value> {
