@@ -197,11 +197,8 @@ pub fn run() -> Result<()> {
             watches.raise(&address, line);
         });
     }
-    // An answer no session is there for: one tower that raised its card hears so (it isn't to be done twice), else its space's.
-    decisions.on_nobody(|d, note| {
-        let told = d.raised_by.iter().any(|name| brains::note_named(name, note).is_ok());
-        if told { Ok(()) } else { brains::note(d.space.as_deref(), note, true) }
-    });
+    // An answer no session is there for: the tower that raised its card hears so, else its space's.
+    decisions.on_nobody(|name, d, note| name.map_or_else(|| brains::note(d.space.as_deref(), note, true), |name| brains::note_named(name, note)));
     decisions.start();
     // Words that were being read when the daemon stopped: nobody reads them on, so their cards stay open.
     askback::resume(&decisions, |space, text| brains::note(space, text, true));

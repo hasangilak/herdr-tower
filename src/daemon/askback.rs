@@ -30,10 +30,9 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use super::asks::heard;
-use super::decisions::unheard::OVER;
 use super::decisions::{Decisions, Refused};
 use crate::asked_back;
-use crate::decisions::{Decision, Kind, Nobodys, State};
+use crate::decisions::{Decision, Kind, OVER};
 
 /// Whether words typed on a card settle it: (the card, the words).
 pub type Reads = Arc<dyn Fn(&str, &str) -> Result<bool> + Send + Sync>;
@@ -82,7 +81,7 @@ pub fn first(d: &Decisions, id: &str, body: &Value, submit: bool, reads: Reads, 
         return None;
     };
     let at = d.change(|b, now| b.read_words(id, &words, &asked_back::files(body), now))?;
-    let (me, id2, words2, files, merge) = (d.clone(), id.to_string(), words, asked_back::files(body), it.kind == Kind::Merge);
+    let (me, id2, words2, merge) = (d.clone(), id.to_string(), words, it.kind == Kind::Merge);
     let work = move || {
         let settle = reads(&card(&it), &words2).unwrap_or_else(|e| {
             eprintln!("[decisions] {id2}: the words typed on it couldn't be read ({e:#}): taken for a question");
@@ -94,11 +93,9 @@ pub fn first(d: &Decisions, id: &str, body: &Value, submit: bool, reads: Reads, 
             // said, though a card on hold is silent else, and out of the queue.
             let line = asked_back::held_line(&words2);
             if let Some(held) = me.get(&id2).filter(|c| c.again.as_ref().is_some_and(|b| b.why == line && b.at_ms == at)) {
-                // (Its line says them all: they stay the card's, until it is over.)
-                if held.nobodys.iter().any(|n| n.at_ms == at && n.on_a_line()) {
+                // (Its line says them all: they stay the card's, until it is over. Others were given back.)
+                if held.nobodys.iter().any(|n| n.at_ms == at) {
                     me.say(&Decision { hold: None, ..held }, line.trim_end_matches(" Typed"));
-                } else if let Some(n) = me.change(|b, _| b.went_in(&id2, at)) {
-                    me.words_back(&held, &n, "it was put on hold meanwhile");
                 }
             }
             return;
@@ -107,26 +104,18 @@ pub fn first(d: &Decisions, id: &str, body: &Value, submit: bool, reads: Reads, 
             eprintln!("[decisions] {id2}: the user asks something back on it");
             return hand_on(&me, &card, at, &then.ask);
         }
-        // (Theirs to give back only while they are the card's: `Decision::nobodys`.)
-        let (done, taken) = ((then.answer)(), || me.change(|b, _| b.went_in(&id2, at)));
-        match done {
-            // It was over by then: by itself, or they dismissed it in that moment.
-            Ok(_) | Err(Refused::Closed { state: State::Dismissed, .. }) => drop(taken()),
+        // (Theirs to have back only while they are the card's: `Decision::nobodys`.)
+        let done = (then.answer)();
+        me.change(|b, now| match &done {
+            Ok(_) => b.went_in(&id2, at),
             // (Its card says so itself, with their words as one of its answers, or a note does.)
-            Err(Refused::Changed(why)) if heard(&why) => drop(taken()),
-            Err(Refused::Questions(all)) if all.iter().any(|(_, why)| heard(why)) => drop(taken()),
-            Err(Refused::Closed { .. }) => taken().into_iter().for_each(|n| me.words_back(&it, &n, OVER)),
-            Err(Refused::Unknown(_)) => me.words_back(&it, &Nobodys { words: words2, files, ..Default::default() }, OVER),
+            Err(Refused::Changed(why)) if heard(why) => b.went_in(&id2, at),
+            Err(Refused::Questions(all)) if all.iter().any(|(_, why)| heard(why)) => b.went_in(&id2, at),
+            // It was over by then: by itself, or they dismissed it in that moment.
+            Err(Refused::Closed { .. } | Refused::Unknown(_)) => b.give_back(&id2, at, OVER),
             // Its sender was told that it is being read: the card says that it didn't go in.
-            Err(e) => {
-                let why = format!("Your answer \"{}\" didn't go in ({e}). Tried", asked_back::quoted(&words2));
-                if let Some(n) = me.change(|b, now| b.not_in(&id2, at, &why, now)) {
-                    let open = me.get(&id2).is_some_and(|c| c.closed_ms.is_none());
-                    let why = if open { format!("{} (its card is still open)", e.to_string().trim_end_matches('.')) } else { OVER.into() };
-                    me.words_back(&it, &n, &why);
-                }
-            }
-        }
+            Err(e) => b.not_in(&id2, at, &e.to_string(), now),
+        });
     };
     if thread::Builder::new().name("asked-back".into()).spawn(work).is_err() {
         d.change(|b, _| b.stop_reading(id));
@@ -176,7 +165,7 @@ fn hand_on(d: &Decisions, card: &Decision, at: u64, ask: &Asks) {
 /// their cards stay open and nothing is lost. And the questions that no tower
 /// had yet: asked now. An answer that went in at that moment: its card says so.
 pub fn resume(d: &Decisions, ask: impl Fn(Option<&str>, &str) -> Result<()> + Send + Sync + 'static) {
-    d.cut_off();
+    d.change(|b, _| b.cut_off());
     let left: Vec<(String, u64)> = d.change(|b, _| b.unasked());
     if left.is_empty() {
         return;
@@ -1126,8 +1115,12 @@ pub(crate) mod tests {
             let id = r.d.raise(Raise { detail: "It ended.".into(), space: Some("Shop".into()), who: None, why: "design".into(), text: "Shall the boats go first?".into(), options: vec![], by_tower: true }).0.id;
             r.d.note_raiser(&id, "tower-shop", false);
             let notes = r.notes.clone();
-            r.d.on_nobody(move |d, note| {
-                notes.lock().unwrap().push(format!("{}: {note}", d.raised_by.join(", ")));
+            r.d.on_nobody(move |name, _, note| {
+                if reached {
+                    notes.lock().unwrap().push(format!("{}: {note}", name.unwrap()));
+                } else if name.is_none() {
+                    notes.lock().unwrap().push(format!("tower-shop: {note}"));
+                }
                 if reached { Ok(()) } else { anyhow::bail!("brain-absent") }
             });
             r.said.lock().unwrap().clear();
@@ -1356,6 +1349,73 @@ pub(crate) mod tests {
             until(|| Arc::strong_count(&r.reads) == 1);
             assert!(matches!(&log(&r.said)[..], [one] if one.contains(WORDS) && one.ends_with(&format!("[attached: {PICTURE}]"))), "over {over}: {:?}", log(&r.said));
             assert!(r.d.written().iter().any(|(_, l)| l.contains(PICTURE)), "over {over}");
+        }
+    }
+
+    /// Two towers raised the card: the one that did so last is to act on the answer, and the other
+    /// hears who has it. When that one can't be reached, it is the other's.
+    #[test]
+    fn only_one_tower_is_to_act_on_an_answer_nobody_got() {
+        for (away, acts, news) in [("nobody", "tower-boats", Some("tower-shop")), ("tower-boats", "tower-shop", None), ("both", "the space's", None)] {
+            let r = rig();
+            let id = r.d.raise(Raise { detail: "It ended.".into(), space: Some("Shop".into()), who: None, why: "design".into(), text: "Shall the boats go first?".into(), options: vec![], by_tower: true }).0.id;
+            for who in ["tower-boats", "tower-shop", "tower-boats"] {
+                r.d.note_raiser(&id, who, false);
+            }
+            let notes = r.notes.clone();
+            r.d.on_nobody(move |name, _, note| {
+                if name.is_some_and(|n| n == away || away == "both") {
+                    anyhow::bail!("brain-absent");
+                }
+                notes.lock().unwrap().push(format!("{}: {note}", name.unwrap_or("the space's")));
+                Ok(())
+            });
+            r.said.lock().unwrap().clear();
+            r.decide(&id, json!({ "other": "Go on.", "by": "mac" })).unwrap();
+            until(|| lock_owed(&r.d) == 0);
+            let all = log(&r.notes);
+            let to = |what: &str| all.iter().filter(|n| n.contains(what)).map(|n| n.split(": ").next().unwrap().to_string()).collect::<Vec<_>>();
+            assert_eq!((to("yours to act on"), to("only news for you")), (vec![acts.to_string()], news.map(String::from).into_iter().collect()), "{away}: {all:?}");
+            assert!(all.iter().all(|n| n.contains("\"Go on.\"")) && log(&r.said).is_empty(), "{away}: {all:?}");
+        }
+    }
+
+    fn lock_owed(d: &Decisions) -> usize {
+        d.change(|b, _| b.owed.len())
+    }
+
+    /// The tower stops after words were taken off their card, before anybody heard of them: the
+    /// next one says it. Said, it is owed no more.
+    #[test]
+    fn what_is_owed_at_a_stop_is_said_at_the_next_start() {
+        for (n, to_a_tower) in [false, true].into_iter().enumerate() {
+            let path = std::env::temp_dir().join(format!("tower-owed-{}-{n}.json", std::process::id()));
+            // (Nobody is there yet to say it: as if the tower stopped just then.)
+            let (before, _) = next_run(&path);
+            let raise = Raise { detail: String::new(), space: Some("Shop".into()), who: Some(Who::new("t5", "shop app")), why: "design".into(), text: "Shall the boats go first?".into(), options: vec![], by_tower: false };
+            let id = before.raise(raise).0.id;
+            before.change(|b, now| {
+                if to_a_tower {
+                    return b.reached_nobody(&id, WORDS, now);
+                }
+                b.read_words(&id, WORDS, &[], now);
+                b.close(&id, State::Stopped, now);
+            });
+            let mut told = vec![];
+            for _ in 0..3 {
+                let (after, said) = next_run(&path);
+                hears(&after, &said);
+                assert!(!to_a_tower || log(&said).is_empty());
+                let s = said.clone();
+                after.on_nobody(move |_, _, note| {
+                    s.lock().unwrap().push(note.to_string());
+                    Ok(())
+                });
+                until(|| lock_owed(&after) == 0);
+                told.extend(log(&said));
+            }
+            std::fs::remove_file(&path).unwrap();
+            assert!(matches!(&told[..], [one] if one.contains(WORDS)), "to a tower {to_a_tower}: {told:?}");
         }
     }
 }

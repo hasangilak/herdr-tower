@@ -189,7 +189,7 @@ impl Decisions {
     /// never leave the older queue in the state.
     pub(super) fn change<R>(&self, f: impl FnOnce(&mut Book, u64) -> R) -> R {
         let now = crate::history::now_ms();
-        let (r, back, review_held, unheard) = {
+        let (r, back, review_held, owed) = {
             let mut b = lock(&self.book);
             let before = b.clone();
             let r = f(&mut b, now);
@@ -197,7 +197,7 @@ impl Decisions {
             b.wake(now);
             let back = std::mem::take(&mut b.came_back);
             let review_held = std::mem::take(&mut b.review_held);
-            let unheard = unheard::unheard(&mut b);
+            let owed = self.to_say(&mut b);
             if *b != before {
                 self.save(&b);
                 let mut asked = lock(&self.asked);
@@ -222,10 +222,10 @@ impl Decisions {
             if open(&b) != open(&before) {
                 super::missions::kick();
             }
-            (r, back, review_held, unheard)
+            (r, back, review_held, owed)
         };
-        for (d, n) in unheard {
-            self.words_back(&d, &n, unheard::OVER);
+        for (d, o) in owed {
+            self.say_owed(d, o);
         }
         for (id, why) in back {
             self.came_back(&id, &why);
@@ -291,7 +291,8 @@ impl Decisions {
     /// How a decision that comes back from hold is said (the daemon's).
     pub fn on_back(&self, say: impl Fn(&Decision, &str) + Send + Sync + 'static) {
         let _ = self.back.set(Box::new(say));
-        self.say_what_waited();
+        // (What is owed since the last run, or since this one's start.)
+        self.change(|_, _| ());
     }
 
     /// Since when the open decision `id` asks what it asks now, with these
@@ -1234,10 +1235,12 @@ impl Decisions {
                     return Err(Refused::Failed(format!("its answer couldn't be sent: {}", errors.join("; "))));
                 }
                 self.change(|b, _| b.note_via(id, sent.iter().filter_map(queued_to).collect()));
-                self.answered(id, &label);
+                // (Before the card closes: at no moment has nobody the answer.)
                 if to.is_empty() {
-                    self.reached_nobody(&d, &label);
-                } else if !missed.is_empty() {
+                    self.change(|b, now| b.reached_nobody(id, &label, now));
+                }
+                self.answered(id, &label);
+                if !missed.is_empty() {
                     self.missed(&d, &label, &got, &missed);
                 }
                 let rule = rule_view(&d, &label);

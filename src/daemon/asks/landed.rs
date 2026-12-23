@@ -372,15 +372,18 @@ impl Asks {
 
     /// `g` is looked for no longer: as it was kept. None: it wasn't any more.
     fn take_going(&self, g: &Going) -> Option<Going> {
-        let gone = {
-            let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let at = i.going.iter().position(|o| o.is(g) && o.told_ms.is_none());
-            at.map(|at| i.going.remove(at))
-        };
+        let gone = self.takes_going(g);
         if gone.is_some() {
             self.save();
         }
         gone
+    }
+
+    /// `take_going`, still in the file: a stop before the user has heard of it looks for it again.
+    fn takes_going(&self, g: &Going) -> Option<Going> {
+        let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let at = i.going.iter().position(|o| o.is(g) && o.told_ms.is_none())?;
+        Some(i.going.remove(at))
     }
 
     /// The answer `g` counts as there: it is looked for no longer, and kept
@@ -530,8 +533,9 @@ impl Asks {
             None
         };
         if let Some((what, why)) = over {
-            let Some(kept) = self.take_going(g) else { return false };
+            let Some(kept) = self.takes_going(g) else { return false };
             self.words_back(&kept, what, why);
+            self.save();
             return false;
         }
         let now = crate::history::now_ms();

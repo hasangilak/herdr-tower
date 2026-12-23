@@ -180,6 +180,11 @@ pub fn held_line(words: &str) -> String {
     format!("Your answer \"{}\" didn't go in: this was put on hold meanwhile. Typed", quoted(words))
 }
 
+/// The card's line when an answer typed on it couldn't go in (`why`).
+pub fn not_in_line(words: &str, why: &str) -> String {
+    format!("Your answer \"{}\" didn't go in ({why}). Tried", quoted(words))
+}
+
 /// The card's line when the tower stopped as an answer typed on it went in.
 pub fn cut_off_line(words: &str) -> String {
     format!("Your answer \"{}\" may not have gone in: the tower stopped just then. Look there before you answer again. Typed", quoted(words))

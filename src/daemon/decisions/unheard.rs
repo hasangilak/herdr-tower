@@ -11,13 +11,15 @@
 //!   Not when the user dismissed it, answered it otherwise since, or typed the
 //!   same in the terminal. Whoever takes them off the card says what became of
 //!   them, so nobody hears it twice.
+//! - What is to be said is kept with the cards until it is said (`Owed`): a
+//!   stop in between says it at the next start.
 //! - The tower stopped as they went in: nobody can tell whether they did, and
 //!   the note says that (`cut_off`).
 //! - An answer for more than one session that one of them didn't get: a note
 //!   says which (`missed`). Not for a question set: a session that wasn't
 //!   answered has its own card still.
 //! - An answer to a card that names no session that is still there: the tower
-//!   that raised it hears (`reached_nobody`), and the user only when no tower
+//!   that raised it last hears (`reached_nobody`), and the user only when no tower
 //!   can take it.
 //!
 //! Each note has a line in the record too, under what wasn't sent: a note is
@@ -30,29 +32,17 @@
 use std::sync::OnceLock;
 
 use super::*;
-use crate::decisions::Nobodys;
+use crate::decisions::{Nobodys, Owed};
 
-/// Hands a note to the tower a card belongs to.
-pub type Hands = Box<dyn Fn(&Decision, &str) -> Result<()> + Send + Sync>;
-
-/// Why words typed on a card went nowhere: it closed by itself meanwhile.
-pub(in crate::daemon) const OVER: &str = "the card was over by then";
+/// Hands a note about a card to the tower called so; without a name, to its space's.
+pub type Hands = Box<dyn Fn(Option<&str>, &Decision, &str) -> Result<()> + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub(super) struct Unheard {
-    /// What is to be said once there is somebody to say it: at a start, cards
-    /// close before `Decisions::on_back` is set.
-    waits: Arc<Mutex<Vec<(Decision, String)>>>,
     tower: Arc<OnceLock<Hands>>,
     /// What the record would have (tests never write the history).
     #[cfg(test)]
     written: Arc<Mutex<Vec<crate::history::Entry>>>,
-}
-
-/// The words nobody has of cards that closed just now, with their cards.
-pub(super) fn unheard(b: &mut Book) -> Vec<(Decision, Nobodys)> {
-    let all = std::mem::take(&mut b.unheard);
-    all.into_iter().filter_map(|(id, n)| Some((b.find(&id)?.clone(), n))).collect()
 }
 
 /// The user's words, with the files that came with them.
@@ -81,9 +71,29 @@ fn entry(d: &Decision, n: &Nobodys, why: &str) -> crate::history::Entry {
 }
 
 impl Decisions {
+    /// What is owed and can be said by now. (At a start, cards close before
+    /// anybody can say it: `on_back`, `on_nobody`.)
+    pub(super) fn to_say(&self, b: &mut Book) -> Vec<(Decision, Owed)> {
+        if self.back.get().is_some() { b.to_say(self.unheard.tower.get().is_some()) } else { vec![] }
+    }
+
+    /// Says `o`, about `d`. It is owed until then: a stop in between says it at the next start.
+    pub(super) fn say_owed(&self, d: Decision, o: Owed) {
+        if o.to_a_tower {
+            let me = self.clone();
+            thread::spawn(move || {
+                me.reached_nobody(&d, &o.of.words);
+                me.change(|b, _| b.said(&o));
+            });
+            return;
+        }
+        self.words_back(&d, &o.of, &o.why);
+        self.change(|b, _| b.said(&o));
+    }
+
     /// Nobody gets the words `n` that the user typed on `d` any more (`why`):
     /// they have them back, whole, and the record has a line.
-    pub(in crate::daemon) fn words_back(&self, d: &Decision, n: &Nobodys, why: &str) {
+    fn words_back(&self, d: &Decision, n: &Nobodys, why: &str) {
         eprintln!("[decisions] {}: what the user wrote on it {}", d.id, became(n, why));
         self.write_down(entry(d, n, why));
         self.tell_anyway(d, format!("What you wrote on \"{}\" {}.\n\nYou wrote: {}", title(d), became(n, why), whole(n)));
@@ -93,15 +103,6 @@ impl Decisions {
     /// (`Asks::noted`): what the last run left of them is told there.
     pub fn noted_there(&self, noted: &[(String, String)]) {
         self.change(|b, _| noted.iter().for_each(|(set, said)| b.noted_there(set, said)));
-    }
-
-    /// The answers the last run was carrying out as it stopped: their cards say so, and the user has the words.
-    pub(in crate::daemon) fn cut_off(&self) {
-        for (id, n) in self.change(|b, _| b.cut_off()) {
-            if let Some(d) = self.get(&id) {
-                self.words_back(&d, &n, "its card is open again. Look there before you answer again");
-            }
-        }
     }
 
     /// The user typed `words` in the terminal of the question set `set`. The
@@ -126,28 +127,33 @@ impl Decisions {
         self.tell_anyway(d, format!("Your {what}.\n\nYour answer: \"{}\"", said.trim()));
     }
 
-    /// No session is there for the answer `said` to `d`: the tower that raised
-    /// it hears so. The user only when no tower can take it.
-    pub(super) fn reached_nobody(&self, d: &Decision, said: &str) {
-        let (me, d, said) = (self.clone(), d.clone(), said.trim().to_string());
-        thread::spawn(move || {
-            let Some(hand) = me.unheard.tower.get() else { return };
-            let note = format!(
-                "[card] The user answered card {} (\"{}\"): \"{said}\". It names no session that is still there, so nobody has the answer: it is yours to act on. The user has done their part, and wasn't told that.",
-                d.id,
-                title(&d).split_whitespace().collect::<Vec<_>>().join(" ")
-            );
-            if let Err(e) = hand(&d, &note) {
-                eprintln!("[decisions] {}: its answer reached nobody, and no tower either: {e:#}", d.id);
-                me.write_down(not_sent(&d, &format!("your answer to \"{}\" reached nobody, its session is gone and no tower could take it: \"{said}\"", title(&d))));
-                me.tell_anyway(&d, format!("Your answer to \"{}\" reached nobody: its session is gone, and no tower could take it.\n\nYour answer: \"{said}\"", title(&d)));
+    /// No session is there for the answer `said` to `d`: one tower that raised
+    /// it hears that it is its to act on, the one that raised it last (else its
+    /// space's), and the others hear who has it. The user only when none can take it.
+    fn reached_nobody(&self, d: &Decision, said: &str) {
+        let Some(hand) = self.unheard.tower.get() else { return };
+        let answered = format!("[card] The user answered card {} (\"{}\"): \"{said}\".", d.id, title(d).split_whitespace().collect::<Vec<_>>().join(" "));
+        let note = format!("{answered} It names no session that is still there, so nobody has the answer: it is yours to act on. The user has done their part, and wasn't told that.");
+        let mut has: Option<&str> = None;
+        for name in d.raised_by.iter().rev() {
+            match has {
+                Some(has) => drop(hand(Some(name), d, &format!("{answered} {has} raised it last and has it to act on: this is only news for you."))),
+                None => has = hand(Some(name), d, &note).is_ok().then_some(name),
             }
-        });
+        }
+        if has.is_none()
+            && let Err(e) = hand(None, d, &note)
+        {
+            eprintln!("[decisions] {}: its answer reached nobody, and no tower either: {e:#}", d.id);
+            self.write_down(not_sent(d, &format!("your answer to \"{}\" reached nobody, its session is gone and no tower could take it: \"{said}\"", title(d))));
+            self.tell_anyway(d, format!("Your answer to \"{}\" reached nobody: its session is gone, and no tower could take it.\n\nYour answer: \"{said}\"", title(d)));
+        }
     }
 
     /// Who hears of an answer no session is there for (the daemon's).
-    pub fn on_nobody(&self, hand: impl Fn(&Decision, &str) -> Result<()> + Send + Sync + 'static) {
+    pub fn on_nobody(&self, hand: impl Fn(Option<&str>, &Decision, &str) -> Result<()> + Send + Sync + 'static) {
         let _ = self.unheard.tower.set(Box::new(hand));
+        self.change(|_, _| ());
     }
 
     /// `entry` into the record.
@@ -166,24 +172,10 @@ impl Decisions {
         all.into_iter().map(|e| (e.session.unwrap_or_default(), e.text)).collect()
     }
 
-    /// Says `line` about `d` in any case, now or as soon as somebody can.
+    /// Says `line` about `d` in any case.
     fn tell_anyway(&self, d: &Decision, line: String) {
-        {
-            let mut waits = lock(&self.unheard.waits);
-            if self.back.get().is_none() {
-                return waits.push((d.clone(), line));
-            }
-        }
         if let Some(say) = self.back.get() {
             say(d, &line);
-        }
-    }
-
-    /// `on_back` is set: what waited for it is said.
-    pub(super) fn say_what_waited(&self) {
-        let all = std::mem::take(&mut *lock(&self.unheard.waits));
-        for (d, line) in all {
-            self.tell_anyway(&d, line);
         }
     }
 }
@@ -197,7 +189,7 @@ mod tests {
     fn the_record_says_what_was_not_sent() {
         let words = format!("yes, but {}the oars last", "paint the pier, then count the boats, ".repeat(8));
         let d = Decision { id: "d1".into(), title: "Shall I put it online?".into(), space: Some("Shop".into()), state: State::Answered, answer: "in its terminal: no".into(), by: "mac".into(), why: "it waits for you".into(), ..Default::default() };
-        let e = entry(&d, &Nobodys { words: words.clone(), ..Default::default() }, OVER);
+        let e = entry(&d, &Nobodys { words: words.clone(), ..Default::default() }, crate::decisions::OVER);
         assert_eq!((e.kind.as_str(), e.status.as_deref(), e.id.as_deref(), e.space.as_deref(), e.source, e.why, e.record), ("queue", Some("not-sent"), Some("d1"), Some("Shop"), None, None, true));
         assert_eq!(e.text, format!("Not sent: what you wrote on \"Shall I put it online?\" didn't go in: the card was over by then. You wrote: \"{words}\""));
     }
