@@ -1536,8 +1536,9 @@ mod tests {
             s.a.words_back(&Going::new(&q.session, reply, YES.into(), crate::history::now_ms()), "the session has ended", ENDED);
             until(|| s.told() + brain.lock().unwrap().len() > told);
             nap(60);
-            let older = s.user.lock().unwrap()[told..].iter().filter(|l| l.contains(OLDER)).count();
-            assert_eq!((older, brain.lock().unwrap().len()), if by_user { (1, 0) } else { (0, 1) }, "by the user {by_user}: {:?} {:?}", s.user.lock().unwrap(), brain.lock().unwrap());
+            let (user, brain) = (s.user.lock().unwrap()[told..].to_vec(), brain.lock().unwrap().clone());
+            let older = user.iter().filter(|l| l.contains(OLDER)).count();
+            assert_eq!((older, brain.len()), if by_user { (1, 0) } else { (0, 1) }, "by the user {by_user}: {user:?} {brain:?}");
         }
     }
 
