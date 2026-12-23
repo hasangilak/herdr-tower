@@ -95,12 +95,18 @@ pub fn btw(address: &str, question: &str) -> Result<String, String> {
         return Err("a side question is already open on its screen".into());
     }
     let question = question.split_whitespace().collect::<Vec<_>>().join(" ");
+    let typing = hc::typing(address);
     let typed = hc_plain(&["send", address, &format!("/btw {question}")], Duration::from_secs(30)).map_err(|e| format!("it couldn't be typed: {e:#}"))?;
     if typed.code != 0 {
         return Err(format!("it couldn't be typed: {}", typed.stderr.trim().lines().last().unwrap_or("hc send failed")));
     }
+    drop(typing);
     let esc = || {
-        let _ = hc_plain(&["keys", address, "esc"], Duration::from_secs(10));
+        let _typing = hc::typing(address);
+        // (It may have waited: only while it still shows.)
+        if btw_answer(&screen_of(address)).is_some() {
+            let _ = hc_plain(&["keys", address, "esc"], Duration::from_secs(10));
+        }
     };
     read_off(|| screen_of(address), esc, Duration::from_secs(1), ANSWER_WITHIN).ok_or_else(|| format!("no answer showed within {} s", ANSWER_WITHIN.as_secs()))
 }

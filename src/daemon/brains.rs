@@ -376,7 +376,10 @@ pub fn withdraw(at: u64) -> Result<Value> {
     // Its brain, if that brain still runs for it (a space's that is gone is not the main one's).
     let to = target(space.as_deref());
     let working = to.space == space && latest_request(&entries, space.as_deref()) == Some(at) && hc::get(&to.terminal).is_some_and(|t| hc::status(&t) == hc::SessionStatus::Working);
-    let stopped = working && hc::run(&["interrupt", &to.terminal]).is_ok_and(|o| o.code == 0);
+    let stopped = working && {
+        let _typing = hc::typing(&to.terminal);
+        hc::run(&["interrupt", &to.terminal]).is_ok_and(|o| o.code == 0)
+    };
     if to.space.is_none() && (stopped || latest_request(&entries, None) == Some(at)) {
         crate::activity::clear();
     }

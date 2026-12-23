@@ -4521,6 +4521,12 @@ fn folder_of(t: &Value) -> &str {
 /// couldn't, or the question is still there: the user's to answer then.
 pub fn trust_ours(address: &str, name: &str, screen: &str, folder: &str) -> bool {
     let Some(why) = made_for(folder, &crate::reviews::folders_dir()) else { return false };
+    let _typing = hc::typing(address);
+    // (As it is now: `screen` may be from before a wait.)
+    let screen = &hc::screen(address).map_or_else(|_| screen.to_string(), |o| o.stdout);
+    if crate::brain::trust_keys(screen, true).is_none() {
+        return true;
+    }
     let press = |keys: &[&str]| {
         let mut args = vec!["keys", address];
         args.extend(keys);
