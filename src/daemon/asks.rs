@@ -522,6 +522,11 @@ enum WentOn {
     Waiting(u64),
 }
 
+/// The session is in a turn.
+fn at_work(s: &SessionStatus) -> bool {
+    matches!(s, SessionStatus::Working | SessionStatus::Starting)
+}
+
 /// Why a session's set is over when the session stops showing it.
 fn over_why(s: &QuestionSet, gone: bool) -> CloseWhy {
     if gone {
@@ -1168,6 +1173,8 @@ impl Asks {
         let older = !saved.ready_checked;
         for s in saved.sets {
             let mut set = s.set;
+            // The last run stopped while it typed the answer in (`from_wire` makes a failed one of that).
+            let typing = set.status == "answering";
             set.created_ms = s.created_ms;
             set.space = s.space;
             set.state = card::SetState::from_wire(&set.status, set.decision.as_deref(), set.error.as_deref());
@@ -1188,13 +1195,18 @@ impl Asks {
                     Some(CloseWhy::NothingAsked)
                 }
                 Terminal::Live { status, .. } if set.kind != "text" && *status != SessionStatus::Blocked => Some(over_why(&set, false)),
-                Terminal::Live { status, .. } if set.kind == "text" && matches!(status, SessionStatus::Working | SessionStatus::Starting) => {
+                // Answered here, and its session is at work on it.
+                Terminal::Live { status, .. } if set.kind == "text" && set.state.answered_here() && at_work(status) => Some(over_why(&set, false)),
+                // The answer went in, and only the note of it is missing: the session has taken a turn since. (The
+                // user's own only while that turn runs: later its card says that the tower stopped as it typed.)
+                Terminal::Live { turn: Some(now), status, .. }
+                    if set.kind == "text"
+                        && (set.state.decision == Decision::Auto || (typing && at_work(status)))
+                        && saved.turns.get(&set.session).is_some_and(|l| *now > l.turn) =>
+                {
                     Some(over_why(&set, false))
                 }
-                // The tower's own answer went in, and only the note of it is missing: the session has taken a turn since.
-                Terminal::Live { turn: Some(now), .. } if set.kind == "text" && set.state.decision == Decision::Auto && saved.turns.get(&set.session).is_some_and(|l| *now > l.turn) => {
-                    Some(over_why(&set, false))
-                }
+                // (A session at work says nothing of a question nobody answered: see `in_a_turn`.)
                 _ => None,
             };
             match why {
@@ -1219,6 +1231,18 @@ impl Asks {
         }
         let dismissed: Vec<(String, String)> =
             saved.dismissed.into_iter().filter(|(a, _)| matches!(look(a), Terminal::Live { status: SessionStatus::Blocked, .. }) || look(a) == Terminal::Unknown).collect();
+        // What a session works on at the start is no answer to what it asked before: whose prompt that is, the
+        // last run knew, or its hook found no tower. So the question stays open while that turn runs, as beside
+        // any prompt that isn't the user's (`went_on`).
+        let in_a_turn: Vec<(String, Option<u64>)> = kept
+            .iter()
+            .filter(|s| s.kind == "text")
+            .filter_map(|s| match look(&s.session) {
+                Terminal::Live { status, turn, .. } if at_work(&status) || status == SessionStatus::Blocked => Some((s.session.clone(), turn)),
+                Terminal::Unknown => Some((s.session.clone(), None)),
+                _ => None,
+            })
+            .collect();
         eprintln!("[questions] start: {} card(s) back, {} over, {} reply(ies) waiting, {} dropped", kept.len(), over.len(), replies.len(), dropped.len());
         {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1229,6 +1253,11 @@ impl Asks {
             i.turns_at_start = saved.turns.clone();
             i.turns = saved.turns;
             i.withdrawn = saved.withdrawn;
+            let now = self.clock.now();
+            for (address, turn) in in_a_turn {
+                i.went_on.insert(address.clone(), WentOn::Kept);
+                i.not_users.insert(address, (now, turn));
+            }
             for o in over {
                 i.noted.retain(|n| *n != o.id);
                 i.remember(o);
@@ -5836,7 +5865,7 @@ pub(super) mod tests {
             ("generic", crate::choices::generic(), true, go),
             ("sends its label", new, true, "Paint the gate blue…"),
         ] {
-            // Its card is there again, or its session went on meanwhile and asks the same once more. A
+            // Its card is there again, or its session went on after that and asks the same once more. A
             // tower's own scores say nothing about who wrote the answers: one may pass a question on
             // without any, and it gets its buttons then.
             let by_tower = what == "a tower's question";
@@ -5876,8 +5905,11 @@ pub(super) mod tests {
                 a.finds = Arc::new(|_: &str| hc::Lookup::Found(json!({ "state": "live", "status": "idle" })));
                 let mut look = |_: &str| Terminal::Live { created_ms: Some(1), status: SessionStatus::parse(if again { "working" } else { "done" }), turn: None };
                 a.restore_from(Saved::load(&questions_at), &mut look, &|_| false, crate::history::now_ms());
-                assert_eq!(a.list().len(), usize::from(!again), "{what}");
+                assert_eq!(a.list().len(), 1, "{what}");
                 if again {
+                    // (A later turn that nobody says anything of.)
+                    a.close_where("tw-l1", |s| s.kind == "text", |s| over_why(s, false), true);
+                    assert!(a.list().is_empty(), "{what}");
                     a.waiting("tw-l1", "yard", Some(2), GATE, GATE_ASK, "", false).unwrap();
                 }
                 let set = a.list().remove(0);
@@ -6955,6 +6987,129 @@ pub(super) mod tests {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         assert_eq!(b.get(&id).map(|s| s.state.decision), Some(Decision::Escalated), "its wait for the brain ran out after the start: the user's");
+    }
+
+    /// A tower that starts on what another one left in `dir`: its questions, its decisions, what it says. Its clock stands still.
+    fn started_in(dir: &std::path::Path, look: &mut dyn FnMut(&str) -> Terminal) -> (Asks, super::super::decisions::Decisions, Arc<Mutex<Vec<String>>>) {
+        let path = dir.join("questions.json");
+        let (mut a, _) = stored(&path);
+        (a.clock, a.waits.card_ms, a.waits.words_ms) = (Clock::still(), 60, 60);
+        let d = super::super::decisions::Decisions::at(a.shared.clone(), dir.join("decisions.json"));
+        let a = a.with_decisions(d.clone());
+        let said = Arc::new(Mutex::new(vec![]));
+        let u = said.clone();
+        a.set_notify(move |_, text| u.lock().unwrap().push(text.to_string()));
+        a.restore_from(Saved::load(&path), look, &|_| false, crate::history::now_ms());
+        (a, d, said)
+    }
+
+    /// A question at the end of a turn that nobody has answered is open again
+    /// after a restart, once, as the card it was, whatever its session works
+    /// on by then: the one who knew whose prompt that is has ended. It stays so
+    /// while that turn runs, also around a dialog in it. The user's own words
+    /// end it, and so does a later turn that nobody says anything of.
+    #[test]
+    fn a_question_nobody_answered_is_open_again_after_a_restart() {
+        let live = |status: &str, turn: Option<u64>| Terminal::Live { created_ms: Some(1), status: SessionStatus::parse(status), turn };
+        let starts = [
+            ("another message set it to work", live("working", Some(5))),
+            ("Herdr doesn't say which turn it is", live("working", None)),
+            ("it says no status yet", live("", Some(5))),
+            ("a dialog is open in that turn", live("blocked", Some(5))),
+            ("Herdr doesn't answer", Terminal::Unknown),
+        ];
+        let seen = |turn: u64, status: &str| json!({ "state": "live", "status": { "state": status }, "turn": turn, "created_ms": 1 });
+        for (at, there) in starts {
+            for (typed, by_user) in [(true, true), (false, false)] {
+                let dir = tmp("restart-open");
+                let session = "tw-back1";
+                let (q, card) = {
+                    let (a, d, _) = started_in(&dir.0, &mut |_| there.clone());
+                    let mut q = text_q(session, "shop");
+                    q.created_ms = Some(1);
+                    let q = a.asked_after(q, by_user);
+                    a.looked_turn(session, Some(1), 4, crate::history::now_ms());
+                    let options = json!([{ "label": "Open the PR", "why": "it is tested", "instruction": "Open the PR." }, { "label": "Wait", "instruction": "Wait." }]);
+                    // (One of a turn the user typed is theirs at once, before anyone wrote answers to it.)
+                    if !by_user {
+                        a.recommend(&q.id, &options, Some("escalate"), "", true).unwrap();
+                    }
+                    let q = a.get(&q.id).unwrap();
+                    (q.clone(), d.get(&d.for_question(&q.id)[0]).unwrap())
+                };
+                assert_eq!((q.state.phase.clone(), q.state.decision, card.options.len()), (Phase::Open, Decision::Escalated, 2));
+                for run in 1..=2 {
+                    let at = format!("{at}, start {run}, by the user {by_user}");
+                    let (a, d, said) = started_in(&dir.0, &mut |_| there.clone());
+                    let as_it_was = |when: &str| {
+                        let set = a.get(&q.id).unwrap_or_else(|| panic!("{at}: gone {when}"));
+                        assert_eq!((set.state, set.recommendations, set.tabs), (q.state.clone(), q.recommendations.clone(), q.tabs.clone()), "{at}: {when}");
+                        let now = d.get(&card.id).unwrap();
+                        assert_eq!((now.closed_ms, now.count, now.title.as_str(), open_decisions(&a)), (None, card.count, card.title.as_str(), 1), "{at}: {when}");
+                        assert_eq!(now.options, card.options, "{at}: {when}");
+                        assert!(said.lock().unwrap().is_empty(), "{at}: {when}: {:?}", said.lock().unwrap());
+                    };
+                    as_it_was("at the start");
+                    // (Its first look can come late, when the tower's own typing says nothing any more.)
+                    a.clock.forward(TYPED_MS + 5_000);
+                    // (The first look finds it as it was at the start.)
+                    let first = if let Terminal::Live { status, .. } = &there { status.word() } else { "working" };
+                    for (n, status) in [first, "working", "blocked", "working"].into_iter().enumerate() {
+                        a.seen(session, &seen(5, status), &SessionStatus::parse(status));
+                        a.clock.forward(a.waits.words_ms + 1);
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        as_it_was(["as it is first seen", "at work", "at a dialog", "after the dialog"][n]);
+                    }
+                    if run == 2 {
+                        if typed {
+                            assert!(a.typed_there(session, "yes, open it", crate::history::now_ms()));
+                        } else {
+                            a.seen(session, &seen(5, "done"), &SessionStatus::parse("done"));
+                            as_it_was("as that turn ends");
+                            a.seen(session, &seen(6, "working"), &SessionStatus::Working);
+                            a.clock.forward(a.waits.words_ms + 1);
+                        }
+                        until("it is over", || a.get(&q.id).is_none() && d.get(&card.id).unwrap().closed_ms.is_some());
+                    }
+                }
+            }
+        }
+    }
+
+    /// One whose session really took an answer doesn't come back: a reply that
+    /// went in or waits there, and one the last run was typing when it ended,
+    /// once a turn began since. Without that turn, or when the typing had failed
+    /// long before, nobody knows of an answer.
+    #[test]
+    fn a_question_answered_before_a_restart_doesnt_come_back() {
+        for (status, decision, turn, open) in [
+            ("answered", "escalate", Some(5), false),
+            ("queued", "escalate", Some(5), false),
+            ("queued", "escalate", None, false),
+            ("answering", "escalate", Some(5), false),
+            ("answering", "escalate", Some(4), true),
+            ("answering", "escalate", None, true),
+            ("failed", "escalate", Some(5), true),
+            ("open", "auto", Some(5), false),
+            ("open", "auto", Some(4), true),
+            ("open", "escalate", Some(5), true),
+        ] {
+            for session_is in ["working", ""] {
+                let mut set = text_q("tw-back2", "shop");
+                (set.status, set.decision) = (status.into(), Some(decision.into()));
+                let id = set.id.clone();
+                let saved = Saved {
+                    sets: vec![SavedSet { created_ms: Some(1), ..SavedSet::of(&set) }],
+                    ready_checked: true,
+                    labels: true,
+                    turns: HashMap::from([("tw-back2".to_string(), Looked { created_ms: Some(1), turn: 4, at_ms: 1 })]),
+                    ..Default::default()
+                };
+                let (a, _, _) = deciding(|| crate::tell::Level::Decisions);
+                a.restore_from(saved, &mut |_| Terminal::Live { created_ms: Some(1), status: SessionStatus::parse(session_is), turn }, &|_| false, crate::history::now_ms());
+                assert_eq!(a.get(&id).is_some(), open, "{status}, {decision}, turn {turn:?}, {session_is}");
+            }
+        }
     }
 
     /// Also with no card left at all (the live restart test: `restore` left
