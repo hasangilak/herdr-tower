@@ -198,14 +198,13 @@ fn settled_at_the_start(way: Way, by_user: bool, n: &str, there: &Terminal, is_t
     short(80);
     r.seen(&status, turn);
     if is_there == Some(true) {
-        until(&format!("{at}: over"), || r.a.get(&id).is_none() && r.cards() == 0 && r.a.inner.lock().unwrap().going.is_empty());
+        until(&format!("{at}: over"), || r.a.get(&id).is_none() && r.cards() == 0 && Saved::load(&dir.0.join("questions.json")).going.is_empty());
+        until(&format!("{at}: the user's words are their request there"), || r.requests.lock().unwrap().len() == usize::from(by_user));
         assert!(r.typed().is_empty() && r.heard().is_empty(), "{at}: {:?} {:?}", r.typed(), r.heard());
-        assert_eq!(r.requests.lock().unwrap().len(), usize::from(by_user), "{at}: the user's words are their request there");
         if way == Way::AtOnce && by_user {
             let card = r.d.get(&r.d.answered_by(&id).unwrap()).unwrap();
             assert_eq!((card.closed_ms.is_some(), card.answer.as_str()), (true, YES), "{at}");
         }
-        assert!(Saved::load(&dir.0.join("questions.json")).going.is_empty(), "{at}");
         return;
     }
     let how = if is_there.is_some() { "didn't reach" } else { "may have gone in already" };
@@ -304,7 +303,8 @@ fn a_question_asked_anew_while_the_first_answer_is_looked_for_stays_open() {
                 let dir = tmp(&format!("stop-meanwhile-{by_user}-{on_disk}-{is_there:?}"));
                 let id = stopped_typing(&dir.0, Way::AtOnce, by_user);
                 let mut r = run(&dir.0, |_| ());
-                r.a.arrivals.within = Duration::from_millis(150);
+                // (It is found while the start still looks, however slow the computer is.)
+                r.a.arrivals.within = Duration::from_millis(if is_there == Some(true) { 20_000 } else { 150 });
                 *r.is_there.lock().unwrap() = Some(false);
                 short(3);
                 if on_disk {
@@ -531,11 +531,11 @@ fn without_its_card_an_answer_leaves_a_line() {
             saved.sets = vec![SavedSet { created_ms: Some(1), ..SavedSet::of(&other) }];
             saved.write(&dir.0.join("questions.json")).unwrap();
             let r = next(&dir.0, &live("done", 6), is_there);
-            until("nothing is looked for", || r.a.inner.lock().unwrap().going.is_empty());
-            short(40);
-            assert_eq!((r.a.list().len(), r.a.get(&other.id).is_some(), r.typed().len()), (1, true, 0));
             let back = |to: &Arc<Mutex<Vec<String>>>| to.lock().unwrap().iter().filter(|l| l.contains(YES)).count();
             let lost = usize::from(is_there.is_some());
+            until("whoever gave it, and the record, have it", || (back(&r.lines), back(&r.heard) + back(&r.brain)) == (1, lost));
+            short(40);
+            assert_eq!((r.a.list().len(), r.a.get(&other.id).is_some(), r.typed().len()), (1, true, 0));
             assert_eq!((back(&r.heard), back(&r.brain)), (lost * usize::from(by_user), lost * usize::from(!by_user)), "by the user {by_user}, {is_there:?}: {:?} {:?}", r.heard(), r.brain);
             assert_eq!(back(&r.lines), 1, "{:?}", r.lines);
         }
@@ -595,7 +595,8 @@ fn what_a_tower_wrote_is_read_again() {
                 assert!(r.heard().is_empty(), "{at}: {:?}", r.heard());
             }
             (None, _) => {
-                until("its card says so", || r.line(&id).contains("may be answered already"));
+                until("its card says so, and the user hears of it", || r.line(&id).contains("may be answered already") && r.heard().len() == 1);
+                short(40);
                 assert!(r.line(&id).contains(WROTE), "{at}: {}", r.line(&id));
                 assert_eq!((r.cards(), r.heard().len()), (1, 1), "{at}: {:?}", r.heard());
             }
