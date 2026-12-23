@@ -72,22 +72,22 @@ impl Merges {
 
     /// From now on a merge card put on hold holds its merges.
     pub(super) fn follow_holds(&self) {
-        let me = self.clone();
-        self.decisions.on_hold(move |d| me.held(d));
+        let (me, prs) = (self.clone(), self.prs.clone());
+        let stand = move |d: &crate::decisions::Decision| {
+            if let Some(e) = prs.unread() {
+                bail!("the tower's file of its PRs can't be read ({e})");
+            }
+            // (Whether it is out is asked first: once it isn't, the PR says what came of it.)
+            Ok(d.prs.iter().filter_map(|r| Some((prs.is_out(&r.key), prs.get(&r.key)?))).collect())
+        };
+        self.decisions.on_hold(move |d| me.held(d), stand);
     }
 
-    /// The user put the merge card `d` on hold: nothing of it is merged until they let it go or press for it, by the
-    /// tower itself or by a "Merge all" under way. Or they let it go: all is as it was before.
+    /// The user put the merge card `d` on hold: nothing of it is merged until they press for it, by the tower itself
+    /// or by a "Merge all" under way. (Let go, it waits for that press: only `begin` lifts it.)
     fn held(&self, d: &crate::decisions::Decision) {
-        if d.kind != crate::decisions::Kind::Merge {
-            return;
-        }
+        let Some(h) = d.hold.as_ref().filter(|_| d.kind == crate::decisions::Kind::Merge) else { return };
         let keys: Vec<String> = d.prs.iter().map(|p| p.key.clone()).collect();
-        let Some(h) = &d.hold else {
-            let at = crate::history::now_ms();
-            keys.iter().for_each(|k| self.prs.let_go(k, at));
-            return;
-        };
         // (On the PRs first, as `stop` does.)
         self.prs.hold_merging(&keys, h.since_ms);
         let running = {
@@ -140,7 +140,7 @@ impl Merges {
     }
 
     fn world(&self) -> Real {
-        Real { prs: self.prs.clone(), sendq: self.sendq.clone(), chains: self.chains.clone(), decisions: self.decisions.clone(), chain: String::new() }
+        Real { prs: self.prs.clone(), sendq: self.sendq.clone(), chains: self.chains.clone(), decisions: self.decisions.clone(), chain: String::new(), out: Mutex::default() }
     }
 
     fn begin(&self, card: &str, press: &Press, by: &str) -> Result<Value> {
@@ -344,6 +344,8 @@ struct Real {
     decisions: Decisions,
     /// The chain it runs (""): none, a look alone.
     chain: String,
+    /// Its merge that is out now, until its PR says what came of it.
+    out: Mutex<Option<crate::prs::Out>>,
 }
 
 /// Whether the request `f` asks for just this: `what`, for the branch `pr` goes into now.
@@ -467,10 +469,15 @@ impl merges::World for Real {
             match over {
                 true => Err("you stopped the merging".into()),
                 false if self.decisions.holds_merge(&pr.key()) => Err("you put its merge on hold".into()),
-                false => self.prs.stopped(&pr.key()),
+                false => self.prs.sets_out(&pr.key()).map(|o| drop(lock(&self.out).replace(o))),
             }
         };
-        crate::prs::merge_unless_stopped(self.prs.gh(), &pr.repo, pr.number, sha, &pr.base, &last)
+        let made = crate::prs::merge_unless_stopped(self.prs.gh(), &pr.repo, pr.number, sha, &pr.base, &last);
+        // (Merged, it is out until its PR says so: `landed`.)
+        if made.is_err() {
+            lock(&self.out).take();
+        }
+        made
     }
 
     fn update_branch(&self, pr: &Pr) -> Result<()> {
@@ -538,6 +545,7 @@ impl merges::World for Real {
         if self.prs.report_merged(&pr.key(), by).is_none() {
             eprintln!("[merges] {}: GitHub doesn't say it's merged yet: the chip follows with the next look", pr.key());
         }
+        lock(&self.out).take();
     }
 
     fn back(&self, chain: &Chain, pr: &Pr, why: &str) {
@@ -672,7 +680,7 @@ print("fake gh: " + " ".join(a), file=sys.stderr); sys.exit(1)
             .collect();
         std::fs::write(dir.join("prs.json"), json!({ "prs": known }).to_string()).unwrap();
         let prs = Prs::at(dir.join("prs.json"), gh);
-        let world = Real { prs: prs.clone(), sendq: SendQueue::at(dir.join("queue.json")), chains: Arc::default(), decisions: Decisions::new(shared()), chain: String::new() };
+        let world = Real { prs: prs.clone(), sendq: SendQueue::at(dir.join("queue.json")), chains: Arc::default(), decisions: Decisions::new(shared()), chain: String::new(), out: Mutex::default() };
         let mut chain = Chain::new("m1", "d1", Some("shop".into()), "mac", &known, 0);
         let mut now = 0;
         for _ in 0..40 {
@@ -1563,17 +1571,93 @@ print("fake gh: " + " ".join(a), file=sys.stderr); sys.exit(1)
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A stop is a word of its own: the hold after it is let go, and the stop stands.
+    /// Let go, all three wait for the user, one they had stopped before as well: the next press is for all.
     #[test]
-    fn letting_go_of_a_hold_leaves_an_older_stop() {
-        let (dir, m, keys, _) = of_three("held-stopped");
+    fn letting_go_of_a_hold_leaves_all_to_the_next_press() {
+        let (dir, m, keys, shown) = of_three("held-stopped");
         as_in_the_daemon(&m, |_| ());
         m.prs.stop_merging(&keys[..1]);
         let card = m.decisions.merge_card();
-        m.decisions.hold_with(&card, "not now", false, "mac").unwrap();
-        assert!(keys.iter().all(|k| m.prs.stopped(k) == Err(ON_HOLD.into())));
-        m.decisions.hold_with(&card, "", true, "mac").unwrap();
-        assert_eq!(keys.iter().map(|k| m.prs.stopped(k)).collect::<Vec<_>>(), [Err("you stopped the merging".into()), Ok(()), Ok(())]);
+        for unhold in [false, true] {
+            assert_eq!(m.decisions.hold_with(&card, "", unhold, "mac").unwrap()["says"], Value::Null, "nothing to say");
+            assert!(keys.iter().all(|k| m.prs.stopped(k) == Err(ON_HOLD.into())), "{unhold}");
+        }
+        assert!(!m.decisions.get(&card).unwrap().held());
+        m.request("start", "", &card, &Press { prs: &keys, shown: &shown, now: keys.clone() }, "mac").unwrap();
+        assert_eq!(merged(&dir, &m), ["1", "2", "3"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// "Not now" while the first of three goes in: that one can't be held back, and the answer says so. The others stay,
+    /// and the card stays on hold with them: that the first went in is what they were just told.
+    #[test]
+    fn a_hold_while_one_goes_in_holds_the_others() {
+        let (dir, m, keys, shown) = of_three("held-out");
+        as_in_the_daemon(&m, |_| ());
+        let card = m.decisions.merge_card();
+        std::fs::write(dir.join("hold"), "pr merge 1|1").unwrap();
+        m.request("start", "", &card, &Press { prs: &keys, shown: &shown, now: keys.clone() }, "mac").unwrap();
+        for _ in 0..1000 {
+            if dir.join("asked").exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(keys.iter().map(|k| m.prs.is_out(k)).collect::<Vec<_>>(), [true, false, false]);
+        let v = m.decisions.hold_with(&card, "after the boats are in", false, "mac").unwrap();
+        assert_eq!(v["says"], "GitHub is merging PR #1 at this moment: the hold came too late for that. If it doesn't go in, it is on hold.");
+        std::fs::remove_file(dir.join("hold")).unwrap();
+        // (On hold, the chain is over at once: its merge is still on its way.)
+        for _ in 0..1000 {
+            if !m.prs.is_out(&keys[0]) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(merged(&dir, &m), ["1"]);
+        let now = m.decisions.get(&card).unwrap();
+        assert!(now.held() && now.prs.iter().map(|p| p.number).eq([2, 3]), "{now:?}");
+        assert!(keys.iter().all(|k| !m.prs.is_out(k)));
+        assert_eq!(lines(&m, &keys[1..]), [ON_HOLD; 2]);
+        // Held once more, there is nothing of it to say: only what went in since the card was drawn.
+        assert_eq!(m.decisions.hold_with(&card, "", false, "mac").unwrap()["says"], Value::Null);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The merge of a "Merge all" is out until its PR says it is merged; refused by GitHub, it is out no more.
+    #[test]
+    fn a_merge_of_a_chain_is_out_until_its_pr_says_so() {
+        let (dir, m, keys, _) = of_three("chain-out");
+        let gh = dir.join("gh");
+        std::fs::write(&gh, std::fs::read_to_string(&gh).unwrap().replace("[\"pr\", \"merge\"]:\n", "[\"pr\", \"merge\"]:\n    if n == \"1\": sys.exit(\"the base wants a review\")\n")).unwrap();
+        let world = m.world();
+        let [one, two] = [0, 1].map(|n| m.prs.get(&keys[n]).unwrap());
+        assert!(matches!(merges::World::merge(&world, &one, "seen1"), Err(Refusal::Failed(_))) && !m.prs.is_out(&keys[0]));
+        assert_eq!(merges::World::merge(&world, &two, "seen2").unwrap().state, "merged");
+        assert!(m.prs.is_out(&keys[1]) && m.prs.get(&keys[1]).unwrap().open());
+        merges::World::landed(&world, &two, "mac");
+        assert!(!m.prs.is_out(&keys[1]) && !m.prs.get(&keys[1]).unwrap().open());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The PRs can't be read: a hold on a card that went isn't promised.
+    #[test]
+    fn a_hold_on_a_card_that_went_isnt_promised_without_its_prs() {
+        let (dir, m, keys, _) = of_three("held-unread");
+        as_in_the_daemon(&m, |_| ());
+        let card = m.decisions.merge_card();
+        m.decisions.sync_prs(&[]);
+        std::fs::write(dir.join("prs.json"), "{").unwrap();
+        let (gh, d) = (dir.join("gh"), m.decisions.clone());
+        let unread = Merges::new(shared(), Prs::at(dir.join("prs.json"), gh), SendQueue::at(dir.join("queue.json")), Decisions::new(shared()));
+        unread.follow_holds();
+        unread.decisions.sync_prs(&m.prs.list());
+        let gone = unread.decisions.merge_card();
+        unread.decisions.sync_prs(&[]);
+        let e = unread.decisions.hold_with(&gone, "", false, "mac").unwrap_err().to_string();
+        assert!(e.starts_with("Not put on hold: the tower's file of its PRs can't be read"), "{e}");
+        // (With them, it is on hold.)
+        assert!(!d.hold_with(&card, "", false, "mac").unwrap()["hold"].is_null() && lines(&m, &keys).len() == 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

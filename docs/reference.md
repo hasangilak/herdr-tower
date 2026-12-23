@@ -45,7 +45,7 @@ tower decisions [--space <space>]   # what only you can decide, most pressing fi
 tower take-back <id> --why "…"       # a tower takes back its own raise that is moot; the record says who, when and why
 tower hold <id> [--reason "…"]      # on hold: listed under On hold, not counted or said, back when it changes or what it waits for is done
 tower unhold <id> [--why "…"]       # back to waiting for you: counted again, said once
-                                   # (a merge on hold is never merged by the tower itself; let go, all is as before)
+                                   # (a merge that was on hold is never merged by the tower itself, only by your press)
 tower orb           # just the orb
 ```
 

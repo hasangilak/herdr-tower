@@ -172,7 +172,12 @@ impl Panel {
                 // The state has it by now (or it didn't go): the daemon's word again.
                 this.act(cx, |a| a.held.remove(&id3));
                 match r {
-                    Ok(r) if r.ok => {}
+                    // (What there is to say beyond "on hold": it goes in all the same, say.)
+                    Ok(r) if r.ok => {
+                        if !r.says().is_empty() {
+                            this.status = Some((true, r.says()));
+                        }
+                    }
                     Ok(r) => this.status = Some((false, r.error.unwrap_or_else(|| "It couldn't be put on hold.".into()))),
                     Err(e) => this.status = Some((false, format!("It couldn't be put on hold: {e:#}"))),
                 }

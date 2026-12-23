@@ -879,11 +879,19 @@ card, means the card is still the user's but not now. Holding it
     which carries it too (`Prs::hold_merging`: `held_ms` in `prs.json`), so it
     stands over a restart. A press that was still asking GitHub as the card
     went on hold merges nothing and says so.
-  - It ends when the user lets go (themselves, or a tower on their word: all
-    is as before, a stop of theirs included) or presses to merge (the card is
-    on hold no longer). A card that is back by itself (it was updated, what it
-    waited for is done, a tower's `unhold --why`) leaves its PRs the user's to
-    merge.
+  - It ends when the user presses to merge (the card is on hold no longer).
+    Back to waiting, whoever let it go and whatever brought it back, the card
+    waits for that press: its PRs are the user's to merge, also those the tower
+    would merge by itself.
+  - Put on hold a moment after its card went (the tower takes its PR over, say),
+    that word counts all the same (`Decisions::hold_over`): what of it is still
+    open is held from then on and has its card again, on hold. From a tower or a
+    session only on the user's word, as on an open card.
+  - The last question before `gh pr merge` and the merge are one step
+    (`Prs::sets_out`): a hold either stops it or finds it out. Then the answer
+    says so (`says`): GitHub is merging it at this moment, and it is on hold if
+    that comes to nothing. With all of it merged or closed before, nothing is put
+    on hold, and the answer says what became of each.
   - The card stays while a PR of it is open, as a draft or under review again
     too, and also when its space is closed. It comes back by itself once one is
     ready for the user (`Hold::resting`, and `Hold::due` for what brought it).
@@ -916,7 +924,7 @@ card, means the card is still the user's but not now. Holding it
     `covered` makes; `Hold::weighed` keeps each read once) and found to
     be what it waited for;
   - let go: `tower unhold`, "Back to waiting", `/unhold`, or a tower that
-    saw what it waited for done.
+    saw what it waited for done. (A merge then waits for the user's press.)
 - History: a `decision` entry with `status` `on hold` or `back`, for the
   record.
 

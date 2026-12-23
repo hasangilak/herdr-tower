@@ -225,7 +225,7 @@ pub struct Pr {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub stopped_behind: String,
     /// The user put its merge card on hold, and when (`Prs::hold_merging`): theirs to merge until they
-    /// let that go or press for it, also when the card is back from hold by itself.
+    /// press for it, also when the card is back from hold, by itself or because they let it go.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub held_ms: Option<u64>,
     /// `held_ms`, and not known to be so: the cards on hold couldn't be read (`Decisions::holds_lost`).
@@ -1644,6 +1644,17 @@ pub fn merge_own(bin: &Path, repo: &str, number: u64, sha: &str, base: &str, sti
     merge_when(bin, repo, number, sha, base, false, Some(still), None)
 }
 
+/// `Prs::stopped`, of the PR as it is.
+fn stopped_by(pr: Option<&Pr>) -> Result<(), String> {
+    match pr {
+        Some(pr) if pr.held_ms.is_some() => Err(pr.held_line().unwrap_or_default()),
+        Some(pr) if pr.stopped_ms.is_none() => Ok(()),
+        Some(pr) if pr.stopped_behind.is_empty() => Err("you stopped the merging".into()),
+        Some(pr) => Err(pr.stopped_line()),
+        None => Err("it went from the store".into()),
+    }
+}
+
 /// Whether the tower still wants to merge it, by all it knows now.
 pub type Still<'a> = &'a dyn Fn() -> Result<(), String>;
 
@@ -1779,6 +1790,23 @@ pub struct Prs {
     missed: Arc<Mutex<Vec<Missed>>>,
     /// The last write failed: it is written again (`save_again`).
     unsaved: Arc<AtomicBool>,
+    /// Those whose merge is out: GitHub is asked for it now (`sets_out`).
+    out: Arc<Mutex<Vec<String>>>,
+}
+
+/// A merge that is out (`Prs::sets_out`), kept until it is known what came of it.
+pub struct Out {
+    key: String,
+    all: Arc<Mutex<Vec<String>>>,
+}
+
+impl Drop for Out {
+    fn drop(&mut self) {
+        let mut all = self.all.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = all.iter().position(|k| *k == self.key) {
+            all.remove(i);
+        }
+    }
 }
 
 pub fn path_in(ui_dir: &Path) -> PathBuf {
@@ -1856,6 +1884,7 @@ impl Prs {
             hold_new: Arc::default(),
             missed: Arc::default(),
             unsaved: Arc::default(),
+            out: Arc::default(),
         }
     }
 
@@ -1958,8 +1987,9 @@ impl Prs {
     }
 
     /// The user put the merge card of these PRs on hold at `since_ms`: none of them is merged by the tower
-    /// itself, whatever is pushed, agreed or turns green, until they let that go (`let_go`) or press for it.
-    /// It stands over a restart. Their keys, as marked. (Said again of the same hold it changes nothing.)
+    /// itself, whatever is pushed, agreed or turns green, until they press for it (`let_go`): "Back to waiting"
+    /// has them wait for the user. It stands over a restart. Their keys, as marked. (Said again of the same
+    /// hold it changes nothing.)
     pub fn hold_merging(&self, keys: &[String], since_ms: u64) -> Vec<String> {
         self.hold_for(keys, since_ms, false)
     }
@@ -1982,8 +2012,8 @@ impl Prs {
         keys.iter().filter(|k| self.change(k, mark).is_some()).cloned().collect()
     }
 
-    /// The hold on the merge of `k` is over: the user let it go, or pressed for it, at `at_ms`. All is as it
-    /// was before it; a stop of theirs stands. (A hold since then is the newer word: it stands as well.)
+    /// The hold on the merge of `k` is over: the user pressed for it at `at_ms`. A stop of theirs stands.
+    /// (A hold since then is the newer word: it stands as well.)
     pub fn let_go(&self, k: &str, at_ms: u64) {
         self.change(k, |pr| {
             if pr.held_ms.is_none_or(|at| at > at_ms) {
@@ -2004,13 +2034,21 @@ impl Prs {
 
     /// Whether the user stopped its merge, or holds it. Not known any more: as if they had.
     pub fn stopped(&self, k: &str) -> Result<(), String> {
-        match self.get(k) {
-            Some(pr) if pr.held_ms.is_some() => Err(pr.held_line().unwrap_or_default()),
-            Some(pr) if pr.stopped_ms.is_none() => Ok(()),
-            Some(pr) if pr.stopped_behind.is_empty() => Err("you stopped the merging".into()),
-            Some(pr) => Err(pr.stopped_line()),
-            None => Err("it went from the store".into()),
-        }
+        stopped_by(self.get(k).as_ref())
+    }
+
+    /// The last question before a merge the user didn't just press for goes to GitHub, and it is out with that:
+    /// a stop or a hold either comes before it, and there is no merge (Err: why), or finds it out (`is_out`).
+    pub fn sets_out(&self, k: &str) -> Result<Out, String> {
+        let all = self.lock();
+        stopped_by(all.get(k))?;
+        self.out.lock().unwrap_or_else(|e| e.into_inner()).push(k.to_string());
+        Ok(Out { key: k.to_string(), all: self.out.clone() })
+    }
+
+    /// GitHub is asked to merge `k` now, and what comes of it isn't known yet.
+    pub fn is_out(&self, k: &str) -> bool {
+        self.out.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|o| o == k)
     }
 
     /// The daemon's: `prs.json` in the UI folder, the real `gh`, chat entries on.
@@ -4252,6 +4290,28 @@ remote:   https://github.com/acme/shop/pull/new/feat/titles", "2026-12-11T10:55:
         assert_eq!(now(&keys[0]), (Some(7), false, 2));
         prs.let_go(&keys[0], 7);
         assert_eq!((now(&keys[0]), now(&keys[1])), ((None, false, 3), (None, false, 3)));
+    }
+
+    /// The last question before a merge, and the merge: nobody's word comes in between. A stop or a hold before it stops
+    /// it, one after it finds it out, for as long as nobody knows what came of it, also when it is asked for twice.
+    #[test]
+    fn a_merge_is_out_until_it_is_known_what_came_of_it() {
+        let gh = fake_gh("sets-out");
+        let file = gh.with_file_name("prs.json");
+        let pr = |n: u64| Pr { repo: "o/app".into(), number: n, state: "open".into(), ..Default::default() };
+        std::fs::write(&file, json!({ "prs": [pr(1), pr(2), pr(3)] }).to_string()).unwrap();
+        let prs = Prs::at(file, gh);
+        let k = |n: u64| format!("o/app#{n}");
+        prs.stop_merging(&[k(2)]);
+        prs.hold_merging(&[k(3)], 5);
+        assert_eq!([2, 3, 4].map(|n| prs.sets_out(&k(n)).err()), [Some("you stopped the merging".into()), prs.get(&k(3)).unwrap().held_line(), Some("it went from the store".into())]);
+        let (one, two) = (prs.sets_out(&k(1)).unwrap(), prs.clone().sets_out(&k(1)).unwrap());
+        prs.hold_merging(&[k(1)], 5);
+        assert!(prs.is_out(&k(1)) && ![2, 3, 4].iter().any(|n| prs.is_out(&k(*n))) && prs.sets_out(&k(1)).is_err());
+        drop(one);
+        assert!(prs.is_out(&k(1)), "the other one is");
+        drop(two);
+        assert!(!prs.is_out(&k(1)));
     }
 
     /// A stop is the time of its first press, only for what can still be merged; and a PR the store

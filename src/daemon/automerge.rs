@@ -263,13 +263,16 @@ impl AutoMerger {
         let pr = self.last_look(pr, &sha)?;
         // Judged against its base as it was a moment ago: as it is now, or not at all. The last
         // question before the merge (GitHub pins a merge to the head, never to the base); what was
-        // told meanwhile comes after it.
+        // told meanwhile comes after it. (`out`: to the end, when it is known what came of it.)
+        let out = std::cell::RefCell::new(None);
         let last = || {
             let tip = crate::prs::fetch_tip(self.prs.gh(), &pr.repo, &pr.base).map_err(|e| format!("GitHub couldn't say how its base stands now: {e:#}"))?;
             if self.prs.get(&k).and_then(|p| p.impact).is_none_or(|i| i.base != tip) {
                 return Err(format!("{} has a new commit ({tip}) since it was looked at", pr.base));
             }
-            self.still(&k, &sha)
+            self.still(&k, &sha)?;
+            *out.borrow_mut() = Some(self.prs.sets_out(&k)?);
+            Ok(())
         };
         match crate::prs::merge_own(self.prs.gh(), &pr.repo, pr.number, &sha, &pr.base, &last) {
             Ok(_) => {
@@ -1884,11 +1887,12 @@ mod tests {
     const HELD: &str = "you put its merge on hold, so it waits for your press";
 
     /// "Not now" on its merge card is a word to the tower's own merges too. The PR was the user's as its checks failed.
-    /// They pass, it gets a commit, its reviewer agrees, the tower starts anew: it stays theirs, until they let it go or
-    /// press. Not when the card is back from hold by itself.
+    /// They pass, it gets a commit, its reviewer agrees, the tower starts anew: it stays theirs. So it does once the
+    /// card waits for them again, whoever let it go and whatever brought it back: only their press merges it.
     #[test]
     fn a_pr_whose_merge_is_on_hold_isnt_merged_by_itself() {
-        for (n, (end, held)) in [("none", false), ("let go", true), ("press", true), ("by itself", true)].into_iter().enumerate() {
+        let ends = ["none", "back to waiting", "on the phone", "in a shell", "a tower, on their word", "a tower by itself", "updated", "posted"];
+        for (n, end) in ends.into_iter().enumerate() {
             let gh = fake_gh(&format!("auto-held-{n}"));
             let k = "o/app#61".to_string();
             serve(&gh, 61, "dev", &["src/Cart.tsx"], "s1");
@@ -1897,14 +1901,14 @@ mod tests {
             let prs = found(&gh, 61, &ui(), true);
             let (cards, _, m) = with_cards(&gh, &prs);
             let id = cards.merge_card();
-            if held {
+            if end != "none" {
                 cards.hold_with(&id, "not before Jo has seen it", false, "mac").unwrap();
             }
             // What made it theirs goes.
             checks("SUCCESS");
             prs.poll(&k);
             pass_all(&prs, &k);
-            if !held {
+            if end == "none" {
                 assert_eq!(m.tick(), [k], "nothing held it");
                 continue;
             }
@@ -1913,44 +1917,123 @@ mod tests {
             };
             stays(&prs, &m, "green");
             // (Its checks changed, which brings the card back, as ever: on hold once more.)
-            let _ = cards.hold_with(&id, "not before Jo has seen it", false, "mac");
+            let hold = |cards: &super::super::decisions::Decisions| assert!(!cards.hold_with(&id, "not before Jo has seen it", false, "mac").unwrap()["hold"].is_null());
+            hold(&cards);
             serve(&gh, 61, "dev", &["src/Cart.tsx"], "s2");
             prs.poll(&k);
             prs.set_review(&k, Some(crate::reviews::Brief { status: "agreed".into(), sha: "s2".into(), base: base_of(&prs, 61), ..Default::default() }));
             pass_all(&prs, &k);
             assert_eq!(prs.get(&k).unwrap().head_sha, "s2");
             stays(&prs, &m, "a push, and agreed");
+            hold(&cards);
+            let again = || {
+                let prs = Prs::at(gh.with_file_name("prs-61.json"), gh.clone());
+                let (cards, merges, m) = with_cards(&gh, &prs);
+                (prs, cards, merges, m)
+            };
             drop((prs, cards, m));
-            let prs = Prs::at(gh.with_file_name("prs-61.json"), gh.clone());
-            let (cards, merges, m) = with_cards(&gh, &prs);
-            assert_eq!(cards.merge_card(), id);
+            let (prs, cards, _, m) = again();
+            assert!(cards.get(&id).unwrap().held());
             stays(&prs, &m, "started anew");
             match end {
-                "let go" => {
-                    let _ = cards.hold_with(&id, "", false, "mac");
-                    cards.hold_with(&id, "", true, "mac").unwrap();
-                    assert_eq!(m.tick(), [k], "all is as it was before the hold");
+                "back to waiting" => drop(cards.hold_with(&id, "", true, "mac").unwrap()),
+                "on the phone" => drop(cards.hold_with(&id, "Jo has seen it", true, "phone:p1").unwrap()),
+                "in a shell" => drop(cards.hold_with(&id, "Jo has seen it", true, "cli").unwrap()),
+                "a tower, on their word" => drop(cards.hold_with(&id, "", true, "tower-shop").unwrap()),
+                "a tower by itself" => drop(cards.hold_with(&id, "Jo has seen it", true, "tower-shop").unwrap()),
+                "updated" => {
+                    checks("NEUTRAL");
+                    github_says_of(&gh, 61, |v| v["statusCheckRollup"].as_array_mut().unwrap().push(json!({"__typename":"CheckRun","name":"lint","status":"COMPLETED","conclusion":"FAILURE"})));
+                    prs.poll(&k);
+                    github_says_of(&gh, 61, |v| drop(v["statusCheckRollup"].as_array_mut().unwrap().pop()));
+                    prs.poll(&k);
                 }
-                "press" => {
-                    let pr = prs.get(&k).unwrap();
-                    let shown = [(k.clone(), crate::merges::As { head: pr.head_sha.clone(), base: pr.base.clone() })].into();
-                    merges.request("start", "", &id, &super::super::merges::Press { prs: std::slice::from_ref(&k), shown: &shown, now: vec![k.clone()] }, "mac").unwrap();
-                    assert!(!cards.holds_merge(&k) && prs.get(&k).unwrap().held_ms.is_none());
-                    let t = std::time::Instant::now();
-                    while !calls(&gh).contains("pr merge") {
-                        assert!(t.elapsed().as_secs() < 20, "{}", calls(&gh));
-                        std::thread::sleep(std::time::Duration::from_millis(20));
-                    }
-                }
-                _ => {
-                    let _ = cards.hold_with(&id, "", false, "mac");
-                    cards.hold_with(&id, "Jo has seen it", true, "tower-shop").unwrap();
-                    assert!(!cards.holds_merge(&k));
-                    stays(&prs, &m, "back by itself");
-                    assert!(!calls(&gh).contains("pr merge"), "{}", calls(&gh));
-                }
+                _ => cards.posted(Some("shop"), "t7", "web", "PR #61 has all that Jo asked for."),
+            }
+            let waits = |cards: &super::super::decisions::Decisions, what: &str| {
+                assert!(!cards.holds_merge(&k) && !cards.get(&cards.merge_card()).unwrap().held(), "{end}: in front of them, {what}");
+            };
+            waits(&cards, "at once");
+            stays(&prs, &m, "it waits for them");
+            drop((prs, cards, m));
+            let (prs, cards, merges, m) = again();
+            waits(&cards, "started anew");
+            stays(&prs, &m, "it waits for them, started anew");
+            assert!(!calls(&gh).contains("pr merge"), "{end}: {}", calls(&gh));
+            // Their press.
+            let pr = prs.get(&k).unwrap();
+            let shown = [(k.clone(), crate::merges::As { head: pr.head_sha.clone(), base: pr.base.clone() })].into();
+            merges.request("start", "", &cards.merge_card(), &super::super::merges::Press { prs: std::slice::from_ref(&k), shown: &shown, now: vec![k.clone()] }, "mac").unwrap();
+            assert!(prs.get(&k).unwrap().held_ms.is_none());
+            let t = std::time::Instant::now();
+            while !calls(&gh).contains("pr merge") {
+                assert!(t.elapsed().as_secs() < 20, "{end}: {}", calls(&gh));
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
         }
+    }
+
+    /// The card a PR was on goes as the tower takes it over: its id.
+    fn card_that_went(prs: &Prs, cards: &super::super::decisions::Decisions) -> String {
+        cards.sync_prs(&prs.list());
+        let id = cards.merge_card();
+        super::super::sync_merges_as(cards, prs, true);
+        assert!(cards.open_merges().is_empty(), "the tower merges it");
+        id
+    }
+
+    /// The tower takes a PR over, so its card goes, and a moment later the user puts that card on hold: that word counts
+    /// whenever it comes. Up to the last question nothing is merged, and the card is back, on hold. With the merge out,
+    /// the answer says that it came too late, and it stays on hold when GitHub refuses it.
+    #[test]
+    fn rg_a_hold_on_a_card_that_went_counts_at_any_moment() {
+        const JO: &str = "not before Jo has seen it";
+        for refused in [false, true] {
+            let last = std::cell::RefCell::new(None);
+            let hold = |prs: &Prs, gh: &std::path::Path| {
+                let (cards, _, m) = with_cards(gh, prs);
+                let id = card_that_went(prs, &cards);
+                let v = cards.hold_with(&id, JO, false, "mac").unwrap();
+                assert_eq!((v["id"].as_str(), v["hold"]["reason"].as_str()), (Some(id.as_str()), Some(JO)));
+                if refused {
+                    github_says(gh, |v| v["headRefOid"] = json!("h2"));
+                }
+                *last.borrow_mut() = Some((cards, m, id, v["says"].as_str().unwrap_or_default().to_string()));
+            };
+            at_every_question(&format!("rg-gone-{refused}"), hold, |at, too_late, merged, prs, gh| {
+                let (cards, m, id, says) = last.borrow_mut().take().unwrap();
+                let pr = prs.get("o/app#12").unwrap();
+                let card = cards.get(&id).unwrap();
+                if !too_late {
+                    assert_eq!(says, "Its card was gone already. It is back, on hold: only your press merges PR #12.", "{at}");
+                    assert!(merged.is_empty() && !calls(gh).contains("pr merge"), "{at}");
+                    // (What GitHub refuses it for is a new commit, and that brings a card back, as ever.)
+                    assert!(card.held() || refused && card.back.as_ref().is_some_and(|b| b.why == "PR #12 has new commits"), "{at}: {:?}", card.back);
+                } else {
+                    assert!(says.starts_with("GitHub is merging PR #12 at this moment: the hold came too late for that."), "{at}: {says}");
+                    assert_eq!(merged.is_empty(), refused && at.contains(": pr merge"), "{at}");
+                }
+                if merged.is_empty() {
+                    assert!(pr.open() && pr.held_ms.is_some() && card.closed_ms.is_none(), "{at}");
+                    assert_eq!((m.tick(), prscore::auto_path(&prs.get("o/app#12").unwrap(), true)), (vec![], Path::Yours(HELD.into())), "{at}");
+                } else {
+                    assert_eq!((card.answer.as_str(), card.held()), ("PR #12 was on its way in already when it was put on hold", true), "{at}");
+                }
+                assert!(!prs.is_out("o/app#12"), "{at}");
+            });
+        }
+    }
+
+    /// The same, once it is merged: there is nothing to hold, and the answer says who merged it.
+    #[test]
+    fn a_hold_on_a_card_whose_pr_is_merged_says_so() {
+        let (gh, prs) = low_risk("auto-gone-merged");
+        let (cards, _, m) = with_cards(&gh, &prs);
+        let id = card_that_went(&prs, &cards);
+        assert_eq!(m.tick(), ["o/app#12"]);
+        let e = cards.hold_with(&id, "not before Jo has seen it", false, "mac").unwrap_err();
+        assert_eq!(e.to_string(), "Not put on hold: the tower merged PR #12 already.");
+        assert!(cards.open_merges().is_empty() && prs.get("o/app#12").unwrap().held_ms.is_none());
     }
 
     /// The last moment there is: the hold comes while GitHub answers the merge's own look. It is seen in the user's
