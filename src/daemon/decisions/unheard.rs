@@ -6,14 +6,17 @@
 //!
 //! - Words typed on a card whose card is over before they were read, or by
 //!   the time they were to go in: the user has them back, whole
-//!   (`words_back`), and the record has a line. One they dismissed
-//!   themselves says nothing.
+//!   (`words_back`). One they dismissed themselves says nothing.
 //! - An answer for more than one session that one of them didn't get: a note
 //!   says which (`missed`). Not for a question set: a session that wasn't
 //!   answered has its own card still.
 //! - An answer to a card that names no session that is still there: the tower
 //!   that raised it hears (`reached_nobody`), and the user only when no tower
 //!   can take it.
+//!
+//! Each note has a line in the record too, under what wasn't sent: a note is
+//! an alert, and the Mac's Record leaves those out beside a card of the same
+//! session.
 //!
 //! They are the user's own words, so a muted space or a card on hold keeps
 //! none of this back. A space in focus holds it for later, like all news.
@@ -35,6 +38,9 @@ pub(super) struct Unheard {
     /// close before `Decisions::on_back` is set.
     waits: Arc<Mutex<Vec<(Decision, String)>>>,
     tower: Arc<OnceLock<Hands>>,
+    /// What the record would have (tests never write the history).
+    #[cfg(test)]
+    written: Arc<Mutex<Vec<crate::history::Entry>>>,
 }
 
 /// The words nobody read on cards that closed just now, with their cards.
@@ -47,10 +53,14 @@ fn title(d: &Decision) -> String {
     crate::gist::cut_at_word(d.title.trim(), 160)
 }
 
+/// The record's line about what wasn't sent of the card `d`.
+fn not_sent(d: &Decision, text: &str) -> crate::history::Entry {
+    crate::history::Entry { kind: "queue".into(), status: Some("not-sent".into()), source: None, why: None, text: format!("Not sent: {text}"), ..entry_of(d) }
+}
+
 /// The record's line for what the user wrote on `d` and nobody got.
-pub(super) fn entry(d: &Decision, words: &str, why: &str) -> crate::history::Entry {
-    let text = format!("Not sent: what you wrote on \"{}\" didn't go in, {why}: \"{}\"", title(d), words.trim());
-    crate::history::Entry { kind: "queue".into(), status: Some("not-sent".into()), source: None, why: None, text, ..entry_of(d) }
+fn entry(d: &Decision, words: &str, why: &str) -> crate::history::Entry {
+    not_sent(d, &format!("what you wrote on \"{}\" didn't go in, {why}: \"{}\"", title(d), words.trim()))
 }
 
 impl Decisions {
@@ -58,11 +68,7 @@ impl Decisions {
     /// have them back, whole, and the record has a line.
     pub(in crate::daemon) fn words_back(&self, d: &Decision, words: &str, why: &str) {
         eprintln!("[decisions] {}: what the user wrote on it went nowhere: {why}", d.id);
-        // (Tests never write the history.)
-        if !cfg!(test) {
-            let entry = entry(d, words, why);
-            crate::history::later(move || crate::history::append(entry));
-        }
+        self.write_down(entry(d, words, why));
         self.tell_anyway(d, format!("What you wrote on \"{}\" didn't go in: {why}.\n\nYou wrote: \"{}\"", title(d), words.trim()));
     }
 
@@ -81,8 +87,13 @@ impl Decisions {
     pub(super) fn missed(&self, d: &Decision, said: &str, got: &[String], not: &[(String, String)]) {
         let name = |address: &String| d.sessions.iter().find(|w| w.address == *address).map(|w| w.name.trim()).filter(|n| !n.is_empty()).unwrap_or(address).to_string();
         let got: Vec<String> = got.iter().map(name).collect();
+        let first = not.first().map(|(a, _)| a.clone());
         let not: Vec<String> = not.iter().map(|(a, why)| format!("{} ({})", name(a), why.trim().trim_end_matches('.'))).collect();
-        self.tell_anyway(d, format!("Your answer to \"{}\" reached {}, but not {}.\n\nYour answer: \"{}\"", title(d), got.join(" and "), not.join(" and "), said.trim()));
+        let what = format!("answer to \"{}\" reached {}, but not {}", title(d), got.join(" and "), not.join(" and "));
+        // (Its line is with the session that didn't get it.)
+        let its = first.as_ref().and_then(|a| d.sessions.iter().find(|w| w.address == *a)).map(|w| w.name.clone()).filter(|n| !n.is_empty());
+        self.write_down(crate::history::Entry { session: first, name: its, ..not_sent(d, &format!("your {what}: \"{}\"", said.trim())) });
+        self.tell_anyway(d, format!("Your {what}.\n\nYour answer: \"{}\"", said.trim()));
     }
 
     /// No session is there for the answer `said` to `d`: the tower that raised
@@ -98,6 +109,7 @@ impl Decisions {
             );
             if let Err(e) = hand(&d, &note) {
                 eprintln!("[decisions] {}: its answer reached nobody, and no tower either: {e:#}", d.id);
+                me.write_down(not_sent(&d, &format!("your answer to \"{}\" reached nobody, its session is gone and no tower could take it: \"{said}\"", title(&d))));
                 me.tell_anyway(&d, format!("Your answer to \"{}\" reached nobody: its session is gone, and no tower could take it.\n\nYour answer: \"{said}\"", title(&d)));
             }
         });
@@ -106,6 +118,22 @@ impl Decisions {
     /// Who hears of an answer no session is there for (the daemon's).
     pub fn on_nobody(&self, hand: impl Fn(&Decision, &str) -> Result<()> + Send + Sync + 'static) {
         let _ = self.unheard.tower.set(Box::new(hand));
+    }
+
+    /// `entry` into the record.
+    fn write_down(&self, entry: crate::history::Entry) {
+        #[cfg(test)]
+        lock(&self.unheard.written).push(entry);
+        #[cfg(not(test))]
+        crate::history::later(move || crate::history::append(entry));
+    }
+
+    /// The lines `write_down` had, as (session, text).
+    #[cfg(test)]
+    pub(in crate::daemon) fn written(&self) -> Vec<(String, String)> {
+        let all = lock(&self.unheard.written).clone();
+        assert!(all.iter().all(|e| e.kind == "queue" && e.status.as_deref() == Some("not-sent") && e.record));
+        all.into_iter().map(|e| (e.session.unwrap_or_default(), e.text)).collect()
     }
 
     /// Says `line` about `d` in any case, now or as soon as somebody can.

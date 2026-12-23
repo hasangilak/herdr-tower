@@ -334,7 +334,7 @@ both. Put on hold meanwhile, an answer isn't carried out: the card says so, and 
 said aloud;
 a question is still asked. Words that were being read when the tower stopped
 count as a question. When the card is over by itself before they were read, the
-user has them back, whole ([answer-endings.md](answer-endings.md) has every way
+user has them back in a note ([answer-endings.md](answer-endings.md) has every way
 an answer can end, and who hears of it).
 On a card with several questions the whole card stays open, and its other
 answers are given again.

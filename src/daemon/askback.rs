@@ -1044,6 +1044,9 @@ pub(crate) mod tests {
             let said = log(&r.said);
             let wants = "Your answer to \"Shall both go on?\" reached shop app, but not shop api (no such session).\n\nYour answer: \"Go on.\"";
             assert_eq!(said, if note { vec![wants.to_string()] } else { vec![] });
+            // The record has it with the session that didn't get it.
+            let line = "Not sent: your answer to \"Shall both go on?\" reached shop app, but not shop api (no such session): \"Go on.\"";
+            assert_eq!(r.d.written(), if note { vec![("t-gone".to_string(), line.to_string())] } else { vec![] });
             assert_eq!(r.state(&id), State::Answered);
         }
     }
@@ -1060,6 +1063,8 @@ pub(crate) mod tests {
         r.decide(&id, json!({ "other": "rename the button", "by": "mac" })).unwrap();
         let said = log(&r.said);
         assert!(said.len() == 1 && said[0].contains("but not") && said[0].contains("no such session") && said[0].ends_with("Your answer: \"rename the button\""), "{said:?}");
+        let line = r.d.written();
+        assert!(line.len() == 1 && line[0].0 == "t-gone" && line[0].1.starts_with("Not sent: your answer to ") && line[0].1.ends_with(": \"rename the button\""), "{line:?}");
         assert_eq!((r.d.get(&id).unwrap().notes[0].to.clone(), r.state(&id)), (vec!["t5".to_string()], State::Open));
     }
 
@@ -1075,6 +1080,7 @@ pub(crate) mod tests {
         r.says.send(Ok(true)).unwrap();
         until(|| Arc::strong_count(&r.reads) == 1);
         assert!(matches!(&log(&r.said)[..], [one] if one.contains(WORDS)) && log(&r.sent).is_empty(), "{:?}", log(&r.said));
+        assert!(matches!(&r.d.written()[..], [(to, line)] if to == "t5" && line.starts_with("Not sent: what you wrote on ") && line.contains(WORDS)), "{:?}", r.d.written());
     }
 
     /// Their own words come back in a muted space too, and of a card on hold.
@@ -1117,6 +1123,9 @@ pub(crate) mod tests {
             thread::sleep(Duration::from_millis(30));
             let said = log(&r.said);
             assert!(if reached { said.is_empty() } else { said.len() == 1 && said[0].contains("reached nobody") && said[0].contains("Go on.") }, "{said:?}");
+            let line: Vec<String> = r.d.written().into_iter().map(|(_, l)| l).collect();
+            let wants = "Not sent: your answer to \"Shall the boats go first?\" reached nobody, its session is gone and no tower could take it: \"Go on.\"";
+            assert_eq!(line, if reached { vec![] } else { vec![wants.to_string()] });
         }
     }
 }
