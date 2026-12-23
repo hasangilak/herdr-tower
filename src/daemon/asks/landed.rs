@@ -584,14 +584,9 @@ impl Asks {
                 return;
             }
             let last = from.elapsed() >= self.arrivals.late;
-            let how = if !self.asks_still(g) {
-                None
-            } else if last {
-                self.there_late(g)
-            } else {
-                (self.is_there(g) == Ok(Some(true))).then_some(In::There)
-            };
-            if let Some(how) = how {
+            let how = if last { self.there_late(g) } else { (self.is_there(g) == Ok(Some(true))).then_some(In::There) };
+            // (Asked after the look: the session may have asked the same again meanwhile.)
+            if let Some(how) = how.filter(|_| self.asks_still(g)) {
                 self.came_late(g, how);
                 return;
             }
@@ -1171,17 +1166,32 @@ mod tests {
     /// looked for: that is a question of its own, and stays open.
     #[test]
     fn an_answer_that_comes_late_leaves_the_same_question_asked_again_open() {
-        let there = says(&[Some(false)]);
-        let mut s = shed(&there);
-        s.a.arrivals.late = Duration::from_millis(300);
-        let (q, card) = s.asked("tw-land51");
-        s.answer(&q, YES).unwrap();
-        until(|| s.back(&q, &card));
-        s.a.inner.lock().unwrap().sets[0].at_ms = crate::history::now_ms() + 1;
-        *there.lock().unwrap() = vec![Some(true)];
-        nap(400);
-        assert!(s.back(&q, &card));
-        assert_eq!((s.requests.lock().unwrap().len(), s.wrote("reached it late")), (0, 0));
+        // (`during`: just while a look finds the first one.)
+        for during in [false, true] {
+            let there = says(&[Some(false)]);
+            let mut s = shed(&there);
+            s.a.arrivals.late = Duration::from_millis(300);
+            let (a, first) = (s.a.clone(), there.clone());
+            let again = move || a.inner.lock().unwrap().sets[0].at_ms = crate::history::now_ms() + 1;
+            let asks = again.clone();
+            s.a.arrivals.there = Arc::new(move |_: &str, _: &str, _: &[Place]| {
+                let said = first.lock().unwrap()[0];
+                if during && said == Some(true) {
+                    asks();
+                }
+                Ok(said)
+            });
+            let (q, card) = s.asked(&format!("tw-land51{during}"));
+            s.answer(&q, YES).unwrap();
+            until(|| s.back(&q, &card));
+            if !during {
+                again();
+            }
+            *there.lock().unwrap() = vec![Some(true)];
+            nap(400);
+            assert!(s.back(&q, &card), "during {during}");
+            assert_eq!((s.requests.lock().unwrap().len(), s.wrote("reached it late")), (0, 0), "during {during}");
+        }
     }
 
     /// What is looked for is what was typed, behind where its transcript
@@ -1337,15 +1347,11 @@ mod tests {
     #[test]
     fn another_answer_that_waits_can_be_undone() {
         let there = says(&[Some(false)]);
-        let mut s = shed(&there);
-        s.a.arrivals.read = Duration::from_millis(50);
-        let (q, card) = s.asked("tw-land130");
-        s.answer(&q, YES).unwrap();
-        until(|| s.back(&q, &card));
+        let (mut s, q, card) = back_for_long(&there, "tw-land130");
         *there.lock().unwrap() = vec![Some(true)];
         assert!(s.answer(&q, NO).unwrap_err().to_string().starts_with("Not sent: your first answer reached boats after all"));
         assert!(s.a.waits_for_another(&q.id));
-        nap(100);
+        nap(450);
         s.a.status_of = Arc::new(|_: &str| SessionStatus::Working);
         let carry = crate::daemon::decisions::Carry {
             asks: &s.a,
