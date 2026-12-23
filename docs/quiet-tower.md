@@ -940,8 +940,9 @@ card, means the card is still the user's but not now. Holding it
   are held as a merge card's own are (`Decision::merges_meant`,
   `Hold::merges`).
   - The one it names, when each word of the question is about the merge of just
-    that one ("Is PR #61 ready to be merged?"; `asks_just_that_merge`). Any
-    other word may mean another one ("… and the docs", "… first?"), and so may
+    that one ("Is PR #61 ready to be merged?"; `asks_just_that_merge`). Its
+    title, word for word, and its repo's name are its own too. Any other word
+    may mean another one ("… and the docs", "… first?"), and so may
     an answer. Then, as with a question that names none, every open PR of its
     session waits, and those it or an answer names, whosever they are; its
     session has none, and it names none of its space: every open one of its

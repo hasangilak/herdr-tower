@@ -2429,8 +2429,9 @@ fn named_prs(text: &str) -> (Vec<String>, Vec<u64>) {
 }
 
 /// `text` asks for the merge of `pr` and can mean no other: each word of it is one that such a sentence is made of, in
-/// its place. So "Merge #61 and the docs?", "… with its follow-up?" and "… first?" aren't sure. (Not by the words that
-/// mean others: no list of those is ever whole.) `more`: words that are fine there too.
+/// its place, or its own title or repo ("Merge #61 (the cart's total) into dev?"). So "Merge #61 and the docs?", "… with
+/// its follow-up?" and "… first?" aren't sure. (Not by the words that mean others: no list of those is ever whole.)
+/// `more`: words that are fine there too.
 fn asks_just_that_merge(text: &str, pr: &Pr, more: &[&str]) -> bool {
     const WORDS: &[&str] = &[
         "merge", "merging", "mergen", "squash", "rebase", "land", "ship", "approve", "go", "please", "now", "today", "just", "only", "the", "i", "we", "you", "me",
@@ -2447,7 +2448,8 @@ fn asks_just_that_merge(text: &str, pr: &Pr, more: &[&str]) -> bool {
     for (said, plain) in [("gh pr merge", "merge"), ("--delete-branch", ""), ("go ahead and merge", "merge"), ("squash and merge", "merge"), ("rebase and merge", "merge"), ("approve and merge", "merge"), ("is it ok to", ""), ("is it okay to", "")] {
         low = low.replace(said, plain);
     }
-    let words: Vec<&str> = low.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let (title, whole) = (pr.title.to_lowercase(), low);
+    let words = without_its_names(in_words(&whole), &title, &repo);
     let base = pr.base.to_lowercase();
     let base: Vec<&str> = base.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
     let number = |w: &str| w.parse() == Ok(pr.number);
@@ -2479,6 +2481,32 @@ fn asks_just_that_merge(text: &str, pr: &Pr, more: &[&str]) -> bool {
         i += 1;
     }
     true
+}
+
+fn in_words(low: &str) -> Vec<&str> {
+    low.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect()
+}
+
+/// `words` without what is another name of a PR in them: its title, whole or after its "feat(cart): ", and its repo, each
+/// with the "of" or "in" before it. Only word for word, and all of it: a part of a title may be another PR's.
+fn without_its_names<'a>(words: Vec<&'a str>, title: &str, repo: &str) -> Vec<&'a str> {
+    let after = title.split_once(": ").filter(|(kind, _)| kind.split_whitespace().count() <= 2).map_or("", |(_, t)| t);
+    let names = [title, after, repo, repo.rsplit('/').next().unwrap_or("")].map(in_words);
+    let mut out: Vec<&str> = vec![];
+    let mut i = 0;
+    while i < words.len() {
+        match names.iter().filter(|n| !n.is_empty() && words[i..].starts_with(n)).map(Vec::len).max() {
+            Some(n) => {
+                out.pop_if(|w| ["of", "in", "from", "for", "on"].contains(w));
+                i += n;
+            }
+            None => {
+                out.push(words[i]);
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 /// `text`, an answer to what asks for the merge of `pr`, is about no other: it names none, and each word of a yes, or
@@ -8596,6 +8624,53 @@ mod tests {
             b.look_up_held(prs);
             assert_eq!((b.open[0].holds(&prs[prs.len() - 1]), b.open[0].held_keys().is_empty()), (false, !held));
         }
+    }
+
+    /// A question often has the PR's own title in it, or its repo's name: that means no other. A part of the title, or
+    /// what else is said beside it, may.
+    #[test]
+    fn a_question_with_the_prs_own_title_is_sure_of_it() {
+        let pr = |n: u64, title: &str| Pr { repo: "acme/tea-shop".into(), number: n, title: title.into(), base: "dev".into(), state: "open".into(), session: "t7".into(), space: Some("Shop".into()), ..Default::default() };
+        let of = |title: &str, answer: &str, all: &[Pr]| {
+            let d = Decision {
+                kind: Kind::Raised,
+                title: title.into(),
+                options: vec![Opt { label: answer.into(), ..Default::default() }],
+                space: Some("Shop".into()),
+                sessions: vec![Who::new("t7", "web")],
+                ..Default::default()
+            };
+            d.merges_meant(all).iter().map(|p| p.number).collect::<Vec<_>>()
+        };
+        let all = [pr(61, "feat(cart): Show the cart's total"), pr(62, "The docs")];
+        for (title, answer, means) in [
+            ("Merge #61 (feat(cart): Show the cart's total) into dev?", "", vec![61]),
+            ("Merge PR #61: show the cart\u{2019}s total?", "", vec![61]),
+            ("Merge \"Show the cart's total\" (#61) now?", "", vec![61]),
+            ("May #61 of tea-shop go in?", "", vec![61]),
+            ("Merge acme/tea-shop #61?", "", vec![61]),
+            ("Merge #61 in tea-shop into dev?", "", vec![61]),
+            ("Merge #61?", "Yes, merge Show the cart's total", vec![61]),
+            ("Merge #62, the docs?", "", vec![62]),
+            // Beside it, or of it, something else.
+            ("Merge #61 (Show the cart's total) and the docs?", "", vec![61, 62]),
+            ("Merge #61 (Show the cart's total) first?", "", vec![61, 62]),
+            ("Merge #61, the total?", "", vec![61, 62]),
+            ("Merge #61, show the docs?", "", vec![61, 62]),
+            ("Merge #61 of tea-house?", "", vec![61, 62]),
+            ("Merge #61 and tea-shop?", "", vec![61, 62]),
+            ("Merge #61 of coffee-shop?", "", vec![61, 62]),
+            ("Merge dev into tea-shop #61?", "", vec![61, 62]),
+            ("Merge #62 (the docs) and the docs of the cart?", "", vec![62, 61]),
+            ("Merge #61?", "Yes, and Show the cart's total too", vec![61, 62]),
+        ] {
+            assert_eq!(of(title, answer, &all), means, "{title} | {answer}");
+        }
+        // Nothing is known of its title yet, or it says another by now.
+        for title in ["", "feat(cart): ", "Show the total"] {
+            assert_eq!(of("Merge #61 (Show the cart's total)?", "", &[pr(61, title), pr(62, "The docs")]), [61, 62], "{title}");
+        }
+        assert_eq!(of("Merge #61?", "", &[pr(61, ""), pr(62, "")]), [61]);
     }
 
     /// It is looked up again: a PR that comes later is held too, one that isn't known for a while stays, one that is
