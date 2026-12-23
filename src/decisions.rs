@@ -2298,7 +2298,10 @@ impl Book {
                 return true;
             }
             d.else_ms = None;
-            self.unread_back(id, "you gave another answer meanwhile, and that one isn't in either (its card is open again)");
+            // (Taken back by themselves, nothing is said: they are at the card. It gives them back when it is over by itself.)
+            if how == Reopened::Lost {
+                self.unread_back(id, "you gave another answer meanwhile, and that one isn't in either (its card is open again)");
+            }
         }
         true
     }

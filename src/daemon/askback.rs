@@ -1571,13 +1571,13 @@ pub(crate) mod tests {
     }
 
     /// An answer that seemed to be in isn't: what it took the place of is theirs again. At once
-    /// what was still being read, and what the card has when it is over by itself. Not when the
-    /// card is back for another answer, as the first is there.
+    /// what was still being read, and what the card has when it is over by itself. Taken back by
+    /// themselves, all of it only then. Not when the card is back for another answer, as the first is there.
     #[test]
     fn what_an_answer_took_the_place_of_is_back_when_that_is_not_in() {
         use crate::decisions::Reopened;
         const SHORT: &str = "yes, or not?";
-        for (how, back) in [(Reopened::Lost, 1), (Reopened::AsItWas, 1), (Reopened::Another, 0)] {
+        for (how, at_once, back) in [(Reopened::Lost, 1, 1), (Reopened::AsItWas, 0, 1), (Reopened::Another, 0, 0)] {
             for closed in [true, false] {
                 let r = rig();
                 let id = r.raise();
@@ -1592,11 +1592,29 @@ pub(crate) mod tests {
                 instead(&r.d, &id, &json!({ "choice": 0, "by": "mac" }), true, || Ok(drop(closed.then(|| r.d.answered(&id, "Yes"))))).unwrap();
                 assert_eq!((whole_in(&r, SHORT), whole_in(&r, WORDS)), (0, 0));
                 assert!(r.d.change(|b, now| b.answer_back(&id, &[Who::new("t5", "shop app")], "It isn't in.", now, how)));
-                assert_eq!((whole_in(&r, SHORT), whole_in(&r, WORDS)), (0, back), "closed {closed}: {:?}", log(&r.said));
+                assert_eq!((whole_in(&r, SHORT), whole_in(&r, WORDS)), (0, at_once), "closed {closed}: {:?}", log(&r.said));
                 r.d.change(|b, now| b.close(&id, State::Stopped, now));
                 assert_eq!((whole_in(&r, SHORT), whole_in(&r, WORDS)), (back, back), "closed {closed}, over: {:?}", log(&r.said));
             }
         }
+    }
+
+    /// They take back an answer that waits in the queue (Undo): nothing is told of what they typed
+    /// before it, until the card is over by itself.
+    #[test]
+    fn an_answer_they_take_back_themselves_brings_no_note() {
+        use crate::daemon::asks::Word;
+        let r = rig();
+        let id = r.raise();
+        r.said.lock().unwrap().clear();
+        r.decide(&id, json!({ "other": WORDS, "by": "mac" })).unwrap();
+        r.decide(&id, json!({ "choice": 0, "by": "mac" })).unwrap();
+        r.d.change(|b, _| b.note_via(&id, vec![crate::decisions::Via { session: "t5".into(), queue: Some(7), ..Default::default() }]));
+        let asks = crate::daemon::asks::tests::deciding(|| Level::Decisions).0;
+        r.d.take_back_with(&id, &Word::Tap, &asks, &|n| if n == 7 { Ok(()) } else { panic!("another one") }).unwrap();
+        assert_eq!((r.state(&id), whole_in(&r, WORDS)), (State::Open, 0), "{:?}", log(&r.said));
+        r.d.change(|b, now| b.close(&id, State::Stopped, now));
+        assert_eq!(whole_in(&r, WORDS), 1, "{:?}", log(&r.said));
     }
 
     /// Their first answer turns out lost while a second one is carried out. That one goes in: it has
