@@ -345,7 +345,7 @@ pub(super) fn merge_answers(lines: &[Line], acts: Vec<(String, bool, MergeAct)>)
             }
             MergeAct::Override(k) | MergeAct::Go(k, true) => {
                 let base = lines.iter().find(|l| l.key == k).map_or("", |l| l.pr.base.as_str());
-                Answer::new(merge_into(base), Press::Merge(MergeAct::Go(k, true))).pick(primary)
+                Answer::new(merge_into(base), Press::Merge(MergeAct::Go(k, true)))
             }
             MergeAct::Go(ref k, false) => {
                 let base = lines.iter().find(|l| l.key == *k).map_or(into.as_str(), |l| l.pr.base.as_str());
@@ -354,11 +354,20 @@ pub(super) fn merge_answers(lines: &[Line], acts: Vec<(String, bool, MergeAct)>)
             act => Answer::new(label, Press::Merge(act)).pick(primary),
         })
         .collect();
-    // Conflicts nobody works on: its session can.
+    // Conflicts or a failed check nobody works on: its session can. That comes before merging
+    // although a check fails, which stands below it and is never the one suggested.
+    let past = out.iter().position(|a| match &a.press {
+        Press::Merge(MergeAct::Go(_, true)) => true,
+        Press::Merge(MergeAct::Ask(k)) => primary_after_failure(lines, k),
+        _ => false,
+    });
+    let mut at = past.unwrap_or(out.len());
     for l in lines {
         if let Some(label) = super::prchip::resolve_label(&l.pr) {
             let label = if lines.len() > 1 { format!("{label} in #{}", l.pr.number) } else { label.to_string() };
-            out.push(Answer::new(label, Press::Resolve(l.pr.key())));
+            let pick = past.is_some() && crate::failed::real(&l.pr) && !out.iter().any(|a| a.pick);
+            out.insert(at, Answer::new(label, Press::Resolve(l.pr.key())).pick(pick));
+            at += 1;
         }
     }
     out
@@ -1060,7 +1069,7 @@ impl Panel {
                             .items_center()
                             .child(self.sends_words(mbtn(format!("send-{id}"), if merge { "Ask for it" } else { "Send" }, false, None), format!("send-{id}"), cx, move |this, cx| match &s2 {
                                 _ if !this.as_drawn(&d2.id, cx) => this.not_sent(&format!("send-{}", d2.id).into(), No::Changed, cx),
-                                Some((set, t)) => this.commit(set, *t, cx),
+                                Some((set, t)) => this.commit_words(set, *t, cx),
                                 None => this.answer_words(&d2.id, cx),
                             }))
                             .child(mbtn(format!("words-cancel-{id}"), "Cancel", false, None).on_click(cx.listener(move |this, _, _, cx| this.close_pr_words(&id2, cx))))
@@ -1259,6 +1268,7 @@ impl Panel {
         }
         let open = self.holds(open, cx);
         self.shown_open = open.as_ref().map(|d| d.id.clone());
+        self.shown_in = self.still.frame();
         self.shown_queue = queue.iter().filter(|d| d.yours()).map(|d| d.id.clone()).collect();
         let face = open.as_ref().map(|d| self.offer_of(d, cx));
         self.in_view.borrow_mut().clear();
@@ -1682,6 +1692,31 @@ mod tests {
         }
         let asked = offered(&[line(1, "main", "passing", Step::Confirm)], true);
         assert_eq!(asked.iter().map(|a| a.label.as_str()).collect::<Vec<_>>(), ["Yes, merge into main", "Cancel"]);
+    }
+
+    /// `line` whose check is read: it really failed.
+    fn broken(number: u64, step: Step) -> Line {
+        use crate::failed::{Came, Failed, tests::run};
+        let mut l = line(number, "dev", "failing", step);
+        l.pr.head_sha = "a1".into();
+        l.pr.failed = Some(Failed { sha: "a1".into(), runs: Some(vec![run("lint", Came::Failed, "Run lint")]), ..Default::default() });
+        l
+    }
+
+    #[test]
+    fn a_failed_check_is_repaired_first_and_merging_past_it_is_never_suggested() {
+        let all = |lines: &[Line]| offered(lines, false).iter().map(|a| (a.label.clone(), a.pick)).collect::<Vec<_>>();
+        let told = |of: &[(&str, bool)]| of.iter().map(|(l, p)| (l.to_string(), *p)).collect::<Vec<_>>();
+        assert_eq!(all(&[broken(1, Step::Idle)]), told(&[("Have it repaired", true), ("Merge into dev anyway…", false)]));
+        // Pressed: the repair stays where it is, and the merge is still not what is suggested.
+        assert_eq!(all(&[broken(1, Step::Confirm)]), told(&[("Have it repaired", true), ("Yes, merge into dev", false), ("Cancel", false)]));
+        assert_eq!(all(&[broken(1, Step::Override)]), told(&[("Have it repaired", true), ("Yes, merge into dev", false), ("Cancel", false)]));
+        // Two of them: each by its number, both before the merge.
+        assert_eq!(all(&[broken(1, Step::Idle), broken(2, Step::Idle)]), told(&[("Have it repaired in #1", true), ("Have it repaired in #2", false), ("Merge into dev anyway…", false)]));
+        // One that is ready comes first, and there is nothing to merge past.
+        assert_eq!(all(&[line(1, "dev", "passing", Step::Idle), broken(2, Step::Idle)]), told(&[("Merge #1 into dev", true), ("Have it repaired in #2", false)]));
+        // Not read yet, or it never ran: nothing to repair, and nothing is suggested.
+        assert_eq!(all(&[line(1, "dev", "failing", Step::Confirm)]), told(&[("Yes, merge into dev", false), ("Cancel", false)]));
     }
 
     #[test]

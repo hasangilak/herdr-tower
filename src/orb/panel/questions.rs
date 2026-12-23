@@ -484,9 +484,42 @@ impl Panel {
         if !matches!(card.choices[tab], Choice::Opts(_)) {
             card.choices[tab] = Choice::Other;
         }
-        self.asks.other = Some((id.to_string(), tab, field));
+        self.asks.other = Some((id.to_string(), tab, field.clone()));
+        self.words_count(cx);
+        cx.subscribe(&field, |this, field, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) && this.asks.other.as_ref().is_some_and(|(_, _, f)| *f == field) {
+                this.words_count(cx);
+            }
+        })
+        .detach();
         self.tower.update(cx, |t, _| t.deck.stays());
         cx.notify();
+    }
+
+    /// On a question that takes one answer, the words in its open field are that answer as soon as there are any, whatever was
+    /// chosen before. (Where several can be ticked they go with the ticks.) Whether there are.
+    fn words_count(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((id, tab, field)) = self.asks.other.clone() else { return false };
+        if field.read(cx).content().text().trim().is_empty() {
+            return false;
+        }
+        let ticks = self.open_sets(cx).iter().find(|s| s.id == id).and_then(|s| s.tabs.get(tab)).is_some_and(|t| t.multi);
+        if !ticks && self.asks.cards.get(&id).and_then(|c| c.choices.get(tab)).is_some_and(|c| *c != Choice::Other) {
+            self.choose(&id, tab, Choice::Other, cx);
+        }
+        true
+    }
+
+    /// Enter in the open field of question `t`, or the button by it: its words go out. With none typed nothing does, whatever was
+    /// chosen before.
+    pub(super) fn commit_words(&mut self, set: &QuestionSet, t: usize, cx: &mut Context<Self>) {
+        let one = set.tabs.get(t).is_some_and(|tab| !tab.multi);
+        // (As before, "Next" goes on to the next of several with nothing answered.)
+        if !self.words_count(cx) && one && (set.tabs.len() == 1 || !look::before()) {
+            self.asks.cards.entry(set.id.clone()).or_default().error = Some("Nothing is typed here yet.".into());
+            return cx.notify();
+        }
+        self.commit(set, t, cx);
     }
 
     /// Enter in a card's typed answer: what the card's own button does.
@@ -501,7 +534,7 @@ impl Panel {
         if let Some(set) = self.open_sets(cx).into_iter().find(|s| s.id == id) {
             let sending = self.asks.cards.get(id).is_some_and(|c| c.sending);
             if !sending && !matches!(set.status.as_str(), "answering" | "queued") {
-                self.commit(&set, tab, cx);
+                self.commit_words(&set, tab, cx);
             }
             return;
         }
@@ -1144,7 +1177,7 @@ impl Panel {
             row = row.child(
                 mbtn(format!("next-{id}"), label, n == 1, None)
                     .when(busy, |el| el.opacity(0.5))
-                    .when(!busy, |el| self.stands_for(takes, el, format!("next-{id}"), None, label, cx, move |this, cx| this.commit(&s, t, cx))),
+                    .when(!busy, |el| self.stands_for(takes, el, format!("next-{id}"), None, label, cx, move |this, cx| if typed { this.commit_words(&s, t, cx) } else { this.commit(&s, t, cx) })),
             );
         }
         Some(row.into_any_element())

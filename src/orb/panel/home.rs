@@ -768,10 +768,15 @@ impl Panel {
         cx.notify();
     }
 
+    /// The open card, when what is drawn now has it. (A view with no queue in it leaves `shown_open` as it was.)
+    pub(super) fn on_screen(&self) -> Option<&String> {
+        self.shown_open.as_ref().filter(|_| self.shown_in == self.still.frame())
+    }
+
     /// A number key on the open card (`n`: 0 for key 1). False when the
     /// card has no such answer: the key is typed as any other.
     pub(super) fn press_number(&mut self, n: usize, cx: &mut Context<Self>) -> bool {
-        let Some(id) = self.shown_open.clone() else { return false };
+        let Some(id) = self.on_screen().cloned() else { return false };
         let all = self.decisions(cx);
         let Some(d) = all.iter().find(|d| d.id == id && d.yours()) else { return false };
         let d = &self.as_shown(d, cx);
@@ -1166,6 +1171,7 @@ impl Panel {
         }
         let open = self.holds(open, cx);
         self.shown_open = open.as_ref().map(|d| d.id.clone());
+        self.shown_in = self.still.frame();
         self.shown_queue = queue.iter().filter(|d| d.yours()).map(|d| d.id.clone()).collect();
         // Since when it shows just these answers (see `settled`, `meant`).
         let now_face = open.as_ref().map(|d| self.offer_of(d, cx));

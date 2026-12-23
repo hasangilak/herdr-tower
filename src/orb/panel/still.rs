@@ -385,6 +385,11 @@ impl Still {
         self.0.borrow_mut().begin(Instant::now());
     }
 
+    /// Which drawing the one that shows is.
+    pub(super) fn frame(&self) -> u64 {
+        self.0.borrow().frame
+    }
+
     /// Another view shows: nobody aims at the answers of the one before.
     pub(super) fn elsewhere(&self) {
         let mut p = self.0.borrow_mut();
