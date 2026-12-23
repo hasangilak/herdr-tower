@@ -620,6 +620,24 @@ impl Decision {
         self.sessions.iter().any(|w| w.address == address) || self.asked_by.iter().any(|a| a == address)
     }
 
+    /// A turn's question kept from before an update: its answers send what
+    /// their labels say, as its set's do (`choices::labelled`).
+    fn labelled(&mut self) {
+        let one = |o: &Opt| match o.answers.as_array()?.as_slice() {
+            [a] => Some(crate::questions::Rec { label: o.label.clone(), why: o.why.clone(), choice: a["choice"].clone() }),
+            _ => None,
+        };
+        if self.kind != Kind::Question || !self.turn_end {
+            return;
+        }
+        let Some(had) = self.options.iter().map(one).collect::<Option<Vec<_>>>() else { return };
+        let now = crate::choices::labelled(had.clone());
+        if now != had {
+            let opt = |(i, r): (usize, crate::questions::Rec)| Opt { label: r.label, why: r.why, pick: i == 0, answers: json!([{ "tab": 0, "choice": r.choice }]), ..Default::default() };
+            self.options = now.into_iter().enumerate().map(opt).collect();
+        }
+    }
+
     /// Over as answered, but with no answer known: its session only went on.
     pub fn unanswered(&self) -> bool {
         self.state == State::Answered && self.answer.trim().is_empty()
@@ -1955,6 +1973,10 @@ pub struct Book {
     pub open: Vec<Decision>,
     /// The last ones that closed, newest last.
     pub closed: Vec<Decision>,
+    /// Only in its file: kept by a tower whose buttons send no more than their
+    /// card shows (an older one's file has none: `Decision::labelled`).
+    #[serde(skip_serializing)]
+    pub labels: bool,
     /// Waiting PRs that make no merge decision again, by their key: the user
     /// dismissed theirs, or their space was closed or archived. Forgotten
     /// once the PR no longer waits.
@@ -1976,7 +1998,7 @@ pub struct Book {
 impl Book {
     /// The book in `path`. A file that doesn't parse is kept aside and the book starts empty.
     pub fn load(path: &Path) -> Book {
-        match std::fs::read_to_string(path) {
+        let mut book: Book = match std::fs::read_to_string(path) {
             Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
                 let aside = path.with_extension(format!("bad-{}.json", crate::history::now_ms()));
                 let _ = std::fs::copy(path, &aside);
@@ -1984,7 +2006,11 @@ impl Book {
                 Book::default()
             }),
             Err(_) => Book::default(),
+        };
+        if !std::mem::take(&mut book.labels) {
+            book.open.iter_mut().chain(&mut book.closed).for_each(Decision::labelled);
         }
+        book
     }
 
     /// Written whole: a temporary file, then a rename.
@@ -1993,7 +2019,9 @@ impl Book {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        let mut kept = serde_json::to_value(self)?;
+        kept["labels"] = true.into();
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&kept)?)?;
         std::fs::rename(&tmp, path)?;
         Ok(())
     }
@@ -5283,6 +5311,31 @@ mod tests {
         let more = [prs[0].clone(), pr(90, "dev", "t1", "Shop", "passing")];
         assert_eq!(b.sync_merges(&more, 4 * MIN).fresh.len(), 1);
         assert_eq!(b.open[0].prs.iter().map(|p| p.number).collect::<Vec<_>>(), [90]);
+    }
+
+    /// A card of before an update that is over keeps its answers too, for when its session asks the same
+    /// again: they send their labels then. A dialog's and a raise's stay as they are, and so does all that
+    /// this tower kept itself.
+    #[test]
+    fn answers_kept_with_a_card_that_is_over_send_their_labels() {
+        let opt = |label: &str, choice: Value| Opt { label: label.into(), answers: json!([{ "tab": 0, "choice": choice }]), ..Default::default() };
+        let hidden = || vec![opt("Paint the gate", json!({ "other": "Paint the gate, then the fence." })), opt("Not yet", json!({ "other": "Not yet." }))];
+        let card = |options: Vec<Opt>| Decision { kind: Kind::Question, turn_end: true, options, ..Default::default() };
+        let raised = Decision { kind: Kind::Choice, turn_end: false, options: vec![Opt { label: "Paint".into(), text: "Paint it blue.".into(), ..Default::default() }], ..Default::default() };
+        let dialog = Decision { turn_end: false, ..card(vec![opt("Yes", json!(0)), opt("Paint the gate", json!({ "other": "Paint both." }))]) };
+        let path = std::env::temp_dir().join(format!("tower-decisions-labels-{}.json", std::process::id()));
+        let kept = vec![raised, dialog];
+        let book = Book { closed: [vec![card(hidden())], kept.clone()].concat(), ..Default::default() };
+        book.save(&path).unwrap();
+        assert_eq!(Book::load(&path), book, "its own file");
+        let mut older: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(older.as_object_mut().unwrap().remove("labels"), Some(json!(true)));
+        std::fs::write(&path, older.to_string()).unwrap();
+        let back = Book::load(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(back.closed[1..], kept);
+        let sends: Vec<(&str, &Value, bool)> = back.closed[0].options.iter().map(|o| (o.label.as_str(), &o.answers[0]["choice"]["other"], o.pick)).collect();
+        assert_eq!(sends, [("Paint the gate", &json!("Paint the gate"), true), ("Not yet", &json!("Not yet"), false)]);
     }
 
     #[test]

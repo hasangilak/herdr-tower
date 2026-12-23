@@ -14,6 +14,10 @@
 //!   model writes no other words for it, so none can hold a condition, a
 //!   further step or a "don't" that the user never saw. Not the reason
 //!   either: the windows and the phone may cut that, a label never.
+//!   The two of `generic` are the exception: each sends its label in a whole
+//!   sentence, always the same one.
+//! - A card kept from before that sends its labels too (`labelled`), also one
+//!   whose answers a tower wrote: nothing in it says who did.
 //! - **Else** `generic` ("Go ahead", "Not yet"): when none can be read, or
 //!   none are there in fifteen seconds. Never a card without a button.
 //! - Each is a recommendation of the set's one question (its reply is the
@@ -32,6 +36,20 @@ pub fn generic() -> Vec<Rec> {
         Rec { label: "Go ahead".into(), why: String::new(), choice: json!({ "other": "Go ahead with what you proposed." }) },
         Rec { label: "Not yet".into(), why: String::new(), choice: json!({ "other": "Not yet: hold off and wait for me." }) },
     ]
+}
+
+/// The answers of a card kept from before an update: whatever else one was to
+/// send that the card never showed, it sends its label now. A label that
+/// was cut doesn't say all it decides, so the generic ones stand there then.
+pub fn labelled(recs: Vec<Rec>) -> Vec<Rec> {
+    let more = |r: &Rec| r.choice["other"].as_str().is_some_and(|o| o != r.label);
+    if recs == generic() || !recs.iter().any(more) {
+        return recs;
+    }
+    if recs.iter().any(|r| more(r) && r.label.ends_with('…')) {
+        return generic();
+    }
+    recs.into_iter().map(|r| if more(&r) { Rec { choice: json!({ "other": r.label }), ..r } } else { r }).collect()
 }
 
 /// They are the generic ones.
