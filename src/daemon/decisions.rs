@@ -1559,6 +1559,16 @@ impl Decisions {
         });
     }
 
+    /// The user's answer to the question set `set` stopped on its way into the
+    /// dialog of `who` (`why`): its card, which is open still, says so.
+    pub fn stopped(&self, set: &str, who: &str, why: &str) {
+        self.change(|b, now| {
+            if let Some(id) = b.of_question(set).map(|d| d.id.clone()) {
+                b.say_on(&id, &format!("Your answer to {who} didn't go in ({})", why.trim().trim_end_matches('.')), now);
+            }
+        });
+    }
+
     /// The answer to the question set `set` was taken back: the decision it
     /// answered waits for the user again, and says so (`why`), asked anew
     /// since `anew` (`asks::Word::anew`). `open`: the question as it is open

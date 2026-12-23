@@ -129,7 +129,14 @@ Nobody says yes to it for the user. What becomes of it:
   only its own temporary files would have been deleted, they may stay: no
   card, but its space's tower gets a `[watch]` note, tells it to go on, and
   says so when it can't.
-- Still on the screen 20 seconds after its time: the user's.
+- Still on the screen 20 seconds after its time: the user's. So it is at once
+  when its countdown is gone and it still stands there: any key at the prompt
+  ends the countdown for good, and nothing takes the prompt back after that.
+
+The countdown is no part of what the prompt asks: ticking, gone, or only just
+begun, and on however many lines a narrow terminal draws it, it is the same
+prompt with the same id (`questions::steady`). An answer from a card ends it
+too, with the key that goes before every answer, and goes in all the same.
 
 ## The question set
 

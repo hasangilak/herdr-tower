@@ -1072,7 +1072,7 @@ fn a_card_whose_detail_ticks_on_takes_its_clicks(cx: &mut TestAppContext) {
         }
         for left in (30..34).rev() {
             let mut s = set("d1", "claude-permission", 1, false);
-            s["detail"] = json!(format!("Claude Code will automatically block this request in 1:{left}"));
+            s["detail"] = json!(format!("⚠ Claude Code will automatically block this request in 1:{left}"));
             let mut d = asked("d1", "permission");
             d["detail"] = s["detail"].clone();
             d["last_ms"] = json!(crate::history::now_ms());

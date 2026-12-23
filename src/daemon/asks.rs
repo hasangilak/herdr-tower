@@ -2386,6 +2386,8 @@ impl Asks {
             set.coming.get_or_insert_default().until_ms = self.clock.now() + self.waits.own_ms;
             before = self.answers_before(&set);
         }
+        // Its countdown is gone, and it stays: nothing takes it back any more.
+        let mut stands = false;
         let (new, note, closed) = {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             // Dismissed while the session still shows it: it stays away.
@@ -2448,6 +2450,7 @@ impl Asks {
                         }
                     }
                     card::sync(&mut set);
+                    stands = set.state == card::SetState::default() && questions::withdraws_ms(&set).is_none() && questions::passes(o).is_some();
                     i.sets[k] = set.clone();
                     false
                 }
@@ -2536,6 +2539,10 @@ impl Asks {
         if let Some(c) = &closed {
             eprintln!("[questions] {} closed: {:?}", c.id, c.state.phase);
             self.event("closed", None, &c.id);
+        }
+        if stands {
+            self.escalate(&set.id, withdrawn::STANDS);
+            return self.get(&set.id).unwrap_or(set);
         }
         // The user's with nothing to tap (a wait, a question after their own turn): its answers first.
         if new && set.coming.is_some() {
@@ -3909,6 +3916,10 @@ impl Asks {
                 eprintln!("[questions] stopped answering {} on {address}: {stop}", now.id);
                 if tracked && let Err(e) = self.transition(&now.id, &Ev::Stopped { error: stop.to_string() }) {
                     eprintln!("[questions] {}: {e}", now.id);
+                }
+                // Its card says so too: who pressed there hears it once, and not at all when they are gone by then.
+                if tracked && !auto && let Some(d) = self.decisions.get() {
+                    d.stopped(&now.id, if now.name.is_empty() { &address } else { &now.name }, &stop.message);
                 }
                 bail!("stopped at {}", stop)
             }
@@ -10597,6 +10608,35 @@ pub(super) mod tests {
             assert_eq!((a.list().len(), open_decisions(&a)), (1, 1), "{how}");
             assert_eq!(user.lock().unwrap().len(), usize::from(how != "the user is in it"), "{how}");
         }
+    }
+
+    /// The user's answer stops on its way in: the card stays, and says so and why wherever it is looked at, also once
+    /// its dialog was read again.
+    #[test]
+    fn a_card_says_why_its_answer_stopped() {
+        let (mut a, d, _, _) = recording(None);
+        let mut set = perm(PERM);
+        set.session = "tw-h4".into();
+        set.detail.push_str("\n⚠ Claude Code will automatically block this request in 1:41, to avoid holding up an unattended session");
+        // (Its countdown is gone by now, as after every key there.)
+        let shows = QuestionSet { detail: questions::steady(&set.detail), ..set.clone() };
+        a.looks = Arc::new(move |_: &str| Shown::Dialog(Box::new(shows.clone())));
+        a.upsert(set.clone());
+        escalate_perm(&a, &set);
+        let card = d.for_question(&set.id)[0].clone();
+        assert!(d.get(&card).unwrap().again.is_none());
+        let e = a.answer(&set.id, &ans0(), true).unwrap_err();
+        assert_eq!(e.to_string(), "stopped at the prompt: the prompt on screen isn't this one; nothing pressed");
+        for read_again in [false, true] {
+            if read_again {
+                a.refresh("tw-h4");
+            }
+            let now = a.get(&set.id).unwrap();
+            assert_eq!((now.status.as_str(), now.error.as_deref()), ("failed", Some("the prompt: the prompt on screen isn't this one; nothing pressed")), "{read_again}");
+            let c = d.list(None, false)["decisions"].as_array().unwrap().iter().find(|c| c["id"] == card.as_str()).cloned().unwrap();
+            assert_eq!((c["state"].as_str(), c["again"]["why"].as_str()), (Some("open"), Some("Your answer to qfix perm didn't go in (the prompt on screen isn't this one; nothing pressed)")), "{read_again}: {c}");
+        }
+        assert_eq!(open_decisions(&a), 1);
     }
 
     /// A dialog that can't be looked at is looked at again on the radar's next round, though its

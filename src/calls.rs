@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 
-use crate::questions::{claude_notice, countdown_line, sensitive_line, ungutter};
+use crate::questions::{claude_notice, sensitive_line, steady, ungutter};
 
 /// A helper agent's transcript nobody wrote to in this long asks nothing.
 const HELPER_AGE: Duration = Duration::from_secs(3 * 3600);
@@ -429,10 +429,11 @@ pub fn bash_header(line: &str) -> bool {
 
 /// What Claude Code wrote under the command, its countdown left out.
 pub fn notes(detail: &str) -> String {
+    let detail = steady(detail);
     let all: Vec<&str> = detail.lines().collect();
     // (Its notices can stand in the gutter too, over several lines.)
     let end = all.iter().position(|l| claude_notice(l)).unwrap_or(usize::MAX).min(all.iter().rposition(|l| l.trim_start().starts_with('│')).map_or(0, |i| i + 1));
-    all[end..].iter().filter(|l| !countdown_line(l)).map(|l| ungutter(l)).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")
+    all[end..].iter().map(|l| ungutter(l)).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")
 }
 
 /// Claude Code asks because somebody wants to be asked about such a command

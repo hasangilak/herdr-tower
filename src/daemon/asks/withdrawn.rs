@@ -329,6 +329,36 @@ mod tests {
         assert_eq!(sure(&a, "qt1").state.decision, Decision::Escalated);
     }
 
+    /// Somebody pressed a key there and left: its countdown is gone, and nothing takes it back any more. The user's at
+    /// once, once, as the prompt it was; and one that was the user's already stays as it is.
+    #[test]
+    fn a_prompt_whose_countdown_is_gone_is_the_users_at_once() {
+        let stays = |set: &QuestionSet| QuestionSet { detail: questions::steady(&set.detail), ..set.clone() };
+        for command in [COUNT, TIDY] {
+            let (a, told, answered, user, _) = keeper();
+            let set = a.upsert(counting("t1", command, now(), 116));
+            until(|| !told.lock().unwrap().is_empty());
+            a.left_undecided(&a.get("qt1").unwrap(), 1);
+            // (Once its transcript couldn't be read: what was known of its command stays.)
+            let read = a.upsert(QuestionSet { command: String::new(), own: Default::default(), ..stays(&set) });
+            assert_eq!((read.state.decision, read.reason.as_str()), (Decision::Escalated, STANDS), "{command}");
+            a.upsert(stays(&set));
+            a.upsert(counting("t1", command, now(), 90));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert_eq!((a.list().len(), user.lock().unwrap().len(), answered.lock().unwrap().len()), (1, 1, 0), "{command}: {user:?}");
+            assert_eq!(a.get("qt1").unwrap().reason, STANDS);
+        }
+        // It begins to count only after it was first read: no card from then on.
+        let (a, told, answered, user, _) = keeper();
+        a.upsert(stays(&counting("t1", COUNT, now(), 116)));
+        until(|| !told.lock().unwrap().is_empty());
+        a.upsert(counting("t1", COUNT, now(), 116));
+        assert_eq!(sure(&a, "qt1").state.decision, Decision::Deciding);
+        a.left_undecided(&a.get("qt1").unwrap(), 1);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(a.get("qt1").unwrap().state.decision == Decision::Deciding && user.lock().unwrap().is_empty() && answered.lock().unwrap().is_empty());
+    }
+
     /// Its time is over and it still stands there: nobody took it back.
     #[test]
     fn a_prompt_that_outlives_its_countdown_is_the_users() {

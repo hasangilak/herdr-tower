@@ -230,7 +230,7 @@ pub fn redrawn(old: &QuestionSet, new: &QuestionSet) -> bool {
     old.session == new.session
         && old.kind == new.kind
         && old.tabs.iter().map(|t| &t.title).eq(new.tabs.iter().map(|t| &t.title))
-        && (old.kind == "claude-ask" || old.detail.trim() == new.detail.trim())
+        && (old.kind == "claude-ask" || steady(&old.detail).trim() == steady(&new.detail).trim())
 }
 
 /// `new` is `old`'s dialog read again and asks nothing else: what could be
@@ -1511,7 +1511,8 @@ pub fn drive(term: &mut dyn Term, set: &QuestionSet, answers: &[Answer], submit:
         }
         let n = set.tabs[0].options[p.options[0]].key.clone();
         let step = "the prompt".to_string();
-        // (Its countdown ticks on as it is read: the same prompt all the same.)
+        // (Its countdown ticks on as it is read, and is gone for good after a key, the one before this look
+        // too: the same prompt all the same.)
         let same = |x: &Screen| x.question == set.tabs[0].question && steady(&x.detail) == steady(&set.detail);
         let before = parse_screen(&term.read());
         if !before.as_ref().is_some_and(same) {
@@ -1792,7 +1793,7 @@ pub fn end_of_message(screen: &str) -> Option<String> {
 /// say (a permission granted only shows its command running), or still
 /// shows the dialog.
 pub fn chosen_on_screen(set: &QuestionSet, screen: &str) -> Option<String> {
-    if parse_screen(screen).is_some_and(|s| set.tabs.iter().any(|t| same_question(&s.question, &t.question)) && s.detail.trim() == set.detail.trim()) {
+    if parse_screen(screen).is_some_and(|s| set.tabs.iter().any(|t| same_question(&s.question, &t.question)) && steady(&s.detail).trim() == steady(&set.detail).trim()) {
         return None;
     }
     let screen = own_side(screen);
@@ -3122,9 +3123,35 @@ fn notice_text(line: &str) -> String {
     ungutter(line).to_lowercase().replace('\u{2019}', "'")
 }
 
+const COUNTDOWN: &str = "will automatically block this request";
+/// How it ends: "… in 1:41, to avoid holding up an unattended session".
+const COUNTDOWN_ENDS: &str = "unattended session";
+
 /// Claude Code's countdown line ("⚠ Claude Code will automatically block this request in 1:41, …").
-pub(crate) fn countdown_line(line: &str) -> bool {
-    notice_text(line).contains("will automatically block this request")
+fn countdown_line(line: &str) -> bool {
+    notice_text(line).contains(COUNTDOWN)
+}
+
+/// Claude Code's countdown in a prompt's detail: which lines it stands on
+/// (one, or a few where the terminal is narrow), and its words. Never one
+/// behind the gutter: that is the command's, whatever it says.
+fn countdown(detail: &str) -> Option<(std::ops::Range<usize>, String)> {
+    let lines: Vec<&str> = detail.lines().map(str::trim).collect();
+    let on = |from: usize| {
+        let (mut words, mut to) = (String::new(), None);
+        let more = lines[from + 1..].iter().take_while(|l| !l.starts_with(['│', '⚠'])).take(5);
+        for (i, l) in std::iter::once(&lines[from]).chain(more).enumerate() {
+            words = format!("{words} {}", notice_text(l));
+            if words.contains(COUNTDOWN) && (to.is_none() || words.contains(COUNTDOWN_ENDS)) {
+                to = Some((from..from + i + 1, words.clone()));
+            }
+            if words.contains(COUNTDOWN_ENDS) {
+                break;
+            }
+        }
+        to
+    };
+    (0..lines.len()).rev().filter(|i| lines[*i].starts_with('⚠')).find_map(on)
 }
 
 /// When Claude Code takes this prompt back by itself, as nobody answered it
@@ -3134,8 +3161,8 @@ pub fn withdraws_ms(set: &QuestionSet) -> Option<u64> {
     if set.kind != "claude-permission" {
         return None;
     }
-    let line = set.detail.lines().find(|l| countdown_line(l))?;
-    let left = line.split_whitespace().find_map(|w| {
+    let (_, words) = countdown(&set.detail)?;
+    let left = words.split_whitespace().find_map(|w| {
         let (m, s) = w.trim_end_matches([',', '.']).split_once(':')?;
         Some((m.parse::<u64>().ok()? * 60 + s.parse::<u64>().ok()?) * 1_000)
     });
@@ -3162,10 +3189,13 @@ pub fn passes(set: &QuestionSet) -> Option<Vec<String>> {
     (!own.is_empty() && reason_of(&without_data(&rest), Some(&rest)).is_none()).then_some(own)
 }
 
-/// A dialog's detail without its countdown's time, which ticks every
-/// second: what its id and the screen it is typed into are matched by.
+/// A dialog's detail without its countdown: what its id and the screen it is
+/// typed into are matched by. It ticks every second, and any key at the
+/// prompt ends it (F12 too, which goes before every answer): the prompt
+/// stands there for good then, and it is the same one.
 pub fn steady(detail: &str) -> String {
-    detail.lines().map(|l| if countdown_line(l) { "⚠ (it blocks itself after a countdown)" } else { l }).collect::<Vec<_>>().join("\n")
+    let its = countdown(detail).map(|(at, _)| at).unwrap_or_default();
+    detail.lines().enumerate().filter(|(i, _)| !its.contains(i)).map(|(_, l)| l).collect::<Vec<_>>().join("\n")
 }
 
 /// The line where Claude Code says why a prompt is sensitive.
@@ -7921,8 +7951,128 @@ mod countdown {
         // Another command is another dialog all the same.
         let other = build("t1p9", "app", false, &parse_screen(&screen(120).replace("count.js", "other.js")).unwrap(), None, "", "");
         assert_ne!(other.id, at_2_00.id);
-        // And one with no countdown at all, or none any more, is another reading of the same words.
-        assert_eq!(steady("a\n⚠ Claude Code will automatically block this request in 0:59, to avoid holding up an unattended session"), steady("a\n⚠ Claude Code will automatically block this request in 2:00, to avoid holding up an unattended session"));
+    }
+
+    /// The countdown as Claude Code 2.1.357 draws it in a terminal of 144, 70 and 44 columns.
+    const DRAWN: [&str; 3] = [
+        " ⚠ Claude Code will automatically block this request in 1:41, to avoid holding up an unattended session\n",
+        " ⚠ Claude Code will automatically block this request in 1:41, to\n avoid holding up an unattended session\n",
+        " ⚠ Claude Code will automatically block\n this request in 1:41, to avoid holding up\n an unattended session\n",
+    ];
+
+    /// `screen`, its countdown drawn like `lines` ("": gone, after a key).
+    fn drawn(lines: &str) -> String {
+        let whole = screen(101);
+        assert!(whole.contains(DRAWN[0]), "{whole}");
+        whole.replace(DRAWN[0], lines)
+    }
+
+    fn read(screen: &str) -> QuestionSet {
+        build("t1p9", "app", false, &parse_screen(screen).expect("a prompt"), None, "", "")
+    }
+
+    /// Any key at the prompt ends the countdown for good, and the prompt stays: the same one, however narrow its
+    /// terminal is. So is one that begins to count.
+    #[test]
+    fn a_countdown_that_goes_or_comes_is_no_other_prompt() {
+        let gone = read(&drawn(""));
+        assert_eq!(withdraws_ms(&gone), None);
+        for lines in DRAWN {
+            let (counts, later) = (read(&drawn(lines)), read(&drawn(&lines.replace("1:41", "0:07"))));
+            assert!(counts.detail != gone.detail && counts.detail != later.detail, "{}", counts.detail);
+            assert_eq!((&counts.id, &later.id), (&gone.id, &gone.id), "{lines}");
+            assert_eq!((withdraws_ms(&counts), withdraws_ms(&later)), (Some(101_000), Some(7_000)), "{lines}");
+            assert_eq!(steady(&counts.detail), gone.detail, "no word of it is left");
+            for (a, b) in [(&counts, &gone), (&gone, &counts), (&counts, &later)] {
+                assert!(redrawn(a, b) && same_dialog(a, b), "{lines}");
+            }
+            // What was said to the prompt before is no answer to this one, which still stands there.
+            let before = |s: String| format!("  ⎿  User rejected update to boats.txt\n{s}");
+            for (set, shows) in [(&counts, before(drawn(""))), (&gone, before(drawn(lines))), (&later, before(drawn(lines)))] {
+                assert_eq!(chosen_on_screen(set, &shows), None, "{lines}");
+            }
+            assert_eq!(chosen_on_screen(&counts, &before("❯ \n".into())).as_deref(), Some("No"));
+            // What it asks the user, and what the command's reader hears of Claude Code's notes, is the same too.
+            assert_eq!(crate::calls::notes(&counts.detail), crate::calls::notes(&gone.detail), "{lines}");
+        }
+    }
+
+    /// Everything else in the prompt still makes it another one: with its countdown, and without.
+    #[test]
+    fn only_the_countdown_is_no_difference() {
+        let gone = drawn("");
+        for lines in DRAWN.into_iter().chain([""]) {
+            let s = drawn(lines);
+            for (what, other) in [
+                ("another command", s.replace("count.js", "other.js")),
+                ("a line more in it", s.replace(" │ node scripts", " │ rm -rf build\n │ node scripts")),
+                ("a line less", s.replace(" │ node scripts/count.js $S/lint.json\n", "")),
+                ("what it is for", s.replace("the PR added", "the PR removed")),
+                ("a warning", s.replace("Do you want", " │ Dangerous rm operation not ruled out\n Do you want")),
+                ("a rule of the user's", s.replace("Do you want", " Permission rule Bash(node:*) requires approval for this command\n Do you want")),
+                // A command that says those words says them itself: they are read, not left out.
+                ("such words in the command", s.replace(" │ node scripts", " │ ⚠ Claude Code will automatically block this request in 1:41, to avoid holding up an unattended session\n │ node scripts")),
+                ("a command around them", s.replace(" │ node scripts", " │ echo will automatically block this request in 0:01; rm -rf build # unattended session\n │ node scripts")),
+            ] {
+                assert_ne!(other, s, "{what}");
+                let (other, set) = (read(&other), read(&gone));
+                assert_ne!(other.id, set.id, "{what}: {lines}");
+                assert!(!redrawn(&set, &other), "{what}: {lines}");
+            }
+        }
+        // Under the countdown, and behind words that aren't all of it.
+        let with = |after: &str| steady(&format!("│ make\n⚠ Claude Code will automatically block this request in 0:59, to avoid holding up an unattended session\n{after}"));
+        assert_eq!(with("This command requires approval"), "│ make\nThis command requires approval");
+        assert_eq!(steady("│ make\n⚠ Claude Code will automatically block this request soon\nThis command requires approval"), "│ make\nThis command requires approval");
+        for kept in ["│ make\n⚠ Another notice\nto avoid holding up an unattended session", "Claude Code will automatically block this request in 0:59", ""] {
+            assert_eq!(steady(kept), kept);
+        }
+    }
+
+    /// The countdown goes with the key before the answer, or with the answer's number: the answer goes in, once. Another
+    /// prompt by then gets nothing.
+    #[test]
+    fn an_answer_goes_in_though_its_key_ends_the_countdown() {
+        struct Ends {
+            lines: &'static str,
+            /// The key that goes before every answer ends it; else the number does.
+            by_first: bool,
+            /// The number moves the cursor only, and Enter confirms.
+            enter: bool,
+            another: bool,
+            freed: bool,
+            keys: Vec<String>,
+        }
+        impl Term for Ends {
+            fn read(&mut self) -> String {
+                if self.keys.last().is_some_and(|k| k == "enter" || !self.enter) {
+                    return "⏺ Bash(Find lint warnings)\n  ⎿  Running…\n".into();
+                }
+                let s = drawn(if (self.by_first && self.freed) || !self.keys.is_empty() { "" } else { self.lines });
+                if self.another && self.freed { s.replace("count.js", "other.js") } else { s }
+            }
+            fn keys(&mut self, keys: &[&str]) -> Result<()> {
+                self.keys.extend(keys.iter().map(|k| k.to_string()));
+                Ok(())
+            }
+            fn paste(&mut self, _: &str) -> Result<()> {
+                bail!("nothing to paste")
+            }
+            fn free(&mut self) -> Result<()> {
+                self.freed = true;
+                Ok(())
+            }
+        }
+        let yes = [Answer { tab: 0, choice: json!(0), attachments: vec![] }];
+        for lines in DRAWN {
+            for (by_first, enter) in [(true, false), (true, true), (false, false), (false, true)] {
+                let mut term = Ends { lines, by_first, enter, another: false, freed: false, keys: vec![] };
+                drive(&mut term, &read(&drawn(lines)), &yes, true).unwrap_or_else(|e| panic!("{e}: {by_first} {enter} {lines}"));
+                assert_eq!(term.keys, if enter { vec!["1", "enter"] } else { vec!["1"] }, "{by_first} {lines}");
+            }
+            let mut term = Ends { lines, by_first: true, enter: false, another: true, freed: false, keys: vec![] };
+            assert!(drive(&mut term, &read(&drawn(lines)), &yes, true).is_err() && term.keys.is_empty(), "{lines}");
+        }
     }
 
     /// The dialog, its countdown a second on at every read; a number answers it at once.
