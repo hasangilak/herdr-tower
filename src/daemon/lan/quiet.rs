@@ -1299,7 +1299,7 @@ mod tests {
         use crate::prs::tests::{calls, fake_gh, serve};
         let r = rig("merges");
         let gh = fake_gh("press-merges");
-        let all = 12..21;
+        let all = 12..22;
         for n in all.clone() {
             serve(&gh, n, "OPEN", json!([{ "__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS" }]), "abc");
         }
@@ -1337,15 +1337,51 @@ mod tests {
         let t = look(13);
         assert_eq!(press(13, &t), merged);
         // The app's own sheet takes the tap 600 ms after its look came in: one after the other, none is held up.
+        // Its sheet said main; the same commit goes somewhere else by the time it is pressed.
+        let t = look(21);
+        let f = gh.with_file_name("pr-21.json");
+        std::fs::write(&f, std::fs::read_to_string(&f).unwrap().replace(r#""baseRefName":"main""#, r#""baseRefName":"live""#)).unwrap();
+        wait(600);
+        assert_eq!(press(21, &t).0, 409);
+        assert!(!calls(&gh).contains("pr merge 21"), "merged into live from a sheet that said main");
         for n in 14..21 {
             let t = look(n);
             wait(600);
             assert_eq!(press(n, &t), merged, "#{n}");
         }
         let log = calls(&gh);
-        for n in all {
+        for n in all.take(9) {
             assert_eq!(log.matches(&format!("pr merge {n} ")).count(), 1, "#{n}: {log}");
         }
+    }
+
+    /// An app that merges several at once where a tower offers `merge_chain` doesn't say what it showed of
+    /// them (0.191 of the Android app): it is never offered, and what it would send merges nothing.
+    #[test]
+    fn an_app_that_cant_say_what_it_showed_is_offered_no_chain() {
+        use crate::prs::tests::{calls, fake_gh, serve};
+        let r = rig("old-app-chain");
+        let gh = fake_gh("old-app-chain");
+        for n in [12, 13] {
+            serve(&gh, n, "OPEN", json!([{ "__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS" }]), "abc");
+        }
+        let prs = crate::prs::Prs::at(gh.with_file_name("prs.json"), gh.clone());
+        prs.found(&[("o/app".to_string(), 12), ("o/app".to_string(), 13)], "t58", "shop", Some("Shop"), true);
+        r.tower.decisions.sync_prs(&prs.list());
+        let mut ctx = r.lan.ctx.clone();
+        ctx.prs = prs.clone();
+        let lan = Lan::with_paths(ctx, r.dir.join("devices.json"), r.dir.join("lan-old-app")).with_history(r.history.clone());
+        lan.attach(r.tower.clone());
+        let addr = lan.start(&crate::config::Lan { enabled: true, port: 0, bind: "127.0.0.1".into(), allow_public: false, tailscale: "off".into(), ..Default::default() }).unwrap();
+        let fp = lan.info()["fingerprint"].as_str().unwrap().to_string();
+        let ask = |method: &str, path: &str, body: &str| call(addr, &fp, method, path, Some(&r.token), body).unwrap();
+        let hello = ask("GET", "/v1/hello", "").1;
+        assert!(hello["features"].as_array().unwrap().iter().all(|f| f != "merge_chain"), "{hello}");
+        let cards = ask("GET", "/v1/decisions", "").1;
+        let card = cards["decisions"].as_array().unwrap().iter().find(|d| d["prs"].as_array().is_some_and(|p| p.len() == 2)).expect("no card for both");
+        let (st, v) = ask("POST", &format!("/v1/decisions/{}/merge-all", card["id"].as_str().unwrap()), r#"{"prs":["o/app#12","o/app#13"],"shown_ms":2100}"#);
+        assert!(st >= 400, "{st} {v}");
+        assert!(!calls(&gh).contains("pr merge") && prs.list().iter().all(|p| p.open()));
     }
 
     /// A merge counts from its confirm's answer, whichever app sends it: its button came up only then.

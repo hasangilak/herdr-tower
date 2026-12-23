@@ -1897,11 +1897,11 @@ pub enum Send {
     /// `tower answer`: a decision's or a question set's.
     Answer { target: String, body: Value },
     /// These PRs of a merge card, in order (`crate::daemon::merges`).
-    Merge { card: String, prs: Vec<String> },
-    /// One PR, at the commit its card showed (`sha`): with another one there
+    Merge { card: String, prs: Vec<String>, shown: crate::merges::Shown },
+    /// One PR, at the commit and into the `base` its card showed (`sha`): with another there
     /// by now it is refused, and its card is back (`crate::prs::merge`).
     /// `anyway`: although a check fails.
-    MergeOne { key: String, repo: String, number: u64, sha: String, anyway: bool },
+    MergeOne { key: String, repo: String, number: u64, sha: String, base: String, anyway: bool },
 }
 
 impl Send {
@@ -1909,18 +1909,18 @@ impl Send {
     pub fn go(self) -> anyhow::Result<()> {
         match self {
             Send::Answer { target, body } => crate::answers::answer(&target, body, true).map(|_| ()),
-            Send::Merge { card, prs } => {
-                let r = crate::protocol::send(&crate::protocol::Request::MergeChain { action: "start".into(), id: String::new(), card, prs, by: "mac".into() })?;
+            Send::Merge { card, prs, shown } => {
+                let r = crate::protocol::send(&crate::protocol::Request::MergeChain { action: "start".into(), id: String::new(), card, prs, shown, by: "mac".into() })?;
                 if !r.ok {
                     anyhow::bail!("{}", r.error.unwrap_or_else(|| "the tower said no".into()));
                 }
                 Ok(())
             }
-            Send::MergeOne { key, repo, number, sha, anyway } => {
+            Send::MergeOne { key, repo, number, sha, base, anyway } => {
                 if sha.is_empty() {
                     anyhow::bail!("Not merged: the tower hasn't looked at this pull request yet.");
                 }
-                if let Err(e) = crate::prs::merge(&crate::prs::gh_bin(), &repo, number, &sha, anyway) {
+                if let Err(e) = crate::prs::merge(&crate::prs::gh_bin(), &repo, number, &sha, &base, anyway) {
                     anyhow::bail!("Not merged: {}", e.message());
                 }
                 // The daemon asks GitHub too, then tells the session and the brain.

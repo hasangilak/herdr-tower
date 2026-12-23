@@ -1893,6 +1893,9 @@ pub struct Book {
     /// The open PRs whose review is at work, as the PRs last stood (`sync_merges`).
     #[serde(skip)]
     pub at_review: Vec<AtReview>,
+    /// The PRs a running "Merge all" still has to merge (`daemon::merges::Merges::holding`).
+    #[serde(skip)]
+    pub in_chain: Vec<String>,
     /// Waits the tower held in this change because their PR's review is at
     /// work (id, `owner/name#n`), for the daemon to write down (`Decisions::change`).
     #[serde(skip)]
@@ -2484,7 +2487,9 @@ impl Book {
     pub fn sync_merges(&mut self, prs: &[Pr], now: u64) -> Changes {
         let mut ch = Changes::default();
         // A draft, or one still under review, waits for nobody yet: in when it is ready.
-        let waiting: Vec<&Pr> = prs.iter().filter(|p| p.open() && p.waiting && p.ready_for_user()).collect();
+        // One a running "Merge all" still has to merge stays where the user pressed it, whatever it waits for.
+        let pressed = |p: &Pr| self.in_chain.contains(&p.key()) && self.open.iter().any(|d| d.kind == Kind::Merge && d.prs.iter().any(|r| r.key == p.key()));
+        let waiting: Vec<&Pr> = prs.iter().filter(|p| p.open() && (p.waiting && p.ready_for_user() || pressed(p))).collect();
         self.settled_prs.retain(|k, _| waiting.iter().any(|p| p.key() == *k));
         let mut groups: BTreeMap<String, Vec<&Pr>> = BTreeMap::new();
         for p in waiting.iter().filter(|p| !self.settled_prs.contains_key(&p.key())) {
@@ -4850,6 +4855,28 @@ mod tests {
         assert_eq!((v["prs"][0]["body"].as_str(), v["prs"][0]["summary"].as_str()), (Some(body), Some("Support staff see open gaps.")));
         assert_eq!(v["prs"][1]["summary"], serde_json::Value::Null, "a summary of an older text isn't passed on");
         assert_eq!((v["prs"][2]["body"].as_str(), v["prs"][2]["asked_body"].as_bool()), (Some(""), Some(true)));
+    }
+
+    /// "Merge all" had its session repair the last PR, and its reviewer reads the repair: the card the user
+    /// pressed stays, is the same one after, and no card comes of it for one that had none.
+    #[test]
+    fn a_pr_a_running_chain_still_has_to_merge_stays_on_its_card() {
+        let at = |head: &str, status: &str, sha: &str| Pr { head_sha: head.into(), review: Some(crate::reviews::Brief { status: status.into(), sha: sha.into(), ..Default::default() }), ..pr(7, "dev", "t1", "Shop", "passing") };
+        for held in [true, false] {
+            let mut b = Book::default();
+            let first = b.sync_merges(&[at("a1", "agreed", "a1")], MIN).fresh[0].clone();
+            b.in_chain = if held { vec!["o/app#7".into()] } else { vec![] };
+            let closed = b.sync_merges(&[at("a2", "reviewing", "a1")], 2 * MIN).closed.len();
+            let fresh = b.sync_merges(&[at("a2", "agreed", "a2")], 22 * MIN).fresh;
+            assert_eq!((closed, fresh.len(), b.open[0].id == first), if held { (0, 0, true) } else { (1, 1, false) });
+        }
+        let mut b = Book { in_chain: vec!["o/app#7".into()], ..Default::default() };
+        assert!(b.sync_merges(&[at("a2", "reviewing", "a1")], MIN).fresh.is_empty());
+        // Merged: over, as ever.
+        b.in_chain = vec![];
+        b.sync_merges(&[at("a1", "agreed", "a1")], 2 * MIN);
+        b.in_chain = vec!["o/app#7".into()];
+        assert_eq!(b.sync_merges(&[Pr { state: "merged".into(), ..at("a1", "agreed", "a1") }], 3 * MIN).closed.len(), 1);
     }
 
     #[test]

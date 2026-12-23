@@ -905,7 +905,7 @@ pub fn repo_at(dir: &Path) -> Option<String> {
 
 /// Branch names that are a base, never a PR's own: pushing one opens nothing.
 pub fn is_base_branch(b: &str) -> bool {
-    matches!(b, "main" | "master" | "dev" | "develop" | "development" | "staging" | "stage" | "prod" | "production" | "release" | "gh-pages")
+    is_prod(b) || matches!(b.to_lowercase().as_str(), "dev" | "develop" | "development" | "staging" | "stage" | "gh-pages")
 }
 
 // ---- what GitHub says ----
@@ -1373,6 +1373,53 @@ pub fn fetch_merging(bin: &Path, repo: &str, number: u64) -> Result<Merging> {
     Ok(Merging { files, head, base })
 }
 
+const LANDED: &str = "query($owner:String!,$name:String!,$branch:String!,$ref:String!){repository(owner:$owner,name:$name){\
+defaultBranchRef{name} ref(qualifiedName:$ref){target{oid}} \
+from:pullRequests(headRefName:$branch,last:20){nodes{state baseRefName headRefOid mergedAt isCrossRepository}} \
+into:pullRequests(baseRefName:$branch,states:MERGED){totalCount}}}";
+
+/// A branch this many PRs went into is one that lives on, whatever its name.
+const LIVES_ON: u64 = 10;
+
+/// Where `branch` has landed, if it has: its own PR is merged, so nothing
+/// takes along what goes into it now. For a PR that is in it already, with
+/// when that was (`merged_ms`): whether it came too late. Never a branch
+/// that lives on (dev, main, the repo's default, one many PRs went into),
+/// nor one with a PR of its own still open.
+pub fn landed(bin: &Path, repo: &str, branch: &str, merged_ms: Option<u64>) -> Result<Option<String>> {
+    if is_base_branch(branch) {
+        return Ok(None);
+    }
+    let (owner, name) = repo.split_once('/').with_context(|| format!("{repo} is no owner/repo"))?;
+    let given = [format!("query={LANDED}"), format!("owner={owner}"), format!("name={name}"), format!("branch={branch}"), format!("ref=refs/heads/{branch}")];
+    let args: Vec<&str> = ["api", "graphql"].into_iter().chain(given.iter().flat_map(|g| ["-f", g.as_str()])).collect();
+    let v: Value = serde_json::from_str(&gh(bin, &args)?).context("reading gh's answer")?;
+    let repo = &v["data"]["repository"];
+    if !repo.is_object() {
+        bail!("GitHub doesn't say what became of {branch}");
+    }
+    Ok(landed_in(repo, branch, merged_ms))
+}
+
+fn landed_in(repo: &Value, branch: &str, merged_ms: Option<u64>) -> Option<String> {
+    let own: Vec<&Value> = repo["from"]["nodes"].as_array()?.iter().filter(|p| p["isCrossRepository"] != true).collect();
+    let at = |p: &Value| p["mergedAt"].as_str().and_then(crate::releases::ms_of_iso);
+    let last = own.iter().filter(|p| p["state"] == "MERGED").max_by_key(|p| at(p))?;
+    let over = match merged_ms {
+        Some(ms) => at(last).is_some_and(|l| l < ms),
+        // It stands where its PR left it (or is gone).
+        None => repo["ref"].is_null() || repo["ref"]["target"]["oid"] == last["headRefOid"],
+    };
+    let lives_on = repo["defaultBranchRef"]["name"] == branch || repo["into"]["totalCount"].as_u64().unwrap_or(0) >= LIVES_ON || own.iter().any(|p| p["state"] == "OPEN");
+    (over && !lives_on).then(|| last["baseRefName"].as_str().unwrap_or("its base").to_string())
+}
+
+/// What `head` changes since it left `base` (two commits), as GitHub compares them.
+pub fn fetch_changes(bin: &Path, repo: &str, base: &str, head: &str) -> Result<Vec<crate::impact::FileDiff>> {
+    let text = gh(bin, &["api", &format!("repos/{repo}/compare/{base}...{head}"), "-H", "Accept: application/vnd.github.diff"])?;
+    Ok(crate::impact::parse_diff(&text))
+}
+
 /// Every file of a commit, with its mode and its content's id.
 fn tree(bin: &Path, repo: &str, commit: &str) -> Option<std::collections::HashMap<String, (String, String)>> {
     let v: Value = serde_json::from_str(&gh(bin, &["api", &format!("repos/{repo}/git/trees/{commit}?recursive=1")]).ok()?).ok()?;
@@ -1387,6 +1434,12 @@ fn tree(bin: &Path, repo: &str, commit: &str) -> Option<std::collections::HashMa
 pub fn fetch_tip(bin: &Path, repo: &str, branch: &str) -> Result<String> {
     let tip = gh(bin, &["api", &format!("repos/{repo}/git/ref/heads/{branch}"), "--jq", ".object.sha"])?.trim().to_string();
     if tip.is_empty() { bail!("GitHub gives no commit for {branch}") } else { Ok(tip) }
+}
+
+/// The commit before `sha` on the branch it was made on: its first parent.
+pub fn parent(bin: &Path, repo: &str, sha: &str) -> Result<String> {
+    let of = gh(bin, &["api", &format!("repos/{repo}/commits/{sha}"), "--jq", ".parents[0].sha"])?.trim().to_string();
+    if of.is_empty() { bail!("GitHub gives no commit before {sha}") } else { Ok(of) }
 }
 
 /// The repo's default merge method for this user: `--merge`, `--squash` or `--rebase`.
@@ -1433,10 +1486,11 @@ impl Refusal {
 /// Merges `key` as the user confirmed it (`sha`: the head commit they saw;
 /// `override_failing`: they said the failing checks are unrelated). Looks
 /// at the PR again first; the gate holds then as it did. The repo's own
-/// default method, never `--admin`, pinned to `sha`. Returns the PR as
-/// GitHub has it afterwards.
-pub fn merge(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: bool) -> Result<Pr, Refusal> {
-    merge_when(bin, repo, number, sha, override_failing, None)
+/// default method, never `--admin`, pinned to `sha`, and only into `base`,
+/// as they saw it (empty: they weren't shown it), never into a branch that
+/// has landed itself (`landed`). Returns the PR as GitHub has it afterwards.
+pub fn merge(bin: &Path, repo: &str, number: u64, sha: &str, base: &str, override_failing: bool) -> Result<Pr, Refusal> {
+    merge_when(bin, repo, number, sha, base, override_failing, None)
 }
 
 /// The tower's own merge of `number`, which nobody confirms: only into
@@ -1446,13 +1500,13 @@ pub fn merge(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: b
 /// merge: what the tower was told while GitHub answered (a break) stops it
 /// (Err: why). `Refusal::Changed` else: it is looked at again.
 pub fn merge_own(bin: &Path, repo: &str, number: u64, sha: &str, base: &str, still: Still) -> Result<Pr, Refusal> {
-    merge_when(bin, repo, number, sha, false, Some((base, still)))
+    merge_when(bin, repo, number, sha, base, false, Some(still))
 }
 
 /// Whether the tower still wants to merge it, by all it knows now.
 pub type Still<'a> = &'a dyn Fn() -> Result<(), String>;
 
-fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: bool, own: Option<(&str, Still)>) -> Result<Pr, Refusal> {
+fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, base: &str, override_failing: bool, own: Option<Still>) -> Result<Pr, Refusal> {
     // Asked first for the tower's own, so nothing stands between its look and its merge.
     let method = own.map(|_| merge_method(bin, repo));
     let mut pr = Pr { repo: repo.into(), number, ..Default::default() };
@@ -1465,7 +1519,10 @@ fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: 
     if !sha.is_empty() && pr.head_sha != sha {
         return Err(Refusal::Changed("It has new commits since you confirmed: look at it again.".into()));
     }
-    if let Some((base, _)) = own {
+    if own.is_none() && !base.is_empty() && pr.base != base {
+        return Err(Refusal::Changed(format!("It merges into {} now, not into {base} as you saw it: look at it again.", pr.base)));
+    }
+    if own.is_some() {
         if sha.is_empty() || base.is_empty() || pr.base != base {
             return Err(Refusal::Changed(format!("it merges into {} now, not {base}", if pr.base.is_empty() { "?" } else { &pr.base })));
         }
@@ -1478,9 +1535,14 @@ fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: 
     {
         return Err(Refusal::NeedsOverride(o));
     }
+    match landed(bin, repo, &pr.base, None) {
+        Ok(None) => {}
+        Ok(Some(to)) => return Err(Refusal::Blocked(format!("{} is in {to} already, and nothing takes this along from there: change its base to {to} first.", pr.base))),
+        Err(e) => return Err(Refusal::Failed(format!("Couldn't see whether {} is in already: {e:#}", pr.base))),
+    }
     let method = method.unwrap_or_else(|| merge_method(bin, repo));
     let n = number.to_string();
-    if let Some((_, still)) = own {
+    if let Some(still) = own {
         still().map_err(Refusal::Changed)?;
     }
     let made = gh_within(bin, &["pr", "merge", &n, "--repo", repo, &method, "--match-head-commit", &pr.head_sha], MERGE_LIMIT);
@@ -1526,7 +1588,7 @@ pub type OnOwner = Box<dyn Fn(&Pr, &str, bool) -> Option<Claimant> + Send + Sync
 /// How long a phone's merge token is good.
 const TOKEN_MS: u64 = 2 * MIN;
 /// A phone's confirmation: the PR's key, the device, the head commit, until when.
-type Token = (String, String, String, u64);
+type Token = (String, String, crate::merges::As, u64);
 
 /// PRs found while their session's turn went on, by session (`Prs::opened_mid_turn`).
 type MidTurn = BTreeMap<String, Vec<(String, u64)>>;
@@ -2418,7 +2480,7 @@ impl Prs {
         let mut t = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
         let now = crate::history::now_ms();
         t.retain(|_, (_, _, _, u)| *u > now);
-        t.insert(token.clone(), (k.into(), device.into(), pr.head_sha.clone(), until));
+        t.insert(token.clone(), (k.into(), device.into(), crate::merges::As { head: pr.head_sha.clone(), base: pr.base.clone() }, until));
         Ok((token, pr, g, method))
     }
 
@@ -2428,11 +2490,11 @@ impl Prs {
         t.get(token).map(|(.., until)| (crate::history::now_ms() + TOKEN_MS).saturating_sub(*until))
     }
 
-    /// Takes a phone's token (once): the head commit it was given for.
-    pub fn take_token(&self, token: &str, k: &str, device: &str) -> Option<String> {
+    /// Takes a phone's token (once): the head commit and the base its sheet showed.
+    pub fn take_token(&self, token: &str, k: &str, device: &str) -> Option<crate::merges::As> {
         let mut t = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
-        let (key, dev, sha, until) = t.remove(token)?;
-        (key == k && dev == device && until > crate::history::now_ms()).then_some(sha)
+        let (key, dev, seen, until) = t.remove(token)?;
+        (key == k && dev == device && until > crate::history::now_ms()).then_some(seen)
     }
 }
 
@@ -2705,6 +2767,38 @@ pub(crate) mod tests {
         assert_eq!(g.warnings, vec!["1 check is still running.", "GitHub hasn't worked out yet whether it merges cleanly."]);
         assert_eq!(pr.view()["merge"]["can"], true);
         assert_eq!(pr.view()["key"], "o/app#12");
+    }
+
+    /// A branch is in when its own PR is, nothing of it is open, and it went no further since.
+    #[test]
+    fn a_branch_has_landed_when_its_own_pr_has() {
+        let own = |state: &str, at: &str| json!({ "state": state, "baseRefName": "dev", "headRefOid": "a1", "mergedAt": at, "isCrossRepository": false });
+        let of = |tip: Value, own: Vec<Value>, into: u64| json!({ "defaultBranchRef": { "name": "trunk" }, "ref": tip, "from": { "nodes": own }, "into": { "totalCount": into } });
+        let at = |sha: &str| json!({ "target": { "oid": sha } });
+        let in_at = |t: &str| own("MERGED", t);
+        let ten = "2026-12-01T10:00:00Z";
+        let ms = |t: &str| crate::releases::ms_of_iso(t);
+        let dev = Some("dev".to_string());
+        for (how, repo, branch, merged, want) in [
+            ("it stands where its PR left it", of(at("a1"), vec![in_at(ten)], 1), "part-1", None, &dev),
+            ("it is gone", of(Value::Null, vec![in_at(ten)], 1), "part-1", None, &dev),
+            ("not merged yet", of(at("a1"), vec![own("OPEN", "")], 0), "part-1", None, &None),
+            ("closed", of(at("a1"), vec![own("CLOSED", "")], 0), "part-1", None, &None),
+            ("another PR of it is open", of(at("a1"), vec![in_at(ten), own("OPEN", "")], 0), "part-1", None, &None),
+            ("it went on", of(at("a2"), vec![in_at(ten)], 0), "part-1", None, &None),
+            ("a fork's branch of that name", of(at("a1"), vec![json!({ "state": "MERGED", "baseRefName": "dev", "headRefOid": "a1", "mergedAt": ten, "isCrossRepository": true })], 0), "part-1", None, &None),
+            ("the repo's default", of(at("a1"), vec![in_at(ten)], 1), "trunk", None, &None),
+            ("many went into it", of(at("a1"), vec![in_at(ten)], LIVES_ON), "live-shop", None, &None),
+            // A PR that is in it already: before it landed, it went along; after, it stays there.
+            ("merged into it before", of(at("a1"), vec![in_at(ten)], 1), "part-1", ms("2026-12-01T09:00:00Z"), &None),
+            ("merged into it after", of(at("a2"), vec![in_at(ten)], 1), "part-1", ms("2026-12-01T11:00:00Z"), &dev),
+            ("it landed twice", of(at("a2"), vec![in_at(ten), in_at("2026-12-01T12:00:00Z")], 1), "part-1", ms("2026-12-01T11:00:00Z"), &None),
+        ] {
+            assert_eq!(&landed_in(&repo, branch, merged), want, "{how}");
+        }
+        // Dev, main and the like: nobody is asked.
+        assert_eq!(landed(Path::new("/usr/bin/false"), "acme/shop", "dev", None).unwrap(), None);
+        assert!(landed(Path::new("/usr/bin/false"), "acme/shop", "part-1", None).is_err());
     }
 
     #[test]
@@ -3158,10 +3252,10 @@ esac
         assert!(script.contains(made));
         std::fs::write(&gh, script.replace(made, "\"$D/pr-$3.json\"; echo 'connection reset' >&2; exit 1 ;;\n  \"pr list\")")).unwrap();
         serve(&gh, 12, "OPEN", passing(), "abc");
-        assert_eq!(merge(&gh, "o/app", 12, "abc", false).unwrap().state, "merged");
+        assert_eq!(merge(&gh, "o/app", 12, "abc", "", false).unwrap().state, "merged");
         std::fs::write(&gh, script.replace("  \"pr merge\") sed", "  \"pr merge\") echo 'connection reset' >&2; exit 1; sed")).unwrap();
         serve(&gh, 13, "OPEN", passing(), "abc");
-        assert_eq!(merge(&gh, "o/app", 13, "abc", false).unwrap_err(), Refusal::Failed("connection reset".into()));
+        assert_eq!(merge(&gh, "o/app", 13, "abc", "", false).unwrap_err(), Refusal::Failed("connection reset".into()));
     }
 
     /// It closes between the look at it and the mark that it waits.
@@ -3226,18 +3320,21 @@ esac
         let gh = fake_gh("merge");
         serve(&gh, 12, "OPEN", json!([{"__typename":"CheckRun","name":"lint","status":"COMPLETED","conclusion":"FAILURE"}]), "abc");
         // Failing checks: not without the second confirmation.
-        assert!(matches!(merge(&gh, "o/app", 12, "abc", false), Err(Refusal::NeedsOverride(_))));
+        assert!(matches!(merge(&gh, "o/app", 12, "abc", "", false), Err(Refusal::NeedsOverride(_))));
         // New commits since it was confirmed: look again.
-        assert!(matches!(merge(&gh, "o/app", 12, "old", true), Err(Refusal::Changed(_))));
+        assert!(matches!(merge(&gh, "o/app", 12, "old", "", true), Err(Refusal::Changed(_))));
+        // The same commit, but it goes somewhere else by now.
+        let e = merge(&gh, "o/app", 12, "abc", "dev", true).unwrap_err();
+        assert_eq!(e, Refusal::Changed("It merges into main now, not into dev as you saw it: look at it again.".into()));
         assert!(!calls(&gh).contains("pr merge"));
         // Confirmed twice (the failure is unrelated): the repo's method, pinned to the commit.
-        let pr = merge(&gh, "o/app", 12, "abc", true).unwrap();
+        let pr = merge(&gh, "o/app", 12, "abc", "main", true).unwrap();
         assert_eq!(pr.state, "merged");
         let log = calls(&gh);
         assert!(log.contains("pr merge 12 --repo o/app --squash --match-head-commit abc"), "{log}");
         assert!(!log.contains("--admin") && !log.contains("--auto"), "{log}");
         // Merged already: blocked.
-        assert!(matches!(merge(&gh, "o/app", 12, "abc", true), Err(Refusal::Blocked(_))));
+        assert!(matches!(merge(&gh, "o/app", 12, "abc", "", true), Err(Refusal::Blocked(_))));
     }
 
     #[test]
@@ -3251,11 +3348,11 @@ esac
         assert_eq!(prs.take_token(&token, "o/app#12", "d_other"), None, "another device can't use it");
         let (token, ..) = prs.confirm("o/app#12", "d_phone").unwrap();
         assert!(prs.token_age(&token).is_some_and(|ms| ms < 60_000) && prs.token_age("another").is_none());
-        assert_eq!(prs.take_token(&token, "o/app#12", "d_phone").as_deref(), Some("abc"));
+        assert_eq!(prs.take_token(&token, "o/app#12", "d_phone").map(|s| s.head).as_deref(), Some("abc"));
         assert_eq!(prs.take_token(&token, "o/app#12", "d_phone"), None, "once");
         // Not merged yet: nothing to report.
         assert_eq!(prs.merged("o/app#12", "mac"), None);
-        merge(&gh, "o/app", 12, "abc", false).unwrap();
+        merge(&gh, "o/app", 12, "abc", "", false).unwrap();
         let m = prs.merged("o/app#12", "mac").unwrap();
         assert_eq!((m.state.as_str(), m.merged_by.as_deref()), ("merged", Some("mac")));
         assert_eq!(prs.merged("o/app#12", "phone:d_phone"), None, "told once");
@@ -3528,7 +3625,7 @@ remote:   https://github.com/acme/shop/pull/new/feat/titles", "2026-12-11T10:55:
         }
         assert!(!calls(&gh).contains("pr merge"), "{}", calls(&gh));
         // The user confirmed PR 3 with its checks running: theirs to say.
-        assert_eq!(merge(&gh, "o/app", 3, "h1", false).unwrap().state, "merged");
+        assert_eq!(merge(&gh, "o/app", 3, "h1", "", false).unwrap().state, "merged");
         // As it was looked at: merged, with nothing asked of GitHub between the look and the merge.
         let f = gh.with_file_name("pr-6.json");
         std::fs::copy(gh.with_file_name("pr-5.json"), &f).unwrap();

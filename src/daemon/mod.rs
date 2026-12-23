@@ -1226,9 +1226,10 @@ impl Daemon {
                 return self.queue(&action, &session, &text, id, &after, tag, from.as_deref());
             }
             Request::Agenda { ledger } => return self.agendas.request(&ledger),
-            Request::MergeChain { action, id, card, prs, by } => {
+            Request::MergeChain { action, id, card, prs, shown, by } => {
+                let now = self.decisions.get(&card).into_iter().flat_map(|d| d.prs).map(|p| p.key).collect();
                 return match merges::get() {
-                    Some(m) => match m.request(&action, &id, &card, &prs, if by.is_empty() { "mac" } else { &by }) {
+                    Some(m) => match m.request(&action, &id, &card, &merges::Press { prs: &prs, shown: &shown, now }, if by.is_empty() { "mac" } else { &by }) {
                         Ok(v) => Response { ok: true, error: None, state: Some(v) },
                         Err(e) => Response::err(format!("{e:#}")),
                     },

@@ -1915,12 +1915,67 @@ worktree with the same `worktrees::add`).
 ## Merge all: the tower merges the chain
 
 A merge card's button names the PRs that can go cleanly ("Merge all 3").
-For one PR it asks, and "Confirm" merges it from the window, as before.
+For one PR it asks, and "Confirm" merges it from the window, as before: at
+the commit and into the branch its card showed (`prs::merge`), or not at all.
 For several, the one confirmation ("Confirm: merge all 3 in order") is
 for the whole chain, and the daemon merges it (`crate::merges`,
-`daemon::merges`; `{"cmd":"merge_chain","action":"start","card":…,"prs":[keys],"by":"mac"}`),
+`daemon::merges`; `{"cmd":"merge_chain","action":"start","card":…,"prs":[keys],"shown":{key:{"head","base"}},"by":"mac"}`),
 each chain on a thread of its own with a look every 15 s:
 
+- **Only what the card showed.** An open card changes in place: a PR joins
+  it, one gets a new commit, or goes into another branch. So the press names
+  the PRs to merge (`prs`) and what the card showed of each of its PRs
+  (`shown`: head commit and base), and GitHub is asked about each before
+  anything is merged (`merges::unseen`). A PR that isn't named is never
+  merged. One that is another by now stops the chain there: it and those
+  after it stay on the card, whose row says why, and the answer's `says`
+  names it, as it does one that came to the card since. Is it the first in
+  turn, nothing is merged. A press that doesn't say what its card showed (a
+  window from before it did) is refused whole, and so is one GitHub has no
+  answer to.
+- **What comes after the press.** The merge is seen through, but not past
+  something nobody has looked at. A head commit the card didn't show is
+  weighed before it is merged, and before a fix is asked for on it
+  (`merges::weigh`): what merging it changes is compared with what the commit
+  on the card did.
+  - The same change, its base merged in: it goes along. The same means the
+    same lines at the same place, the same mode, and for a file that isn't
+    text the same content (`impact::same`); when that can't be told, it is
+    another change.
+  - What the chain itself merged into the PR's branch: it goes along. What
+    goes into main comes last on a card, so a PR stacked on it goes into its
+    branch first and gives it a new commit (`merges::grew` follows them by
+    their first parents; after a merge that rewrites the commits, `--rebase`,
+    the changes are compared).
+  - A guarded file the card didn't show (a migration, auth, secrets, …), or a
+    break of something that wasn't broken: back to the user with that reason,
+    the fix the chain asked for too. In a commit nobody asked for, a guarded
+    file the card did show counts as well when it is changed again. What
+    another PR of the same stack showed counts as shown, but only just as that
+    one showed it; what goes into dev was not shown for a PR into main. A
+    stacked PR is compared with the commit the card showed of the one below it.
+  - Anything else: it goes along, unless a review is on. A commit nobody
+    asked for is back when its reviewer hasn't agreed to it. The chain's own
+    fix waits for its reviewer, an hour at most; it doesn't when the user had
+    confirmed the PR without the reviewer's word.
+  - GitHub can't say what it changes for fifteen minutes: back.
+
+  Another base after the press is back as well, except the one GitHub gives a
+  PR when the PR it was stacked on lands. A branch that lives on (dev, main, …)
+  leads nowhere else.
+- **Never into a branch that has landed.** A PR stacked on one that is in
+  already would stay behind there (`prs::landed`: that branch's own PR is
+  merged, none of it is open, and it went no further; not dev, main, the
+  repo's default branch, or one many PRs went into). The chain waits for
+  GitHub to move it on, five minutes, then it is back: "part-1 is in dev
+  already, and GitHub hasn't moved it there: change its base to dev first".
+  Was the PR below it not on the card, it is back at once.
+  A merge of one PR, on the Mac or a phone, says so at once. One somebody
+  merged there after it had landed isn't called merged; the chain stops with
+  what is missing. The same when the PR below it was closed.
+- **Its card stays.** While a chain still has to merge a PR, the card keeps
+  it, whatever it waits for (`Book::in_chain`): its reviewer reading the
+  repair doesn't take the card away and bring it again.
 - **In order, one at a time.** The next PR starts only once GitHub says
   the one before is merged.
 - **Waits are not failures.** Right after a merge GitHub works out again
@@ -1948,7 +2003,9 @@ each chain on a thread of its own with a look every 15 s:
 - While it runs, each row of the card says where its PR stands ("GitHub is
   working out whether it merges cleanly", "its session is bringing its
   branch up to date with dev", "merged"), and the card's one button is
-  **Stop merging** (`"action":"stop"`: nothing more is merged). The state
+  **Stop merging** (`"action":"stop"`: nothing more is merged, nor anything
+  asked of a session; a look under way asks for it once more right before it
+  acts). The state
   carries every chain as `merges` (`{id, card, space, by, links: [{key,
   number, base, step: {step, why}, line}], over, stopped}`), the ones that
   ended for an hour.
