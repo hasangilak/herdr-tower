@@ -270,6 +270,11 @@ impl Book {
         self.asked.get_mut(address).filter(|a| a.at_ms == at_ms)
     }
 
+    /// A question of the tower's isn't over there yet: its answer is to come, or somebody is about to hear it.
+    fn waits(&self, address: &str) -> bool {
+        self.waited.contains_key(address) || self.asked.get(address).is_some_and(|a| !a.told || a.pressed_ms.is_some())
+    }
+
     /// Nobody looks after the question asked at `at_ms` any more.
     fn drop_it(&mut self, address: &str, at_ms: u64) {
         if self.entry(address, at_ms).is_some() {
@@ -635,6 +640,9 @@ fn adopt(address: &str) {
     b.save();
 }
 
+/// Why nothing is asked while an earlier question of the tower's isn't over.
+const NOT_ANSWERED: &str = "the side question before this one isn't answered yet";
+
 /// Asks a working Claude Code session `question` with `/btw`, and closes its
 /// panel. Err: why there is no answer now (said with the fallback). One that
 /// comes later goes to `from`, the session that asks, and into the record.
@@ -642,10 +650,16 @@ fn adopt(address: &str) {
 /// Where a side chat of the user's own is open, also one that is hidden now,
 /// nothing is asked: it would go into that.
 pub fn ask(address: &str, question: &str, from: Option<&str>) -> Result<String, String> {
-    // (One of the tower's own is out of the way first, when that can be.)
-    if matches!(screen_of(address).as_deref().and_then(open), Some(Open::Chat(_))) {
+    if book().waits(address) {
+        return Err(NOT_ANSWERED.into());
+    }
+    // (One of the tower's own is out of the way first, when that can be: never one with an answer still to come.)
+    if matches!(screen_of(address).as_deref().and_then(open), Some(Open::Chat(c)) if c.typing == Typing::Chat) {
         adopt(address);
-        let _ = make_way(address);
+        let told = book().asked.get(address).filter(|a| a.told).map(|a| a.at_ms);
+        if let Some(at_ms) = told {
+            let _ = look(address, at_ms, true);
+        }
     }
     // Whatever is at its terminal now is over first: what follows is looked at as it is when this is typed.
     let typing = hc::typing_within(address, hc::HISTORY_ENDS).map_err(|e| format!("it couldn't be typed: {e}"))?;
@@ -669,8 +683,8 @@ pub fn ask(address: &str, question: &str, from: Option<&str>) -> Result<String, 
     {
         // (On disk before it is typed.)
         let mut b = book();
-        if b.asked.get(address).is_some_and(|a| !a.told || a.pressed_ms.is_some()) {
-            return Err("the side question before this one isn't answered yet".into());
+        if b.waits(address) {
+            return Err(NOT_ANSWERED.into());
         }
         b.asked.insert(address.to_string(), Asked { question: question.clone(), from: from.map(String::from), at_ms, mine, ..Default::default() });
         b.waited.insert(address.to_string(), at_ms);
@@ -951,12 +965,17 @@ pub mod tests {
     pub static KEYS: Mutex<BTreeMap<String, Vec<String>>> = Mutex::new(BTreeMap::new());
     /// What shows there once the screen was read.
     static NEXT: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+    /// What somebody else asks there in the moment the screen is read.
+    static COMES: Mutex<BTreeMap<String, Asked>> = Mutex::new(BTreeMap::new());
 
     pub fn shown(address: &str) -> String {
         let mut screens = SCREENS.lock().unwrap_or_else(|e| e.into_inner());
         let now = screens.get(address).cloned().unwrap_or("❯ ".into());
         if let Some(next) = NEXT.lock().unwrap_or_else(|e| e.into_inner()).remove(address) {
             screens.insert(address.into(), next);
+        }
+        if let Some(a) = COMES.lock().unwrap_or_else(|e| e.into_inner()).remove(address) {
+            book().asked.insert(address.into(), a);
         }
         now
     }
@@ -1794,6 +1813,49 @@ pub mod tests {
             SCREENS.lock().unwrap().remove(at);
             KEYS.lock().unwrap().remove(at);
         }
+    }
+
+    /// A second question while the first one's answer is being written, or was just told and not heard yet: it isn't
+    /// asked, and the chat stays, else that answer would be cut off and nobody would get it.
+    #[test]
+    fn a_question_doesnt_close_the_chat_another_one_waits_in() {
+        let coming = ["", " ❯ is the roof tight?", "", " ✳ Answering…"];
+        for (at, shown, told, waited) in [
+            ("cw1", beside(&[], &coming, None, COMING), false, true),
+            ("cw2", framed(&[], &coming, None, COMING), false, false),
+            ("cw3", beside(&[], &ROOF, None, IN_CHAT), true, true),
+        ] {
+            SCREENS.lock().unwrap().insert(at.into(), shown);
+            let at_ms = crate::history::now_ms();
+            {
+                let mut b = book();
+                b.asked.insert(at.into(), Asked { question: ROOF_Q.into(), at_ms, told, ..Default::default() });
+                if waited {
+                    b.waited.insert(at.into(), at_ms);
+                    b.ended.insert(at.into(), End { answer: "It is.".into(), ..Default::default() });
+                }
+            }
+            assert_eq!(ask(at, "and the door?", None), Err(NOT_ANSWERED.to_string()), "{at}");
+            assert_eq!(KEYS.lock().unwrap().remove(at), None, "{at}");
+            let mut b = book();
+            assert_eq!(b.asked.remove(at).map(|a| a.at_ms), Some(at_ms), "{at}");
+            assert_eq!((b.waited.remove(at).is_some(), b.ended.remove(at).is_some()), (waited, waited), "{at}: whoever waits still hears it");
+            drop(b);
+            SCREENS.lock().unwrap().remove(at);
+        }
+        // Asked by somebody else in this very moment: its chat stays as well.
+        SCREENS.lock().unwrap().insert("cw5".into(), beside(&[], &coming, None, COMING));
+        COMES.lock().unwrap().insert("cw5".into(), Asked { question: ROOF_Q.into(), at_ms: crate::history::now_ms(), ..Default::default() });
+        assert!(ask("cw5", "and the door?", None).is_err());
+        assert_eq!((KEYS.lock().unwrap().remove("cw5"), book().asked.remove("cw5").map(|a| a.question)), (None, Some(ROOF_Q.to_string())));
+        SCREENS.lock().unwrap().remove("cw5");
+        // One that was told and heard is cleared away first.
+        SCREENS.lock().unwrap().insert("cw4".into(), beside(&[], &ROOF, None, IN_CHAT));
+        book().asked.insert("cw4".into(), Asked { question: ROOF_Q.into(), at_ms: crate::history::now_ms(), told: true, ..Default::default() });
+        assert_ne!(ask("cw4", "and the door?", None), Err(NOT_ANSWERED.to_string()));
+        assert_eq!(KEYS.lock().unwrap().remove("cw4"), Some(all(&[X])));
+        book().asked.remove("cw4");
+        SCREENS.lock().unwrap().remove("cw4");
     }
 
     /// None of the tower's questions goes into a chat of the user's, also when that is hidden now.
