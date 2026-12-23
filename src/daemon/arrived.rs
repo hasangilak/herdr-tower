@@ -532,6 +532,14 @@ mod tests {
         for (said, text) in [("Paint boat 3, 1", "1"), ("Paint the pier. no", "no"), ("and the oarsyes please", "yes please"), ("1", "1")] {
             assert!(ends_with(said, text), "{said:?} {text:?}");
         }
+        // So such a line is the user's own, also when the answer went in right behind half a word: they
+        // hear of it, and nothing is typed again. While it waits, nobody can tell whose it is.
+        for (n, (line, hand)) in [(by("human", 20, "Fix #31"), theirs), (by("human", 20, "and the oars1"), theirs), (waits(20, "and the oars1"), None), (by("human", 20, "and the oars 1"), behind)].into_iter().enumerate() {
+            let p = file(&format!("short{n}"), &[]);
+            let from = [ended(&p)];
+            add(&p, &[line]);
+            assert_eq!(typed_there("1", &from, ms(15), &typed_by_the_tower), hand, "{n}");
+        }
     }
 
     /// What Claude Code writes down in other words isn't "not there": nobody

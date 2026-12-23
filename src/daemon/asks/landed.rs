@@ -1055,6 +1055,26 @@ mod tests {
         assert!(s.user.lock().unwrap()[told].ends_with(&format!("didn't go in: an answer to its next question took its place.\n\nYou wrote: \"{YES}\"")), "{:?}", s.user.lock().unwrap());
     }
 
+    /// The tower's own that loses its place so goes back to the tower: nothing of the user's was
+    /// lost, and the question it was for is no card of theirs, as its session asks another by now.
+    #[test]
+    fn a_towers_own_answer_that_loses_its_place_is_its_own_to_hear() {
+        let mut s = shed(&says(&[Some(true)]));
+        let brain = Said::default();
+        let b = brain.clone();
+        s.a.brain = Arc::new(move |text: &str| b.lock().unwrap().push(text.to_string()));
+        let at_work = json!({ "terminal_id": "x", "state": "live", "status": { "state": "working" }, "turn": 4, "created_ms": 1 });
+        let (q, card) = s.asked("tw-land155");
+        s.a.reply_to(&s.a.get(&q.id).unwrap(), &own("Yes, by name."), false, Some(at_work.clone())).unwrap();
+        let mut next = questions::text_set("tw-land155", "boats", "The oars are counted. Shall I list them?", "");
+        (next.at_ms, next.created_ms) = (crate::history::now_ms(), Some(1));
+        let next = s.a.asked_after(next, true);
+        let told = s.told();
+        s.answer_in(&next, NO, at_work).unwrap();
+        let heard = brain.lock().unwrap().iter().filter(|t| t.contains("Yes, by name.") && t.contains("took its place") && t.contains("nothing for the user")).count();
+        assert_eq!((s.told(), heard, s.back(&q, &card), s.a.waiting_answers().len()), (told, 1, false, 1), "{:?}", brain.lock().unwrap());
+    }
+
     /// The card is open again and has what the user answered in the same change of the book: whoever
     /// is told of it in that moment has both. (Another session's question stands on it: that one's answers do.)
     #[test]

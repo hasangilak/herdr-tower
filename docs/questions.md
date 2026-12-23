@@ -233,7 +233,8 @@ after 8 seconds:
 - no card comes back when the whole answer stands at the end of a longer
   message: it went in behind something that stood in the input box already
   (half a line, a stray key), and counts as in. The record says so. (One
-  word that only ends another one, or a number, isn't it: "1" in "#31");
+  word that only ends another one, or a number, isn't it: "1" in "#31". Right
+  behind half a word it can't be told from that, so the user hears of it);
 - none comes back either when its question is over for another reason: the
   user typed there themselves, the session asks something else by now, or it
   has ended. No card says so then, so the user has their words back in a note
