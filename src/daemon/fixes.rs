@@ -1537,7 +1537,11 @@ mod tests {
         let entry = said(&p).unwrap();
         assert_eq!((entry.question.as_str(), entry.label.as_str()), (SHOP, "Resolve conflicts"));
         assert!(entry.note.starts_with("If another session gets this") && !entry.note.contains("log"), "{}", entry.note);
+        // Only while that is what it would send; from one that doesn't say what was shown, as it is.
+        assert!(fixes::still(&p, Some(&entry.text)).is_ok() && fixes::still(&p, None).is_ok());
+        assert!(fixes::still(&Pr { head: "menu-pictures".into(), ..p.clone() }, Some(&entry.text)).is_err());
         assert!(resolve(&prs, &hands, SHOP, "mac", 1_000).unwrap().1);
+        assert!(fixes::still(&prs.get(SHOP).unwrap(), Some(&entry.text)).is_ok(), "somebody is on it: the press itself says so");
         assert_eq!(hands.told.lock().unwrap().iter().map(|(_, t)| t.clone()).collect::<Vec<_>>(), [entry.text]);
         assert_eq!(said(&prs.get(SHOP).unwrap()), None, "its session is on it: no button");
         // With no session of its own it is worded for another one from the start.

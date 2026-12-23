@@ -485,7 +485,7 @@ impl Panel {
         }
         let k = key.to_string();
         let task = cx.background_executor().spawn(async move {
-            let r = crate::protocol::send(&crate::protocol::Request::ResolvePr { pr: k, by: "mac".into() });
+            let r = crate::protocol::send(&crate::protocol::Request::ResolvePr { pr: k, sends: None, by: "mac".into() });
             match r {
                 Ok(r) if r.ok => Ok(r.state.unwrap_or_default()),
                 Ok(r) => Err(r.error.unwrap_or_default()),

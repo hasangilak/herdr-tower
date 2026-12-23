@@ -1441,12 +1441,13 @@ impl Lan {
             ("POST", ["prs", owner, repo, n, "resolve"]) => {
                 let key = format!("{owner}/{repo}#{n}");
                 let Some(t) = self.tower() else { return Some(Response::error(503, "starting", "the tower is still starting")) };
-                match t.resolve_pr(&key, &format!("phone:{}", device.id)) {
+                let body = req.json().unwrap_or_default();
+                match t.resolve_pr(&key, body["sends"].as_str(), &format!("phone:{}", device.id)) {
                     Ok(v) => {
                         eprintln!("[phone] {} asked to resolve {key}'s conflicts", device.name);
                         Response::json(200, &v)
                     }
-                    Err(e) => Response::error(409, "not_resolvable", &format!("{e:#}")),
+                    Err(e) => Response::error(409, if e.is::<crate::fixes::Other>() { "changed" } else { "not_resolvable" }, &format!("{e:#}")),
                 }
             }
             ("POST", ["prs", owner, repo, n, "merge"]) => {

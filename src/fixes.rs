@@ -157,6 +157,27 @@ pub fn sends(pr: &Pr) -> Option<crate::decisions::Sends> {
     crate::decisions::Sends::more(&pr.key(), label, text, format!("{log} {other}").trim())
 }
 
+/// A press on that button, which would send another text than the card showed.
+#[derive(Debug)]
+pub struct Other;
+
+impl std::fmt::Display for Other {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Not sent: the PR changed since its card was shown, and so did what this button sends. Please look again.")
+    }
+}
+
+impl std::error::Error for Other {}
+
+/// `shown`: the text the card showed for it, when its sender says so. (With
+/// no button any more, the press itself says why.)
+pub fn still(pr: &Pr, shown: Option<&str>) -> Result<(), Other> {
+    match (shown, sends(pr)) {
+        (Some(shown), Some(now)) if now.text != shown => Err(Other),
+        _ => Ok(()),
+    }
+}
+
 /// Its session's repair of failed checks, asked for or back with the user.
 fn repair(pr: &Pr) -> Option<&Fix> {
     pr.fix.as_ref().filter(|f| f.what == CHECKS)

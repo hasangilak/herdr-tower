@@ -565,7 +565,7 @@ each have their own call and their own event (`GET /v1/decisions`,
 | `PUT /v1/questions-policy` | `{"policy": "normal"\|"keep-moving"\|"ask-everything"}` | Saved in the Mac's config. |
 | `POST /v1/prs/{owner}/{repo}/{number}/confirm` | `{}` | Step one of a merge: GitHub is asked again, and the answer says what merging would do: `{"token","expires_ms","pr":{…},"method":"merge"\|"squash"\|"rebase","can":bool,"blocked":null\|"why","needs_override":null\|"what fails","warnings":["…"]}`. Show it to the user; the token is for this phone, this PR and its head commit as shown, for two minutes, once. `404 no_pr`, `503 github`. |
 | `POST /v1/prs/{owner}/{repo}/{number}/merge` | `{"token":"…"}` or `{"token":"…","override":true}` | Step two: merges with the repo's default method, pinned to the commit confirmed, never forced. `override: true` only after the user said a second time that the failing checks are unrelated. `200 {"merged":true,"pr":{…}}`; `403 bad_token` (missing, used, another PR or device, expired: confirm again); `409 {"error":{"code":"blocked"\|"needs_override"\|"changed"\|"merge_failed","message":"…"}}` (`changed`: new commits since the confirmation; `merge_failed`: GitHub refused, e.g. a required review). The token is used up either way. |
-| `POST /v1/prs/{owner}/{repo}/{number}/resolve` | `{}` | "Resolve conflicts" on the merge sheet of a PR that conflicts with its base (or is behind it, when the repo wants branches up to date), or "Have it repaired" for a check that really ran and failed on a branch that isn't `dev` or `main` itself (then the session is told the check and the lines that failed, and `line` reads "Being repaired by <session>: its failed check CI / lint."): its own session (else another of its space in its repo, for a failed check only one that is free and neither a reviewer nor a planner; else one started in the space's worktree of the repo) is asked through the queue to merge the latest base into its branch, resolve the conflicts, re-run its checks and push. It never merges: once GitHub says the PR merges cleanly, it is the user's to merge again, on its merge card as before. A fresh try even after one came back to the user (`fix.back`). `200 {"asked":true\|false,"line":"Being fixed by <session>: resolving its conflicts with dev.","fix":{…},"pr":{…}}` (`asked: false`: a session is on it already, or one is being asked, nothing sent twice); `409 not_resolvable` (no conflicts GitHub knows of, not open, a "Merge all" chain is merging it, or nobody could be asked: `message` says which). Show the button when the PR's `mergeable` is `conflicting` (or `merge_state` is `behind`: "Bring up to date") and no session is on it (`fix` absent, or `fix.back` set); while `fix` is set without `back`, show its `line` instead. While somebody is being asked (starting a session takes up to three minutes) `fix` is there with an empty `to` and `asking`, and the line reads "A session is being asked to resolve its conflicts with dev."; if nobody could be asked, `fix.back` says so and the button is back. Towers with it list `resolve` in `features`. |
+| `POST /v1/prs/{owner}/{repo}/{number}/resolve` | `{"sends": "…"}` (optional: the text its card showed) | "Resolve conflicts" on the merge sheet of a PR that conflicts with its base (or is behind it, when the repo wants branches up to date), or "Have it repaired" for a check that really ran and failed on a branch that isn't `dev` or `main` itself (then the session is told the check and the lines that failed, and `line` reads "Being repaired by <session>: its failed check CI / lint."): its own session (else another of its space in its repo, for a failed check only one that is free and neither a reviewer nor a planner; else one started in the space's worktree of the repo) is asked through the queue to merge the latest base into its branch, resolve the conflicts, re-run its checks and push. It never merges: once GitHub says the PR merges cleanly, it is the user's to merge again, on its merge card as before. A fresh try even after one came back to the user (`fix.back`). `200 {"asked":true\|false,"line":"Being fixed by <session>: resolving its conflicts with dev.","fix":{…},"pr":{…}}` (`asked: false`: a session is on it already, or one is being asked, nothing sent twice); `409 not_resolvable` (no conflicts GitHub knows of, not open, a "Merge all" chain is merging it, or nobody could be asked: `message` says which). Show the button when the PR's `mergeable` is `conflicting` (or `merge_state` is `behind`: "Bring up to date") and no session is on it (`fix` absent, or `fix.back` set); while `fix` is set without `back`, show its `line` instead. While somebody is being asked (starting a session takes up to three minutes) `fix` is there with an empty `to` and `asking`, and the line reads "A session is being asked to resolve its conflicts with dev."; if nobody could be asked, `fix.back` says so and the button is back. Towers with it list `resolve` in `features`. |
 | `POST /v1/questions/{id}/interpret` | `{"tab":0,"text":"the second one"}` | `{"tab","choice":{"options":[1],"other":null}}`: a spoken answer as a choice, to show before sending. |
 | `POST /v1/questions/{id}/voice?tab=N` | a WAV take | `{"tab","heard","choice"}`: transcribed by the Mac's Whisper, then as `interpret`. |
 | `PATCH /v1/device` (or `PUT`) | `{"name": "Work phone"}` | Renames this phone (as Settings > Phone and `tower phone rename` do). `200 {"device": {"id", "name"}}`; `400 bad_name` (empty). |
@@ -1196,7 +1196,7 @@ of one repo waiting for a merge in one space are one decision.
   "summary": "",                     // what it is about in a sentence or two: show it whole, under the title
   "full": "",                        // all there is to read, when the card shows less of it: offer it ("Full message")
   "detail": "",                      // more to read before deciding: the command, the plan; "" when none
-  "sends": [],                       // what a button sends beyond what it says: {"question", "label", "text", "note"}
+  "sends": [],                       // what a button sends beyond what it says: {"question", "tab", "choice", "label", "text", "note"}
   "why": "design",
   "does": ["unsure"],                // what an answer does that can't be taken back: "merge", "deploy", "delete", "spend", "secrets"; "unsure" when none was found
   "options": [
@@ -1227,6 +1227,11 @@ way gets an answer nobody chose. So send with every tapped answer
 
 - `label` with `choice`: the words of that answer as the card showed them
   (`shown`, the question set's id, with `answers`).
+- `sends` with `choice`: the `text` of that answer's entry in the card's
+  `sends`, as it was shown, and `""` when it had none (with several
+  questions, a list with each question's). `409 changed` when another text
+  would go in by now. The press on a PR's own button takes it too
+  (`/v1/prs/{owner}/{repo}/{number}/resolve`). Left out, only `label` is compared.
 - `shown_ms`: how long the card, with these answers in these places, had
   stood still in view when the finger went **down**, by a clock that only
   goes forward. From 0 again when another card or question takes its place,
@@ -1325,13 +1330,17 @@ On a `merge` card, offer a text field under its PRs ("Ask for a change to this P
   whenever there is nothing more. A tower from before this has no `detail`:
   read a missing one as `""`.
 - `sends`: what a button sends, for each one that sends more than it says:
-  a list of `{"question","label","text","note"}`, in the order of the
+  a list of `{"question","tab","choice","label","text","note"}`, in the order of the
   buttons. Offer it on the card (never only in a notification), before the
   button is pressed.
   - `text` is what goes in, to the letter and never cut: plain text, with its
     line breaks. Draw it as it is and not as markdown, which would leave out
     marks, tags and addresses. It can be long (a repair's request has about
     1500 characters): let it scroll.
+  - `choice` is the button's number, the one a press sends: its place in
+    `options`; on a question's card its place among the recommendations of
+    its question, whose number in the set is `tab` (from 0). A PR's own
+    button has neither: it has one entry at most, found by the PR's key.
   - `label` is the button's: an option's `label`, or that of a button the
     apps draw themselves (`Resolve conflicts`, `Bring up to date`, `Have it
     repaired`). `Try again` and `Look into it` are options.
@@ -1356,7 +1365,8 @@ On a `merge` card, offer a text field under its PRs ("Ask for a change to this P
   with `account:`) every option has one, because a sentence goes in with each.
   An entry changes only when what its button sends does: another session or a
   detail added to the card is no change of it. So compare `label` and `text`
-  with what was shown when a button is pressed, not `detail`. `[]` when every
+  with what was shown when a button is pressed, not `detail`, and send the
+  text along (`sends` of an answer, under "An answer that was meant"). `[]` when every
   button says all it sends, and once the card is over. A tower from before
   this has no `sends`: show nothing, as before.
 - `why`: the reason a question went to the user (the tower's words), the

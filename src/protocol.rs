@@ -211,6 +211,9 @@ pub enum Request {
     /// base in, resolve, re-run its checks and push (`fixes::resolve`).
     ResolvePr {
         pr: String,
+        /// What its card said the button sends (`fixes::sends`): another text by now, and nothing is asked.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sends: Option<String>,
         /// Who asked: `mac`, `phone:<device>`, `cli`.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         by: String,

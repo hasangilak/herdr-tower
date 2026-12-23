@@ -1101,6 +1101,12 @@ impl Decisions {
         {
             return Err(Refused::Changed(format!("Not sent: this card changed since it was shown. Its answer {} is “{}” now. Please look again.", n + 1, d.options[n as usize].label.trim())));
         }
+        // And what goes in with it, from one that says what the card showed there (`Decision::sends_now`).
+        if let (Some(n), Some(shown)) = (body.get("choice").and_then(Value::as_u64), body.get("sends").filter(|s| !s.is_null()))
+            && !d.sends_still(n as usize, shown)
+        {
+            return Err(Refused::Changed(format!("Not sent: this card changed since it was shown. What its answer {} sends is another text now. Please look again.", n + 1)));
+        }
         match act {
             Act::Questions { sets, answers, submit } => {
                 let answers: Vec<crate::questions::Answer> = match serde_json::from_value(answers) {
@@ -1672,7 +1678,9 @@ pub(super) mod tests {
                 let id = make(&d);
                 let card = d.get(&id).unwrap();
                 let label = card.options[n].label.clone();
-                let said = card.view(false)["sends"].as_array().unwrap().iter().find(|e| e["label"] == label.as_str()).map(|e| e["text"].as_str().unwrap().to_string());
+                let said = card.view(false)["sends"].as_array().unwrap().iter().find(|e| e["choice"] == n).map(|e| (e["label"].as_str().unwrap().to_string(), e["text"].as_str().unwrap().to_string()));
+                assert!(said.as_ref().is_none_or(|(l, _)| *l == label));
+                let said = said.map(|(_, text)| text);
                 assert_eq!(said.is_some(), want.is_some(), "{kind}, {label}: {said:?}");
                 let out: Mutex<Vec<String>> = Mutex::default();
                 let put = |text: &str| out.lock().unwrap().push(text.to_string());
@@ -1692,7 +1700,15 @@ pub(super) mod tests {
                     put(answer);
                     Ok(json!({}))
                 };
-                d.answer_with(&id, &json!({ "choice": n }), true, &Carry { asks: &asks(&s), send: &send, agenda: &agenda, reopen: &reopen, accounts: &accounts, plan: &plan }).unwrap();
+                let asks = asks(&s);
+                let carry = Carry { asks: &asks, send: &send, agenda: &agenda, reopen: &reopen, accounts: &accounts, plan: &plan };
+                // From one that says what was shown: another text by now, or one that came since, and nothing goes out.
+                let shown = said.clone().unwrap_or_default();
+                for other in [json!("Another text."), json!(["Another text."]), json!([shown, "and more"])].into_iter().chain((!shown.is_empty()).then(|| json!(""))) {
+                    let no = d.answer_with(&id, &json!({ "choice": n, "label": label, "sends": other }), true, &carry);
+                    assert!(matches!(no, Err(Refused::Changed(_))) && out.lock().unwrap().is_empty() && d.get(&id).unwrap().closed_ms.is_none(), "{kind}, {label}: {no:?}");
+                }
+                d.answer_with(&id, &json!({ "choice": n, "label": label, "sends": said }), true, &carry).unwrap();
                 let _ = std::fs::remove_file(&file);
                 let out = out.into_inner().unwrap();
                 match said {

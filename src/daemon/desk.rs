@@ -23,8 +23,8 @@ fn answered(r: Response) -> Result<Value> {
 }
 
 impl Tower for Daemon {
-    fn resolve_pr(&self, key: &str, by: &str) -> Result<Value> {
-        Daemon::resolve_pr(self, key, by)
+    fn resolve_pr(&self, key: &str, shown: Option<&str>, by: &str) -> Result<Value> {
+        Daemon::resolve_pr(self, key, shown, by)
     }
 
     fn decisions(&self, space: Option<&str>, all: bool) -> Value {

@@ -283,6 +283,12 @@ pub struct PrRef {
 pub struct Sends {
     /// What it answers, where the card has several questions or PRs.
     pub question: String,
+    /// The number of that question, on a question's card.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab: Option<usize>,
+    /// The button's number, as a press sends it. A PR's own button has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub choice: Option<usize>,
     /// The button's.
     pub label: String,
     /// What goes in, to the letter.
@@ -295,7 +301,7 @@ impl Sends {
     /// None: the button says all of it, word for word.
     pub fn more(question: &str, label: &str, text: String, note: &str) -> Option<Sends> {
         let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches('.').to_string();
-        (!text.trim().is_empty() && flat(&text) != flat(label)).then(|| Sends { question: question.trim().into(), label: label.trim().into(), text, note: note.into() })
+        (!text.trim().is_empty() && flat(&text) != flat(label)).then(|| Sends { question: question.trim().into(), label: label.trim().into(), text, note: note.into(), ..Default::default() })
     }
 }
 
@@ -737,10 +743,18 @@ impl Decision {
                 Act::ClaudeCode { version, look: true, .. } => (crate::claude_code::finding_of(&version, self.read(), "").what, crate::claude_code::LOOK_DOES),
                 _ => return None,
             };
-            Sends::more("", &o.label, text, note)
+            Some(Sends { choice: Some(n), ..Sends::more("", &o.label, text, note)? })
         };
         let options = self.options.iter().enumerate().filter(|_| own).filter_map(of);
         self.sends.iter().cloned().chain(options).chain(self.prs.iter().filter_map(|p| p.repair.clone())).collect()
+    }
+
+    /// Whether answer `n` still sends what its card showed: `shown`, the text
+    /// of its entry there (`""`: it had none), or a list with each question's.
+    pub fn sends_still(&self, n: usize, shown: &Value) -> bool {
+        let shown = shown.as_array().cloned().unwrap_or_else(|| vec![shown.clone()]);
+        let now: Vec<Value> = self.sends_now().into_iter().filter(|s| s.choice == Some(n)).map(|s| json!(s.text)).collect();
+        shown.into_iter().filter(|t| t != "").eq(now)
     }
 
     /// How it stands now, as far as a hold minds (`Hold::seen`).
@@ -1245,12 +1259,13 @@ fn picked(set: &QuestionSet, t: usize, r: &crate::questions::Rec) -> Option<(Vec
 /// each question's every answer, as the card shows them (`options_of` keeps
 /// only those all its questions have).
 fn sends_of(set: &QuestionSet) -> Vec<Sends> {
-    let of = |t: usize, r: &crate::questions::Rec| {
+    let of = |t: usize, n: usize, r: &crate::questions::Rec| {
         let (picks, typed) = picked(set, t, r)?;
         let sent = picks.into_iter().chain(typed).collect::<Vec<_>>().join(" · ");
-        Sends::more(if set.tabs.len() > 1 { &set.tabs[t].question } else { "" }, &r.label, sent, "")
+        let more = Sends::more(if set.tabs.len() > 1 { &set.tabs[t].question } else { "" }, &r.label, sent, "")?;
+        Some(Sends { tab: Some(t), choice: Some(n), ..more })
     };
-    set.recommendations.iter().flatten().flat_map(|r| r.options.iter().filter_map(move |o| of(r.tab, o))).collect()
+    set.recommendations.iter().flatten().flat_map(|r| r.options.iter().enumerate().filter_map(move |(n, o)| of(r.tab, n, o))).collect()
 }
 
 /// A question decision's title: what its dialog asks now. With several
@@ -3882,8 +3897,9 @@ mod tests {
             for (sends, more) in texts {
                 let (d, v) = view(sends);
                 let Act::Send { text, .. } = act(&d, &json!({ "choice": 0 }), true).unwrap() else { panic!() };
-                let entry = json!([{ "question": "", "label": "Yes", "text": text, "note": "" }]);
+                let entry = json!([{ "question": "", "choice": 0, "label": "Yes", "text": text, "note": "" }]);
                 assert_eq!(v["sends"], if more { entry } else { json!([]) });
+                assert!(d.sends_still(1, &json!("")) && d.sends_still(0, &json!("")) != more && (!more || d.sends_still(0, &json!(text))));
                 assert_eq!((&v["detail"], &v["full"], &v["summary"]), (&plain["detail"], &plain["full"], &plain["summary"]));
             }
         }
@@ -3914,7 +3930,7 @@ mod tests {
         let first = sends(&b);
         for (n, label) in ["Go on", "Leave it"].into_iter().enumerate() {
             let Act::Send { text, .. } = act(b.find(&id).unwrap(), &json!({ "choice": n }), true).unwrap() else { panic!() };
-            assert_eq!(first[n], json!({ "question": "", "label": label, "text": text, "note": "" }));
+            assert_eq!(first[n], json!({ "question": "", "choice": n, "label": label, "text": text, "note": "" }));
             assert!(!text.contains("skip") && text.contains(&format!("the user decided: {label}. Several sessions hear this.")), "{text}");
         }
         let more = b.raise(raise("t2", "GitHub Actions won't start: the payment failed. Merge the menu without its checks?", "The menu's checks never ran.", "Merge it."), 2 * MIN);
@@ -3959,15 +3975,30 @@ mod tests {
             assert_eq!(back, b);
             b.find(&id).unwrap().view(false)["sends"].clone()
         };
-        let entry = |question: &str, label: &str, text: &str| json!({ "question": question, "label": label, "text": text, "note": "" });
+        let entry = |tab: usize, n: usize, question: &str, label: &str, text: &str| json!({ "question": question, "tab": tab, "choice": n, "label": label, "text": text, "note": "" });
         assert_eq!(
             card(&set),
             json!([
-                entry("Shall I open it to guests?", "Not yet", "Not yet. Close the old page too."),
-                entry("Shall I open it to guests?", "Ask me again tomorrow", "Wait until tomorrow, then ask again."),
-                entry("Which colour?", "Blue", "Blue, and change the shop to it."),
+                entry(0, 1, "Shall I open it to guests?", "Not yet", "Not yet. Close the old page too."),
+                entry(0, 2, "Shall I open it to guests?", "Ask me again tomorrow", "Wait until tomorrow, then ask again."),
+                entry(1, 0, "Which colour?", "Blue", "Blue, and change the shop to it."),
             ])
         );
+        // A press names what was shown for its number, in each question.
+        let mut b = Book::default();
+        let id = b.sync_questions(&[asked(&set).unwrap()], &|_| State::Stopped, 5).fresh[0].clone();
+        let d = b.find(&id).unwrap();
+        for (n, shown, same) in [
+            (0, json!(["Blue, and change the shop to it."]), true),
+            (0, json!(["", "Blue, and change the shop to it."]), true),
+            (0, json!("Blue, and change the shop to it."), true),
+            (0, json!(""), false),
+            (0, json!(["Blue."]), false),
+            (1, json!("Not yet. Close the old page too."), true),
+            (1, json!("Not yet."), false),
+        ] {
+            assert_eq!(d.sends_still(n, &shown), same, "{n}: {shown}");
+        }
         // In a session's dialog: what it picks there, in the dialog's words.
         let dialog = |choice: Value| {
             let options = ["Keep the page", "Delete the page"].map(|l| questions::Opt { label: l.into(), ..Default::default() }).to_vec();
@@ -3990,12 +4021,12 @@ mod tests {
             (json!("Keep it, and hide it"), "Keep it, and hide it"),
         ] {
             let set = dialog(choice.clone());
-            assert_eq!(card(&set), json!([entry("", "Keep the page", sends)]), "{choice}");
+            assert_eq!(card(&set), json!([entry(0, 0, "", "Keep the page", sends)]), "{choice}");
             assert_eq!(options_of(&set)[0].picks, if sends == "Delete the page" { sends } else { "" }, "{choice}");
         }
         let mut several = dialog(json!({ "options": [0, 1], "other": "and the old list" }));
         several.tabs[0].multi = true;
-        assert_eq!(card(&several), json!([entry("", "Keep the page", "Keep the page · Delete the page · and the old list")]));
+        assert_eq!(card(&several), json!([entry(0, 0, "", "Keep the page", "Keep the page · Delete the page · and the old list")]));
         assert_eq!(options_of(&several)[0].picks, "Delete the page");
     }
 

@@ -1980,7 +1980,7 @@ fn track_cmd(pr: &str, session: Option<&str>, space: Option<&str>, as_json: bool
 /// `tower pr cant-fix <pr> "<why>"`, `tower pr resolve <pr>`.
 fn pr_cmd(action: &str, pr: &str, why: &str) -> Result<()> {
     if action == "resolve" {
-        let r = protocol::send(&Request::ResolvePr { pr: pr.trim().to_string(), by: "cli".into() })?;
+        let r = protocol::send(&Request::ResolvePr { pr: pr.trim().to_string(), sends: None, by: "cli".into() })?;
         if !r.ok {
             bail!("{}", r.error.unwrap_or_default());
         }
