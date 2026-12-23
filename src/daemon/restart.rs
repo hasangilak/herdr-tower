@@ -2171,6 +2171,15 @@ mod tests {
         b.set(|s| s.stuck = "/effort");
         b.pass(24);
         assert_eq!((b.see(|s| s.hung), b.cards().len()), (4, 0));
+        // The same where /restart went in and did nothing.
+        let b = Bench::new("rs73").with(|s| (s.stuck, s.does) = ("/effort", Does::Nothing));
+        b.pass(12);
+        b.set(|s| s.stuck = "");
+        b.pass(12);
+        assert_eq!((b.see(|s| s.hung), b.restarts()), (2, 1));
+        b.set(|s| s.stuck = "/effort");
+        b.pass(25);
+        assert_eq!((b.see(|s| s.hung), b.cards().len()), (4, 0));
         // Told that it stays, it is restarted after all and isn't as it was: that card is the one left.
         let b = Bench::new("rs67").with(|s| s.stuck = "/");
         b.pass(30);
