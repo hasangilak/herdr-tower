@@ -2569,7 +2569,7 @@ impl Asks {
             self.event("closed", None, &c.id);
         }
         if stands {
-            self.escalate(&set.id, withdrawn::STANDS);
+            self.escalate_undecided(&set.id, withdrawn::STANDS);
             return self.get(&set.id).unwrap_or(set);
         }
         // The user's with nothing to tap (a wait, a question after their own turn): its answers first.
@@ -3612,10 +3612,20 @@ impl Asks {
 
     /// Goes to the user after all (unless it can't: answered, the user typing it).
     fn escalate(&self, id: &str, why: &str) {
+        self.escalate_when(id, why, |_| true);
+    }
+
+    /// The same for what nobody has decided yet. Two may find that at once (a wait that is over, and the prompt read
+    /// again): the first one tells the user, and only that one.
+    fn escalate_undecided(&self, id: &str, why: &str) {
+        self.escalate_when(id, why, |s| s.state == card::SetState::default());
+    }
+
+    fn escalate_when(&self, id: &str, why: &str, still: impl Fn(&QuestionSet) -> bool) {
         let until_ms = self.clock.now() + self.waits.own_ms;
         let set = {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(s) = i.sets.iter_mut().find(|s| s.id == id) else { return };
+            let Some(s) = i.sets.iter_mut().find(|s| s.id == id && still(s)) else { return };
             if let Err(e) = card::apply(s, &Ev::Escalate) {
                 eprintln!("[questions] {id} isn't escalated ({why}): {e}");
                 return;
