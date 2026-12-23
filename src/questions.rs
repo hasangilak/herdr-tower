@@ -2201,7 +2201,8 @@ const OUTRIGHT: [&str; 14] = [
 ];
 
 /// `sentence` in lower case, without what it says is not asked of the user:
-/// "Nothing is waiting for you here", "you don't need to merge it", "it was
+/// "Nothing is waiting for you here", "you don't need to merge it", "nothing
+/// that you have to check", "it was
 /// waiting for your yes", "it isn't waiting for you", and a quoted "Waiting
 /// for you:". Only that part goes, so "Nothing has changed: it still needs
 /// your merge" and "You don't need to merge it, but I need your yes" ask as
@@ -2259,7 +2260,12 @@ fn without_what_is_not_asked(sentence: &str) -> String {
             at.is_some_and(|i| !after[..i].contains(" to "))
         });
         let spared = [" you don't need ", " you don't have to ", " you needn't ", " you do not need ", " you do not have to "].iter().any(|n| p.contains(n));
-        !(none || (spared && !p.contains(" if ")))
+        // "Nothing else that you have to check", "nothing you must sign".
+        let needless = p.split_once(" nothing ").is_some_and(|(_, after)| {
+            let mut w = after.split(' ').skip_while(|w| ["else", "more", "left", "that"].contains(w));
+            w.next() == Some("you") && matches!((w.next(), w.next()), (Some("must"), _) | (Some("need" | "have"), Some("to")))
+        });
+        !(none || ((spared || needless) && !p.contains(" if ")))
     });
     format!(" {} ", parts.concat().trim())
 }
@@ -6978,6 +6984,9 @@ mod tests {
             "The menu session was waiting for your word to print the labels, so I told it that they are printed.",
             "Its review isn't over, so it isn't waiting for you yet.",
             "The nightly isn't what I'm waiting for any more: the switch stays off until the tower writes that the user confirmed it.",
+            "Until the reviewer of the boat list is back, I've nothing left to sort, and nothing you need to check either.",
+            "There's nothing else that you have to check: the reviewer has the boat list.",
+            "Nothing you must decide today, as the review comes first.",
             "I'll also move the \"Waiting for you:\" line into the new row, so it isn't lost.",
             "I'll also move the \u{201c}Waiting for you:\u{201d} line into the new row, so it isn't lost.",
         ] {
@@ -7006,8 +7015,16 @@ mod tests {
             "The card says \"Waiting for you:\", and please check that it does on your phone.",
             "Please confirm \"Delete the test orders\".",
             "None of the labels is printed yet, and that needs your OK.",
+            "There's nothing you need to test for PR #12, but the price list needs your yes.",
+            "Nothing you have to install, and please check the price list on your phone.",
+            "With nothing left to sort you need to check the price list.",
+            "Nothing there must change before you approve the price list.",
         ] {
             assert!(waits_for_user(m).is_some(), "{m}");
+        }
+        // Whether something is left, no rule of words tells: the tower reads it.
+        for m in ["Nothing you have to test but the merge of PR #12.", "There's nothing you need to test for PR #12, but PR #14 waits for your merge."] {
+            assert!(waits_for_user(m).is_none() && in_doubt(&turn_question("t1", "web", m, "").unwrap()), "{m}");
         }
     }
 
