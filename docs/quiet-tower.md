@@ -2104,6 +2104,9 @@ known** (`src/kept.rs`), and that is never taken for empty:
   counts as finished. Reviews: none begins, moves or ends, and no new PR is
   taken in, as it would have no reviewer. A PR found meanwhile is taken in
   afterwards.
+- That is about a file the tower doesn't know. What it read once in this
+  run it knows better than the file (nobody else writes them): PRs and
+  reviews spoiled meanwhile are written anew from that, without a card.
 - It is tried every five seconds (`src/daemon/unread.rs`). After a minute
   one card per file says which one, since when and why, and what waits. It
   closes by itself once the file reads.

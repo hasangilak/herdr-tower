@@ -2389,7 +2389,7 @@ impl Prs {
     pub fn reown(&self, sessions: &[Claimant]) -> Vec<String> {
         let mut moved = vec![];
         for pr in self.list().into_iter().filter(Pr::open) {
-            if let Some(o) = opener(&pr, None, sessions).filter(|o| o.address != pr.session) {
+            if let Some(o) = opener(&pr, None, sessions).filter(|o| o.address != pr.session || pr.strangers.contains(&o.address)) {
                 moved.push(pr.key());
                 self.own(&pr.key(), o);
             }
@@ -2445,7 +2445,7 @@ impl Prs {
             if let Some(mut pr) = self.get(&k) {
                 // Another's (as far as the tower knew): moved to this one if its own `gh pr create` opened it.
                 if pr.open()
-                    && pr.session != session
+                    && (pr.session != session || pr.strangers.iter().any(|a| a == session))
                     && let Some(o) = owner.and_then(|f| f(&pr, session, true))
                 {
                     self.own(&k, &o);
@@ -2597,7 +2597,7 @@ impl Prs {
         }
         let how = match self.get(&k) {
             Some(pr) if !pr.open() && pr.state != "merged" => bail!("{k} is {}: only an open or merged PR is tracked", if pr.state.is_empty() { "closed" } else { &pr.state }),
-            Some(pr) if pr.session == session && (space.is_none() || pr.space.as_deref() == space) => "already",
+            Some(pr) if pr.session == session && !pr.strangers.iter().any(|a| a == session) && (space.is_none() || pr.space.as_deref() == space) => "already",
             Some(pr) => {
                 let o = Claimant { address: session.into(), name: if name.is_empty() { pr.name.clone() } else { name.into() }, space: space.map(String::from).or(pr.space.clone()), ..Default::default() };
                 self.own(&pr.key(), &o);

@@ -2234,10 +2234,33 @@ mod tests {
         let f = p.fix.unwrap();
         assert_eq!((f.to.as_str(), s.told()), ("t7", 2));
         assert!(!p.base.is_empty() && f.base == p.base, "the branch its request names");
-        // The one that is there now has it itself.
-        let s = gone("another-there-its");
-        s.prs.carry_over("t5", "t5", "shop-two", None);
-        assert_eq!(s.conflicts("a1", 3).fix.unwrap().to, "t5");
+        // The one that is there now has it itself: a command says so, its transcript has the `gh pr create`
+        // (looked at every minute), or its turn ends on it.
+        let two = || crate::prs::Claimant { address: "t5".into(), name: "shop-two".into(), space: Some("menu".into()), created: Some(vec![("acme/shop".into(), 12)]), ..Default::default() };
+        let track = |s: &Shop, space: Option<&str>| s.prs.track("acme/shop", 12, "t5", "shop-two", space).unwrap().1;
+        type Way<'a> = &'a dyn Fn(&Shop);
+        let ways: [(&str, Way); 5] = [
+            ("nobody", &|_| ()),
+            ("said", &|s| assert_eq!((track(s, None), track(s, None)), ("moved", "already"))),
+            ("said-space", &|s| assert_eq!(track(s, Some("menu")), "moved")),
+            ("created", &|s| assert_eq!((s.prs.reown(&[two()]), s.prs.reown(&[two()])), (vec![SHOP.to_string()], vec![]))),
+            ("turn", &|s| {
+                s.prs.on_owner(Box::new(move |_, _, _| Some(two())));
+                s.prs.mentioned(&[("acme/shop".into(), 12)], "t5", "shop-two", Some("menu"), true);
+            }),
+        ];
+        for (way, has_it) in ways {
+            let s = gone(&format!("another-there-its-{way}"));
+            // (Taken back: the queue knows those words no more, and the same may go in.)
+            s.hands.told.lock().unwrap().clear();
+            has_it(&s);
+            for min in 3..7 {
+                s.conflicts("a1", min);
+            }
+            let (p, its) = (s.prs.get(SHOP).unwrap(), way != "nobody");
+            assert_eq!((p.strangers.is_empty(), back(&p), s.told()), (its, (!its).then_some(NOBODY), usize::from(its)), "{way}");
+            assert!(s.hands.told.lock().unwrap().iter().all(|(to, text)| to == "t5" && text.starts_with("Your PR")), "{way}");
+        }
         // A later conflict of a PR that was never handed over: whoever is there, its own session is gone.
         let s = Shop::new("another-there-later", false);
         s.prs.put(Pr { waiting: false, strangers: vec!["t5".into()], ..menu("a1", false) }, "found");
