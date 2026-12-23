@@ -403,6 +403,21 @@ pub fn of_pid(pid: u32) -> Option<String> {
     Some(account)
 }
 
+/// Every Claude Code that runs on this Mac, in a terminal of Herdr's or not.
+/// None: `ps` didn't say.
+pub fn claudes() -> Option<Vec<u32>> {
+    let out = std::process::Command::new("ps").args(["-axo", "pid=,comm="]).output().ok().filter(|o| o.status.success())?;
+    Some(claudes_in(&String::from_utf8_lossy(&out.stdout)))
+}
+
+fn claudes_in(ps: &str) -> Vec<u32> {
+    let one = |l: &str| {
+        let (pid, comm) = l.trim().split_once(' ')?;
+        (comm.trim().rsplit('/').next() == Some("claude")).then(|| pid.parse().ok())?
+    };
+    ps.lines().filter_map(one).collect()
+}
+
 /// Whether a terminal (as `hc get` or the `hc events` snapshot has it) is a
 /// Claude Code session on this machine, and its program's pid.
 pub fn claude_pid(t: &Value) -> Option<u32> {
@@ -637,6 +652,12 @@ mod tests {
 
     fn accounts() -> Vec<Account> {
         parse(OUT).accounts
+    }
+
+    #[test]
+    fn the_claude_codes_that_run_are_read_from_ps() {
+        let ps = "  501 /sbin/launchd\n 7001 claude\n 7002 /opt/tools/bin/claude\n 7003 /Applications/Claude.app/Contents/MacOS/Claude\n 7004 claude-notes\n";
+        assert_eq!(claudes_in(ps), [7001, 7002]);
     }
 
     #[test]
