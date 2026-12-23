@@ -37,6 +37,11 @@ pub const BACK_MS: u64 = 60_000;
 pub const OWED_MS: u64 = 30 * 60_000;
 /// When one that couldn't be restarted is tried again: nothing of it changed.
 const AGAIN_MS: [u64; 4] = [30 * 60_000, 2 * 3600_000, 6 * 3600_000, 24 * 3600_000];
+/// When one is, of whose restart nothing went in (something held the typing
+/// up for a moment): soon the first times, then like the others.
+const SOON_MS: [u64; 3] = [3 * 60_000, 5 * 60_000, 10 * 60_000];
+/// After so many of those in a row the user hears that it stays on the old version.
+pub const TELL_AFTER: u32 = 3;
 /// A wake-up or a scheduled prompt may come this much late.
 const LATE_MS: u64 = 2 * 60_000;
 /// An entry that is over is kept this long.
@@ -689,6 +694,12 @@ pub struct Entry {
     /// How often it couldn't be restarted on this update, and when it is tried again.
     pub tries: u32,
     pub again_ms: u64,
+    /// How often in a row nothing of its restart went in.
+    pub missed: u32,
+    /// Nothing said whether `/restart` went in.
+    pub unsure: bool,
+    /// The user was told that it stays on the old version, for now.
+    pub stays: bool,
     /// The history has its refusal.
     pub told: bool,
     /// Its card is open.
@@ -709,6 +720,15 @@ impl Entry {
         self.at_ms = now;
         self.again_ms = now + AGAIN_MS[(self.tries as usize).min(AGAIN_MS.len() - 1)];
         self.tries += 1;
+    }
+
+    /// Nothing of its restart went in: when it is tried again.
+    pub fn not_begun(&mut self, now: u64) {
+        match SOON_MS.get(self.missed as usize) {
+            Some(ms) => (self.stage, self.at_ms, self.again_ms) = (Stage::Later, now, now + ms),
+            None => self.later(now),
+        }
+        self.missed += 1;
     }
 
     /// It said no.
@@ -788,6 +808,18 @@ pub fn closed_line(conversation: &str, e: &Entry) -> String {
 pub fn refused_line(e: &Entry, said: &str) -> String {
     let then = if e.stage == Stage::Refused { "It stays on that version" } else { "The tower tries again later" };
     format!("{} still runs Claude Code {}: /restart says \"{}\" {then}.", e.called, e.from, said.trim())
+}
+
+/// The card for one whose restart couldn't be begun, a few times in a row.
+pub fn stays_card(e: &Entry) -> Card {
+    Card {
+        title: format!("{} stays on Claude Code {} for now", e.called, e.from),
+        detail: format!(
+            "The tower couldn't begin its restart on {} so far, and keeps trying. To do it yourself, type `/restart` in its terminal; if ultracode was on there, `/effort ultracode` after it turns it on again.",
+            e.to
+        ),
+        options: vec![("Noted".into(), "nothing is sent to the session".into(), "restart:noted".into(), false)],
+    }
 }
 
 /// The card for one that isn't as it was (`why`: what is wrong, in words).
@@ -1017,6 +1049,13 @@ pub(crate) mod tests {
         assert_eq!(of("Unknown option: status"), None);
         assert!(turned_on("Ultracode on (this session only): dynamic workflows on every task. Effort stays high."));
         assert!(!turned_on("Ultracode isn't available on this model. Options: low, medium, high"));
+    }
+
+    #[test]
+    fn one_that_could_not_be_begun_is_tried_again_within_minutes_and_then_further_apart() {
+        let mut e = Entry::default();
+        let next: Vec<u64> = (0..6).map(|_| (e.not_begun(1_000), (e.again_ms - 1_000) / 60_000).1).collect();
+        assert_eq!((next, e.stage, e.missed), (vec![3, 5, 10, 30, 120, 360], Stage::Later, 6));
     }
 
     #[test]

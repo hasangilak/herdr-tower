@@ -357,6 +357,7 @@ impl Restarts {
         // (By this list: one resumed in a new terminal below isn't in it yet.)
         self.tidy(&sessions);
         self.take_up();
+        self.moved_on();
         // What is begun is finished first, the switch off or not.
         let open: Vec<(String, Entry)> =
             lock(&self.book).sessions.iter().filter(|(_, e)| e.open()).map(|(id, e)| (id.clone(), e.clone())).collect();
@@ -416,6 +417,22 @@ impl Restarts {
         }
     }
 
+    /// Told to stay on the old version, one runs another by now (the tower's
+    /// next try, or the user's own `/restart`): its card goes.
+    fn moved_on(&self) {
+        let w = self.world.as_ref();
+        let told: Vec<(String, Entry)> =
+            lock(&self.book).sessions.iter().filter(|(_, e)| e.stays && !e.open()).map(|(id, e)| (id.clone(), e.clone())).collect();
+        for (id, mut e) in told {
+            let Lookup::Found(t) = w.get(&e.address) else { continue };
+            if w.file(&t).is_some_and(|f| f.conversation != id || f.version != e.from) {
+                w.card(&id, None);
+                e.stays = false;
+                self.put(&id, &e);
+            }
+        }
+    }
+
     /// The book without what is long over, and no card for a session that is
     /// gone (one whose program was lost keeps it: nothing else tells of it).
     fn tidy(&self, sessions: &[Value]) {
@@ -424,9 +441,9 @@ impl Restarts {
         lock(&self.waits).retain(|a, _| live(a));
         let mut b = lock(&self.book);
         let was = b.clone();
-        for (id, e) in b.sessions.iter_mut().filter(|(_, e)| e.card && !e.lost && !live(&e.address)) {
+        for (id, e) in b.sessions.iter_mut().filter(|(_, e)| (e.card && !e.lost || e.stays) && !live(&e.address)) {
             self.world.card(id, None);
-            e.card = false;
+            (e.card, e.stays) = (false, false);
         }
         b.tidy(self.world.now());
         if *b != was {
@@ -552,10 +569,10 @@ impl Restarts {
         let mut e = Entry::default();
         if let Some(was) = lock(&self.book).sessions.get(id) {
             if was.to == newest.to_string() {
-                (e.tries, e.again_ms, e.told) = (was.tries, was.again_ms, was.told);
+                (e.tries, e.again_ms, e.told, e.missed) = (was.tries, was.again_ms, was.told, was.missed);
             }
             // (A card of an update before is still open: it goes with the session.)
-            (e.card, e.lost) = (was.card, was.lost);
+            (e.card, e.lost, e.stays) = (was.card, was.lost, was.stays);
         }
         (e.address, e.called) = (a.to_string(), crate::failover::called(&name, space.as_deref(), None));
         (e.from, e.to) = (r.file.version.clone(), newest.to_string());
@@ -564,8 +581,13 @@ impl Restarts {
             e.later(w.now());
             self.put(id, &e);
         };
+        let not_begun = |mut e: Entry, why: &str| {
+            eprintln!("[restart] {a} ({}) isn't restarted now: {why}", e.called);
+            self.not_begun(id, &mut e);
+            self.put(id, &e);
+        };
         let Some(effort) = self.ask_effort(a, &r.t, "status").ok().and_then(|said| restart::effort_of(&said)) else {
-            return later(e, "/effort status didn't answer");
+            return not_begun(e, "/effort status didn't answer");
         };
         let argv = argv(&r.t);
         let Some((rows, read_to)) = w.rows(&r.t, None) else { return later(e, "its transcript can't be read") };
@@ -614,12 +636,28 @@ impl Restarts {
             Sent::Not(why) => {
                 self.unkeep(&e);
                 e.typed = false;
-                return later(e, &why);
+                return not_begun(e, &why);
             }
             // What the session does tells.
-            Sent::Maybe(why) => eprintln!("[restart] {a}: /restart may not have gone in: {why}"),
+            Sent::Maybe(why) => {
+                eprintln!("[restart] {a}: /restart may not have gone in: {why}");
+                e.unsure = true;
+            }
+        }
+        if !e.unsure {
+            e.missed = 0;
         }
         self.go_on(id, e);
+    }
+
+    /// Nothing of its restart went in: again soon, and after a few times in
+    /// a row the user hears of it, once.
+    fn not_begun(&self, id: &str, e: &mut Entry) {
+        e.not_begun(self.world.now());
+        if e.missed >= restart::TELL_AFTER && !e.stays {
+            e.stays = true;
+            self.world.card(id, Some(restart::stays_card(e)));
+        }
     }
 
     /// Types a command into the session's empty input box, while it is at rest.
@@ -724,7 +762,7 @@ impl Restarts {
         match not {
             Not::Unmoved => {
                 eprintln!("[restart] {} ({}): /restart did nothing", e.address, e.called);
-                e.later(w.now());
+                if e.unsure { self.not_begun(id, e) } else { e.later(w.now()) }
                 Next::Look
             }
             Not::Working => {
@@ -982,7 +1020,7 @@ impl Restarts {
         eprintln!("[restart] {} ({}): {why}: the user is told", e.address, e.called);
         // (Not running any more, its card doesn't go with its terminal.)
         let runs = matches!(self.world.get(&e.address), Lookup::Found(t) if t["state"] == "live" && !crate::reopen::kept_shell(&t));
-        (e.stage, e.card, e.lost) = (Stage::Failed, true, !runs);
+        (e.stage, e.card, e.lost, e.stays) = (Stage::Failed, true, !runs, false);
         self.world.card(id, Some(restart::card(id, e, why)));
         self.world.record(&e.address, &format!("{} isn't as it was after its restart on Claude Code {}: {why}.", e.called, e.to), "failed");
         Next::Look
@@ -1309,6 +1347,9 @@ mod tests {
         reworded: bool,
         /// Typed text goes in, and hc doesn't say so.
         unsaid: bool,
+        /// Typing what starts like this hangs (something else has hold of its terminal), and how often it did.
+        stuck: &'static str,
+        hung: u32,
         /// Herdr doesn't answer for it.
         unreachable: bool,
         /// It writes its session file only once it is past its questions.
@@ -1389,6 +1430,8 @@ mod tests {
             answers: true,
             reworded: false,
             unsaid: false,
+            stuck: "",
+            hung: 0,
             unreachable: false,
             unfiled: false,
             rows: vec![json!({ "type": "assistant", "message": { "model": "claude-sonnet-5-6", "content": [] } }).to_string()],
@@ -1553,6 +1596,11 @@ mod tests {
         fn send(&self, address: &str, text: &str, idle: bool) -> Sent {
             assert!(holds(address), "typed into a session that isn't held");
             let mut all = lock(&self.0);
+            let s = all.sims.get_mut(address).unwrap();
+            if !s.stuck.is_empty() && text.starts_with(s.stuck) {
+                s.hung += 1;
+                return Sent::Maybe("hc send took longer than 8s".into());
+            }
             let before = if text == "/restart" { all.on_send.take() } else { None };
             let s = all.sims.get_mut(address).unwrap();
             if let Some(f) = before {
@@ -1987,10 +2035,77 @@ mod tests {
     }
 
     #[test]
+    fn one_that_could_not_be_typed_into_is_tried_again_within_minutes() {
+        for (a, stuck) in [("rs60", "/effort"), ("rs61", "/restart")] {
+            let b = Bench::new(a).with(|s| s.stuck = stuck);
+            b.pass(7);
+            assert_eq!((b.restarts(), b.see(|s| (s.hung, s.ultra)), b.stage()), (0, (1, true), Some(Stage::Later)), "{stuck}");
+            b.set(|s| s.stuck = "");
+            b.pass(5);
+            assert_eq!((b.restarts(), b.stage()), (1, Some(Stage::Done)), "{stuck}");
+            assert!(b.see(|s| s.ultra && s.version == NEW && !s.keep) && b.cards().is_empty(), "{stuck}");
+        }
+    }
+
+    #[test]
+    fn the_user_hears_once_that_one_stays_on_the_old_version() {
+        let last = |b: &Bench| lock(&b.world.0).cards.last().map(|(_, c)| c.is_some());
+        for (a, stuck) in [("rs62", "/effort"), ("rs63", "/restart")] {
+            let b = Bench::new(a).with(|s| s.stuck = stuck);
+            b.pass(12);
+            assert_eq!((b.see(|s| s.hung), b.cards().len()), (2, 0), "{stuck}: twice is no word to the user yet");
+            b.pass(3 * 24 * 60);
+            assert!(b.see(|s| s.hung > 5), "{stuck}: it goes on trying");
+            assert_eq!((b.cards().len(), last(&b)), (1, Some(true)), "{stuck}");
+            let card = lock(&b.world.0).cards[0].1.clone().unwrap();
+            assert_eq!(card.title, "fix-login (Shop) stays on Claude Code 9.0.1 for now");
+            assert!(card.detail.contains("type `/restart` in its terminal") && card.detail.contains("9.0.2"), "{}", card.detail);
+            // It goes in at last: the card goes, and nothing else is said.
+            b.set(|s| s.stuck = "");
+            b.pass(25 * 60);
+            assert_eq!((b.restarts(), b.stage(), last(&b), b.cards().len()), (1, Some(Stage::Done), Some(false), 1), "{stuck}");
+        }
+        // The user did it by hand, or closed it.
+        let by_hand: fn(&mut Sim) = |s| (s.version, s.ultra, s.over) = (NEW.into(), false, String::new());
+        for (a, then) in [("rs64", by_hand), ("rs65", |s: &mut Sim| s.gone = true)] {
+            let b = Bench::new(a).with(|s| s.stuck = "/");
+            b.pass(30);
+            assert_eq!(last(&b), Some(true), "{a}");
+            b.set(then);
+            b.pass(2);
+            assert_eq!((last(&b), b.cards().len()), (Some(false), 1), "{a}");
+        }
+    }
+
+    #[test]
+    fn only_misses_in_a_row_count_and_a_worse_card_stays() {
+        // Twice nothing went in, then /restart did and was refused for now: counted anew.
+        let busy = "Can't restart while work is running in the background. Wait for it to finish or stop it in /tasks, then try again.";
+        let b = Bench::new("rs66").with(|s| (s.stuck, s.does) = ("/effort", Does::Refuses(busy)));
+        b.pass(12);
+        b.set(|s| s.stuck = "");
+        b.pass(12);
+        assert_eq!((b.see(|s| s.hung), b.restarts()), (2, 1));
+        b.set(|s| s.stuck = "/effort");
+        b.pass(24);
+        assert_eq!((b.see(|s| s.hung), b.cards().len()), (4, 0));
+        // Told that it stays, it is restarted after all and isn't as it was: that card is the one left.
+        let b = Bench::new("rs67").with(|s| s.stuck = "/");
+        b.pass(30);
+        b.set(|s| (s.stuck, s.does, s.still) = ("", Does::LosesEffort, true));
+        b.pass(60);
+        assert_eq!((b.stage(), b.cards().len()), (Some(Stage::Failed), 2));
+        let last = lock(&b.world.0).cards.last().unwrap().1.clone().expect("it was withdrawn");
+        assert_eq!(last.title, "fix-login (Shop) isn't as it was after its Claude Code update");
+    }
+
+    #[test]
     fn one_that_does_not_answer_is_left_as_it_is() {
         let b = Bench::new("rs9").with(|s| s.answers = false);
-        b.pass(20);
+        b.pass(7);
         assert_eq!((b.sent(), b.stage()), (vec!["/effort status".to_string()], Some(Stage::Later)));
+        b.pass(48 * 60);
+        assert_eq!((b.restarts(), b.cards().len()), (0, 1), "what isn't known isn't guessed, and the user hears it once");
         let b = Bench::new("rs10").with(|s| s.does = Does::Nothing);
         b.pass(20);
         assert_eq!((b.restarts(), b.stage(), b.records().len(), b.cards().len()), (1, Some(Stage::Later), 0, 0));

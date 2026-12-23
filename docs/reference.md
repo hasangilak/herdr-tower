@@ -1267,6 +1267,11 @@ it for you, in every Claude Code session on this Mac:
   leaves the session as it was: whether to go on from a summary or with the
   whole conversation (the whole), and whether a folder may be added again
   (yes, for exactly the folders it was started with, `--add-dir`).
+- **Nothing goes in.** Something else may have hold of its terminal just
+  then, so that the tower's typing hangs. Nothing changed; it tries again
+  after 3, 5 and 10 minutes, then as below. After the third time in a row
+  you get one card, "… stays on Claude Code 9.0.1 for now", with what to
+  type yourself. It goes by itself once the session runs another version.
 - **It says no.** Claude Code refuses while work of its own runs in the
   background, and in a few sessions it can't start again. Nothing changed
   then, and the tower asks again after half an hour, two, six and then every

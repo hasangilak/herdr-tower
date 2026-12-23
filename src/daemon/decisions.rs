@@ -1375,7 +1375,7 @@ impl Decisions {
     /// open one stops). Its id, and whether the user is told now.
     pub fn offer_restart(&self, conversation: &str, card: Option<crate::failover::Card>) -> Option<(String, bool)> {
         let key = format!("{}{conversation}", decisions::RESTART_KEY);
-        self.offer_own(&key, card, "restart", "a session isn't as it was after its Claude Code update", |b, c, now| b.restarted_wrong(conversation, c, now))
+        self.offer_own(&key, card, "restart", "a session's Claude Code update didn't go as it should", |b, c, now| b.restarted_wrong(conversation, c, now))
     }
 
     /// "Always do this?" (`crate::standing`) for a kind of question: its
