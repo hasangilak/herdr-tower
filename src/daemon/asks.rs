@@ -1479,7 +1479,7 @@ impl Asks {
             set
         };
         eprintln!("[questions] {} goes to the user: {}", set.id, set.reason);
-        self.shown_again(&set.id, Some(&set), &format!("The tower's own answer to it didn't go in: {why}"), None, Reopened::AsItWas);
+        self.shown_again(&set.id, Some(&set), &format!("The tower's own answer to it didn't go in: {why}"), None, Reopened::Own);
         self.tell_escalated(&set);
         true
     }

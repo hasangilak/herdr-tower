@@ -860,7 +860,7 @@ impl Asks {
             offer_again(s, &g.reply.text, "What the tower had answered.");
         };
         let set = self.inner.lock().unwrap_or_else(|e| e.into_inner()).open_again(id, g.reply.card.clone(), true, Some(now), &more);
-        self.shown_again(id, set.as_ref(), why, Some(now), Reopened::AsItWas);
+        self.shown_again(id, set.as_ref(), why, Some(now), Reopened::Own);
         self.note_going(g, "not-sent", &format!("The tower's own answer to {} {what}; its card is the user's: \"{}\"", g.who(), g.said()));
         if let Some(set) = &set {
             self.tell_escalated(set);
@@ -1496,6 +1496,66 @@ mod tests {
         let has = |w: &str| now.iter().filter(|l| l.contains(&format!("You wrote: \"{w}\""))).count();
         assert!(now.iter().all(|l| !l.contains(OLDER) || l.contains("didn't go in: you gave another answer meanwhile, and that one didn't reach boats either.")), "{now:?}");
         (has(OLDER), has(NO))
+    }
+
+    /// The user typed on a card, that didn't go in, and they answered it otherwise. The very same is asked once more
+    /// later, and a tower's own answer to that isn't in: what they typed back then stays answered, and is never
+    /// given back. A tower's answer has the place of nothing they typed.
+    #[test]
+    fn a_towers_own_answer_that_isnt_in_opens_nothing_they_answered_since() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Own {
+            /// It waited, and can't be typed.
+            NotTyped,
+            /// The tower stopped as it typed it: what the next one finds.
+            Stopped(Option<bool>),
+        }
+        for (n, own_one) in [Own::NotTyped, Own::Stopped(Some(false)), Own::Stopped(None), Own::Stopped(Some(true))].into_iter().enumerate() {
+            let mut s = shed(&says(&[Some(true)]));
+            let (q, card) = s.asked(&format!("tw-land90{n}"));
+            typed_before(&s, &card, Before::Refused);
+            let refused = |e: anyhow::Error| crate::daemon::decisions::Refused::Changed(format!("{e:#}"));
+            crate::daemon::askback::instead(&s.d, &card, &json!({ "other": NO, "by": "mac" }), true, || s.answer(&q, NO).map_err(refused)).unwrap();
+            until(|| s.over(&q, &card) && s.looked_for() == 0);
+            let mut again = questions::text_set(&q.session, "boats", ASKS, "");
+            (again.at_ms, again.created_ms) = (crate::history::now_ms(), Some(1));
+            let again = s.a.asked_after(again, false);
+            let told = s.told();
+            let after = match own_one {
+                Own::NotTyped => {
+                    let t = |state: &str, turn: u64| json!({ "terminal_id": "x", "state": "live", "status": { "state": state }, "turn": turn, "created_ms": 1 });
+                    s.a.reply_to(&again, &own(YES), false, Some(t("working", 6))).unwrap();
+                    s.a.types = Arc::new(|_: &str, _: &str| bail!("no terminal"));
+                    s.a.seen(&q.session, &t("idle", 7), &SessionStatus::Idle);
+                    s
+                }
+                Own::Stopped(there) => {
+                    let now = crate::history::now_ms();
+                    let r = Reply { created_ms: Some(1), turn: Some(6), ..Reply::to(&again, YES, None, &SessionStatus::Idle, false, now) };
+                    s.a.keep_going(Going { from: vec![nothing_came()], ..Going::new(&q.session, r, YES.into(), now) });
+                    let next = shed(&says(&[there]));
+                    let kept = serde_json::to_string(&s.d.change(|b, _| b.clone())).unwrap();
+                    next.d.change(|b, _| *b = serde_json::from_str(&kept).unwrap());
+                    let user = next.user.clone();
+                    next.d.on_back(move |_, line| user.lock().unwrap().push(line.to_string()));
+                    next.d.noted_there(&s.a.noted());
+                    restarted(&s, &next, live(SessionStatus::Idle));
+                    next
+                }
+            };
+            let told = if own_one == Own::NotTyped { told } else { 0 };
+            if own_one == Own::Stopped(Some(true)) {
+                until(|| after.a.get(&q.id).is_none());
+                nap(50);
+                assert!(after.d.get(&card).unwrap().closed_ms.is_some(), "{own_one:?}: it is in, and no card comes");
+            } else {
+                until(|| after.d.get(&card).is_some_and(|c| c.closed_ms.is_none()));
+                assert!(after.d.get(&card).unwrap().unheard().is_empty(), "{own_one:?}");
+                after.d.change(|b, now| b.close(&card, State::Stopped, now));
+                nap(100);
+            }
+            assert!(after.user.lock().unwrap()[told..].iter().all(|l| !l.contains(OLDER)), "{own_one:?}: {:?}", after.user.lock().unwrap());
+        }
     }
 
     /// The user typed something on a card that nobody has yet, then answers it otherwise. That one

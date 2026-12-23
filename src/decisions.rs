@@ -2264,6 +2264,9 @@ pub struct Book {
 pub enum Reopened {
     /// It never went in: the card is as it was, on hold when it was.
     AsItWas,
+    /// As `AsItWas`, but it was a tower's own: it had the place of nothing they typed, so
+    /// what they typed before an answer of theirs stays answered by that one.
+    Own,
     /// It went in and never arrived. The user can't know: their phone rings (it does for
     /// `back`), and the card is on hold no longer.
     Lost,
@@ -2456,11 +2459,11 @@ impl Book {
         let line = Back { why: why.into(), at_ms: now };
         let unasked = matches!(how, Reopened::Lost | Reopened::Untold);
         (d.back, d.again) = (unasked.then(|| line.clone()), Some(line));
-        if how != Reopened::AsItWas {
+        if !matches!(how, Reopened::AsItWas | Reopened::Own) {
             d.hold = None;
         }
         // (That answer isn't in, so it has no place of theirs. While another one is carried out, that one has.)
-        if how != Reopened::Another {
+        if !matches!(how, Reopened::Another | Reopened::Own) {
             if let Some(b) = &mut d.before {
                 b.else_ms = None;
                 return true;
