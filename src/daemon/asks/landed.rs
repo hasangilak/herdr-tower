@@ -2390,7 +2390,8 @@ mod tests {
     }
 
     /// The tower stops before it knew: the next one looks again. Lost, or
-    /// nobody can tell: a card. There: none. In another terminal: only a line.
+    /// nobody can tell: a card. There: none. Its session over, and nothing
+    /// noted of where its transcript ended: only a line.
     #[test]
     fn a_restart_in_between_looks_again() {
         for (n, (looks, terminal, back)) in [
