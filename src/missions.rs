@@ -1285,12 +1285,9 @@ fn end_sessions(window: Option<&spaces::Window>, list: &[Target]) -> (Vec<Target
     }
     let (mut ended, mut left) = (vec![], vec![]);
     for t in list.iter().filter(|t| !t.own) {
-        let killed = hc::run(&["kill", &t.address]);
-        let _ = hc::run(&["rm", &t.address]);
-        match killed {
-            Ok(o) if o.code == 0 || !hc::is_live(&t.address) => ended.push(t.clone()),
-            Ok(o) => left.push((t.clone(), o.stderr.trim().to_string())),
-            Err(e) => left.push((t.clone(), format!("{e:#}"))),
+        match hc::end(&t.address) {
+            Ok(()) => ended.push(t.clone()),
+            Err(why) => left.push((t.clone(), why)),
         }
     }
     (ended, left, if window.is_some() { "kept" } else { "not shown" })

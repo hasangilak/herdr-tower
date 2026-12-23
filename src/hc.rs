@@ -174,6 +174,31 @@ pub fn is_live(terminal: &str) -> bool {
     get(terminal).is_some_and(|t| t["state"] == "live")
 }
 
+/// Ends a terminal's program and takes the terminal away. Err: why it may
+/// still run.
+pub fn end(terminal: &str) -> Result<(), String> {
+    let killed = run(&["kill", terminal]);
+    let _ = run(&["rm", terminal]);
+    over(killed, || lookup(terminal))
+}
+
+/// Whether a terminal is over after `hc kill` said `killed`; when that failed,
+/// by what Herdr says of it `now`. (No answer isn't "it is gone": one on a
+/// machine that is out of reach runs on.)
+fn over(killed: Result<Output>, now: impl FnOnce() -> Lookup) -> Result<(), String> {
+    let said = match killed {
+        Ok(o) if o.code == 0 => return Ok(()),
+        Ok(o) => o.stderr.trim().to_string(),
+        Err(e) => return Err(format!("{e:#}")),
+    };
+    let why = match now() {
+        Lookup::Found(t) if t["state"] == "live" => "it still runs",
+        Lookup::Found(_) | Lookup::Gone => return Ok(()),
+        Lookup::Unreachable(_) => "Herdr didn't say whether it has ended",
+    };
+    Err(if said.is_empty() { why.to_string() } else { said })
+}
+
 /// What a session is doing, as the tower understands it: Herdr's status
 /// word for it, or its agent's hooks, in one vocabulary (see
 /// docs/state-machines.md, section 1). On disk and on the wire it is its
@@ -615,6 +640,20 @@ mod tests {
         // As the real hc does it: the error on stderr.
         let real = Output { code: 3, stdout: String::new(), stderr: r#"{"error":{"hint":"see `hc ls --all`","kind":"not_found","message":"no terminal \"t48\""}}"#.into() };
         assert!(matches!(classify(&real), Lookup::Gone));
+    }
+
+    /// `hc kill` fails for a terminal that is gone, and also when Herdr is silent: only the first is over.
+    #[test]
+    fn a_terminal_is_over_only_by_herdrs_own_word() {
+        let failed = |stderr: &str| Ok(Output { stderr: stderr.into(), ..out(1, "") });
+        let state = |s: &str| Lookup::Found(serde_json::json!({ "address": "t5", "state": s }));
+        assert_eq!(over(Ok(out(0, "")), || panic!("it said so")), Ok(()));
+        assert_eq!(over(failed("no terminal"), || Lookup::Gone), Ok(()));
+        assert_eq!(over(failed(""), || state("exited")), Ok(()));
+        assert_eq!(over(failed(""), || state("live")), Err("it still runs".into()));
+        assert_eq!(over(failed(""), || Lookup::Unreachable("ssh".into())), Err("Herdr didn't say whether it has ended".into()));
+        assert_eq!(over(failed("ssh: no route\n"), || Lookup::Unreachable("ssh".into())), Err("ssh: no route".into()));
+        assert!(over(Err(anyhow::anyhow!("too slow")), || Lookup::Gone).is_err());
     }
 
     #[test]

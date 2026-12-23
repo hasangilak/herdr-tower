@@ -295,13 +295,7 @@ impl Hands for Real<'_> {
     }
 
     fn end(&self, address: &str) -> Result<(), String> {
-        let killed = hc::run(&["kill", address]);
-        let _ = hc::run(&["rm", address]);
-        match killed {
-            Ok(o) if o.code == 0 || !hc::is_live(address) => Ok(()),
-            Ok(o) => Err(o.stderr.trim().to_string()),
-            Err(e) => Err(format!("{e:#}")),
-        }
+        hc::end(address)
     }
 
     fn remove(&self, space: Option<&str>, place: &Place) -> Removal {
