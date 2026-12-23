@@ -952,6 +952,10 @@ fn sync_merges_as(decisions: &decisions::Decisions, prs: &crate::prs::Prs, on: b
         prs.holds_unknown(crate::history::now_ms());
         decisions.holds_marked();
     }
+    // (Before what is asked there goes into the merge card its PR gets now.)
+    for (keys, since) in decisions.held_among(&prs.list()) {
+        prs.hold_merging(&keys, since);
+    }
     decisions.sync_prs(&crate::prscore::for_the_user(&prs.list(), on));
     // What a card on hold has is held, those too that weren't known when it was put there, or that an older tower's card has.
     for (keys, since) in decisions.held_merges() {
@@ -2046,6 +2050,8 @@ impl Daemon {
         };
         match self.decisions.hold_with(id, reason, unhold, &by) {
             Ok(v) => Response { ok: true, error: None, state: Some(v) },
+            // (It is over, and their word counts for its merge.)
+            Err(decisions::Refused::MergeWaits(says)) => Response { ok: true, error: None, state: Some(serde_json::json!({ "id": id, "hold": null, "says": says })) },
             Err(e) => Response::err(e),
         }
     }

@@ -2773,6 +2773,8 @@ fn hold_cmd(id: &str, words: &str, unhold: bool) -> Result<()> {
     } else if unhold {
         let merge = if v["kind"] == "merge" { " Nothing but your press merges it." } else { "" };
         println!("{id} waits for you again: {title}. It is counted and said once.{merge}");
+    } else if v["hold"].is_null() {
+        println!("{says}");
     } else {
         let reason = v["hold"]["reason"].as_str().filter(|r| !r.is_empty()).map(|r| format!(" (\"{r}\")")).unwrap_or_default();
         let until: Vec<&str> = v["hold"]["until_prs"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
@@ -2782,6 +2784,10 @@ fn hold_cmd(id: &str, words: &str, unhold: bool) -> Result<()> {
         );
         if !says.is_empty() {
             println!("{says}");
+        }
+        let merges: Vec<String> = v["hold"]["merges"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+        if !merges.is_empty() {
+            println!("The tower merges none of these by itself, they wait for the user: {}.", decisions::in_numbers(&merges));
         }
     }
     Ok(())

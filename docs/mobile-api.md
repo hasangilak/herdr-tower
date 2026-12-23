@@ -1165,7 +1165,7 @@ of them run with `curl` against a tower, with what came back.
 | `GET /v1/decisions?space=<name>&all=1` | | `{"space": name or null, "count": n, "decisions": [Decision], "on_hold": [Decision], "answers_waiting": [WaitingAnswer]}` in queue order. Without `space`: the main queue, muted spaces left out. With it: that space's own, muted or not. `on_hold`: those the user put on hold there, newest hold first, not in `decisions` and not in `count` (see "On hold"). `answers_waiting`: answers that can still be taken back (see "Undo while an answer waits"). `all=1` adds `"closed": [Decision]`, the last 50 that closed, newest first. |
 | `GET /v1/decisions/{id}` | | `{"decision": Decision}`: an open one, or one that closed lately. `404 no_decision`. |
 | `POST /v1/decisions/{id}/answer` | `{"choice": n}`, `{"other": "text"}`, or a question's answers (below) | What the answer did (below). `409 closed` when it is over already; `409 changed` when the answer at that number is another one now; `409 too_soon` when its card had only just come up (see "An answer that was meant"). |
-| `POST /v1/decisions/{id}/hold` | `{"reason": "wait for the ingest filters, then we go for prod"}` (optional: the user's words) | Puts it on hold: `200 {"decision": Decision}` with its `hold`. Held again, the reason is the new one. A merge card that is over counts too while a PR of it is open: it is back, on hold. `says` beside `decision`, when it is there, is what the user has to know of it ("GitHub is merging PR #12 at this moment: …"): show it as it is. `404 no_decision`, `409 closed` (it is over already; of a merge card the `message` says what became of its PRs: show it). |
+| `POST /v1/decisions/{id}/hold` | `{"reason": "wait for the ingest filters, then we go for prod"}` (optional: the user's words) | Puts it on hold: `200 {"decision": Decision}` with its `hold`. Held again, the reason is the new one. A merge card that is over counts too while a PR of it is open: it is back, on hold. `says` beside `decision`, when it is there, is what the user has to know of it ("GitHub is merging PR #12 at this moment: …"): show it as it is. `404 no_decision`, `409 closed` (it is over already; of a merge card, and of what asked for a merge, the `message` says what became of its PRs and which wait: show it). |
 | `POST /v1/decisions/{id}/unhold` | `{"why": "…"}` (optional; none: "you let it go from hold") | Back in the queue: `200 {"decision": Decision}` with `hold: null` and its `back`. A merge waits for the user's press from then on: the tower doesn't merge it by itself. `409 not_on_hold`, `404 no_decision`, `409 closed`. |
 | `POST /v1/decisions/{id}/take-back` | | The answer never goes in and the card waits again: `200 {"state": "open", "taken_back": [session], "went_in": [session], "decision": Decision}`. `409 went_in` with `at_ms` (when, or null) when it is in its session already, `404 no_decision`. `POST /v1/questions/{id}/take-back` is the same for a question set's id. |
 | `DELETE /v1/decisions/{id}` | | Dismisses it: out of the queue, nothing sent (a question's sets are dismissed with it). `200 {"dismissed": id, "state": "dismissed"}`; for one that is over already, `200` with the `state` it ended in. `404 no_decision`; `409 cannot_dismiss` (it can't go now: its answer is going in, say). |
@@ -1230,7 +1230,7 @@ of one repo waiting for a merge in one space are one decision.
   "count": 2,
   "state": "open",                   // open | answering | answered | stopped | dismissed
   "muted": false,
-  "hold": null,                      // on hold: {"reason", "by", "since_ms", "until_prs"} (see "On hold")
+  "hold": null,                      // on hold: {"reason", "by", "since_ms", "until_prs", "merges"} (see "On hold")
   "back": null,                      // back from hold: {"why", "at_ms"}
   "notes": [],                       // a merge's: what the user asked to add to its PRs, as sent, oldest first: {"text", "prs", "to", "by", "at_ms"}
   "too": []                          // what else waits for its session, a line each ("Its PR #12 has a conflict, too."): show them over the card, like `back`; they ring nothing
@@ -1585,7 +1585,9 @@ saying so to a tower in chat (the tower holds it with their words).
   `hold`: `{"reason": the user's words ("" when none were given), "by":
   "mac" | "phone:<device>" | "tower" | "tower-<space>" (a tower, from what
   the user said) | "cli", "since_ms", "until_prs": ["owner/repo#n"] (PRs the
-  reason names; one merging brings it back)}`.
+  reason names; one merging brings it back), "merges": ["owner/repo#n"] (no
+  merge card, but what a session asks for a merge: the PRs that wait with it,
+  which the tower doesn't merge by itself either; null otherwise)}`.
 - It comes back by itself into `decisions` (counted, and notified once,
   rule 5) when it is updated (new commits or a checks change on its PRs,
   another PR joining it, its session raising it again or posting about its

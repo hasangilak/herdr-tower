@@ -335,7 +335,8 @@ impl Decisions {
             hears(&d);
         }
         record_hold(&d, "");
-        Ok(d)
+        // (With the PRs that wait with it, looked up since.)
+        Ok(self.get(id).filter(Decision::held).unwrap_or(d))
     }
 
     /// Who hears of each decision put on hold, and how the PRs of a merge card stand.
@@ -343,16 +344,18 @@ impl Decisions {
         let _ = self.on_hold.set((Box::new(hears), Box::new(stand)));
     }
 
-    /// The PRs of the merge card `d` as they stand. None: it is none, or nobody here knows them.
+    /// The PRs of the merge card `d` as they stand, or those that what is asked there means (`Decision::merges_meant`).
+    /// None: nobody here knows them.
     fn stand(&self, d: &Decision) -> Option<Result<Vec<(bool, Pr)>>> {
-        self.on_hold.get().filter(|_| d.kind == decisions::Kind::Merge).map(|(_, stand)| stand(d))
+        self.on_hold.get().map(|(_, stand)| stand(d))
     }
 
     /// The merge card `id` had gone before it was put on hold: the tower takes its PR over, say. That word counts all
     /// the same: what of it isn't merged is on hold from now on, and has its card again. The card as it went is with
     /// it. None: it is no merge card. Err: there is nothing left of it to hold, and what became of it.
     fn hold_over(&self, id: &str, words: &str, by: &str) -> Result<Option<(Decision, Decision)>, Refused> {
-        let Some(was) = self.get(id) else { return Ok(None) };
+        let about_a_merge = |d: &Decision| d.kind == decisions::Kind::Merge || d.speaks_of_a_merge();
+        let Some(was) = self.get(id).filter(about_a_merge) else { return Ok(None) };
         let Some(prs) = self.stand(&was) else { return Ok(None) };
         let prs = prs.map_err(|e| Refused::Failed(format!("Not put on hold: {e:#}.")))?;
         let open: Vec<Pr> = prs.iter().map(|(_, p)| p).filter(|p| p.open()).cloned().collect();
@@ -360,24 +363,67 @@ impl Decisions {
             let how: Vec<String> = prs.iter().map(|(_, p)| decisions::ended_before(p)).collect();
             return if how.is_empty() { Ok(None) } else { Err(Refused::TooLate(format!("Not put on hold: {}.", how.join("; ")))) };
         }
+        if was.kind != decisions::Kind::Merge {
+            return Err(self.merge_held(&was, &open, words, by));
+        }
         let d = self.held_by(&prs, by, |b, now| b.hold_over(id, &open, words, by, now)).map_err(|e| Refused::Failed(format!("{e:#}")))?;
         Ok(Some((d, was)))
     }
 
-    /// Since when the merge card `id`, which is over, asked what it asked: a hold on it counts all the same.
+    /// What asked for the merge of `prs` had gone before it was put on hold: its session went on, or it is on its merge
+    /// card by now. The word counts for the merge all the same: the PRs are the user's to merge, on the card they have
+    /// or get, and that is what the answer says.
+    fn merge_held(&self, was: &Decision, open: &[Pr], words: &str, by: &str) -> Refused {
+        let now = crate::history::now_ms();
+        let reason = words.split_whitespace().collect::<Vec<_>>().join(" ");
+        let hold = decisions::Hold { reason, by: by.trim().into(), since_ms: now, ..Default::default() };
+        eprintln!("[decisions] {} is over, its merge is on hold ({by}), \"{}\": {}", was.id, hold.reason, was.title);
+        let theirs = Decision { kind: decisions::Kind::Merge, prs: open.iter().map(decisions::PrRef::of).collect(), hold: Some(hold), ..was.clone() };
+        if let Some((hears, _)) = self.on_hold.get() {
+            hears(&theirs);
+        }
+        record_hold(&theirs, "");
+        // (Asked again with the hold there: one that set out before it is found out now.)
+        let prs = self.stand(&theirs).and_then(Result::ok).unwrap_or_default();
+        let held: Vec<String> = prs.iter().filter(|(out, p)| !out && p.open()).map(|(_, p)| p.key()).collect();
+        let mut says = vec!["It is over already.".to_string()];
+        if !held.is_empty() {
+            says.push(format!("Its merge waits all the same: only your press merges {}.", decisions::in_numbers(&held)));
+        }
+        says.extend(Some(says_of_hold(&prs, false)).filter(|s| !s.is_empty()));
+        Refused::MergeWaits(says.join(" "))
+    }
+
+    /// Since when the merge card `id`, or what asked for a merge there, asked what it asked, when it is over: a hold on
+    /// it counts all the same.
     pub fn gone_since(&self, id: &str) -> Option<u64> {
-        self.get(id).filter(|d| d.closed_ms.is_some() && d.kind == decisions::Kind::Merge).map(|d| d.asked_ms())
+        self.get(id).filter(|d| d.closed_ms.is_some() && (d.kind == decisions::Kind::Merge || d.speaks_of_a_merge())).map(|d| d.asked_ms())
     }
 
-    /// The merge cards on hold: the PRs of each, and since when.
+    /// The merges on hold, on their card or on what a session asks: the PRs of each, and since when.
     pub fn held_merges(&self) -> Vec<(Vec<String>, u64)> {
-        lock(&self.book).held_merges().map(|d| (d.prs.iter().map(|p| p.key.clone()).collect(), d.hold.as_ref().map_or(0, |h| h.since_ms))).collect()
+        lock(&self.book).open.iter().map(|d| (d.held_keys(), d.hold.as_ref().map_or(0, |h| h.since_ms))).filter(|(keys, _)| !keys.is_empty()).collect()
     }
 
-    /// The merge card of the PR `key` is on hold. (Asked right before a merge goes out: it is here a
-    /// moment before it is on the PR itself.)
-    pub fn holds_merge(&self, key: &str) -> bool {
-        lock(&self.book).held_merges().any(|d| d.prs.iter().any(|p| p.key == key))
+    /// The merge of `pr` is on hold, on its card or on what a session asks. (Asked right before a merge
+    /// goes out: it is here a moment before it is on the PR itself.)
+    pub fn holds_merge(&self, pr: &Pr) -> bool {
+        lock(&self.book).open.iter().any(|d| d.holds(pr))
+    }
+
+    /// `held_merges`, with what is asked there looked up among `prs` first.
+    pub fn held_among(&self, prs: &[Pr]) -> Vec<(Vec<String>, u64)> {
+        let any = lock(&self.book).open.iter().any(Decision::asks_on_hold);
+        if any {
+            self.change(|b, _| b.look_up_held(prs));
+        }
+        self.held_merges()
+    }
+
+    /// The PRs of `prs` whose merge waits with `id`, on hold and no merge card (`Book::look_up_held`).
+    pub(super) fn look_up_held(&self, id: &str, prs: &[Pr]) -> Vec<String> {
+        self.change(|b, _| b.look_up_held(prs));
+        self.get(id).map(|d| d.held_keys()).unwrap_or_default()
     }
 
     /// Which merges are on hold isn't known: `decisions.json` couldn't be read (`Book::holds_lost`).
@@ -392,7 +438,8 @@ impl Decisions {
 
     /// The user pressed at `at_ms` to merge these PRs: their card is on hold no longer.
     pub(super) fn pressed(&self, keys: &[String], at_ms: u64) {
-        if self.held_merges().iter().any(|(held, _)| held.iter().any(|k| keys.contains(k))) {
+        let any = lock(&self.book).open.iter().any(Decision::held);
+        if any {
             for d in self.change(|b, _| b.pressed(keys, at_ms)) {
                 eprintln!("[decisions] {} is on hold no longer: they pressed to merge it: {}", d.id, d.title);
                 record_hold(&d, "you pressed to merge it");
@@ -1223,6 +1270,8 @@ pub enum Refused {
     Failed(String),
     /// It was put on hold, and all of what it merges was merged or closed before that: which, in words.
     TooLate(String),
+    /// It is over, so it isn't on hold itself, but the merge it asked for waits as the user said: what to tell them.
+    MergeWaits(String),
     /// Its answer isn't taken back (`take_back`), and why.
     NotBack { id: String, why: super::asks::NotBack },
 }
@@ -1233,7 +1282,7 @@ impl std::fmt::Display for Refused {
             Refused::Unknown(id) => write!(f, "no decision {id} (`tower decisions` lists them)"),
             Refused::NotBack { id, why } => f.write_str(&why.say(id)),
             Refused::Closed { id, state } => write!(f, "already answered: {id} is {} already", state.word()),
-            Refused::Merge(why) | Refused::Bad(why) | Refused::Changed(why) | Refused::Failed(why) | Refused::TooLate(why) => f.write_str(why),
+            Refused::Merge(why) | Refused::Bad(why) | Refused::Changed(why) | Refused::Failed(why) | Refused::TooLate(why) | Refused::MergeWaits(why) => f.write_str(why),
             Refused::Soon(_) => f.write_str(crate::pressed::TOO_SOON),
             Refused::Questions(errors) => f.write_str(&errors.iter().map(|(session, why)| format!("{session}: {why}")).collect::<Vec<_>>().join("; ")),
         }
@@ -2481,9 +2530,9 @@ pub(super) mod tests {
             d.sync_prs(&[pr(7, "dev", "t1")]);
             let id = d.merge_card();
             d.hold_with(&id, "not now", false, "mac").unwrap();
-            assert!(d.holds_merge("o/app#7") && !d.holds_merge("o/app#8"));
+            assert!(d.holds_merge(&pr(7, "dev", "t1")) && !d.holds_merge(&pr(8, "dev", "t1")));
             assert!(d.hold_with(&id, why, true, by).unwrap()["hold"].is_null());
-            assert!(!d.holds_merge("o/app#7"));
+            assert!(!d.holds_merge(&pr(7, "dev", "t1")));
             assert_eq!(*heard.lock().unwrap(), [true], "{by} {why:?}");
             assert!(matches!(d.hold_with(&id, why, true, by), Err(Refused::Bad(_))), "{by}: not on hold any more");
         }
@@ -2523,10 +2572,78 @@ pub(super) mod tests {
                 }
                 (got, says) => panic!("{got:?} for {says:?}"),
             }
+            // What asked for these merges, gone as well: that word counts for the merge, and it says the same of each.
+            let (r, ..) = d.raise(raise("Shop", "t1", "Shall I merge them now?"));
+            d.dismiss(&r.id).unwrap();
+            assert!(d.gone_since(&r.id).is_some());
+            let e = d.hold_with(&r.id, "", false, "mac").unwrap_err();
+            let open: Vec<String> = now.iter().filter(|(out, p)| !out && p.open()).map(|(_, p)| p.key()).collect();
+            match open.as_slice() {
+                [] => assert!(e.to_string().starts_with(says.unwrap_or_else(|e| e)), "{e}"),
+                l => assert!(e.to_string().starts_with(&format!("It is over already. Its merge waits all the same: only your press merges {}.", decisions::in_numbers(l))), "{e}"),
+            }
+            let any = now.iter().any(|(_, p)| p.open());
+            assert_eq!((matches!(e, Refused::TooLate(_)), matches!(e, Refused::MergeWaits(_))), (!now.is_empty() && !any, any));
             let (r, ..) = d.raise(raise("Shop", "t1", "Ship the release?"));
             d.dismiss(&r.id).unwrap();
             assert!(matches!(d.hold_with(&r.id, "", false, "mac"), Err(Refused::Closed { .. })));
             assert_eq!((d.gone_since(&r.id), d.gone_since("d000000000000")), (None, None), "over, as ever");
+        }
+    }
+
+    /// What a session asks is on hold, there or gone: the answer says what became of its merge, and that it isn't known
+    /// what waits when the PRs can't be read. (One that asks for no merge is over, as ever.)
+    #[test]
+    fn a_hold_on_a_question_says_what_becomes_of_its_merge() {
+        let ended = Pr { state: "merged".into(), waiting: false, merged_by: Some("tower".into()), ..pr(7, "dev", "t1") };
+        const OUT: &str = "GitHub is merging PR #7 at this moment: the hold came too late for that. If it doesn't go in, it is on hold.";
+        for (stand, there, gone) in [
+            (Some((false, pr(7, "dev", "t1"))), None, "It is over already. Its merge waits all the same: only your press merges #7."),
+            (Some((true, pr(7, "dev", "t1"))), Some(OUT), &format!("It is over already. {OUT}")),
+            (Some((false, ended)), Some("The tower merged PR #7 already."), "Not put on hold: the tower merged PR #7 already."),
+            (None, None, "Not put on hold: the PRs can't be read."),
+        ] {
+            let d = Decisions::telling(shared(), || Level::Decisions);
+            let heard = Arc::new(Mutex::new(vec![]));
+            let hears = heard.clone();
+            d.on_hold(
+                move |d| {
+                    assert_eq!(d.hold.as_ref().unwrap().reason, "not before Jo has seen it", "their words go with it");
+                    hears.lock().unwrap().push(d.prs.iter().map(|p| p.number).collect::<Vec<_>>())
+                },
+                move |_| stand.clone().map(|s| vec![s]).ok_or_else(|| anyhow::anyhow!("the PRs can't be read")),
+            );
+            let (r, ..) = d.raise(raise("Shop", "t1", "Merge #7, please"));
+            assert_eq!(d.hold_with(&r.id, "not before Jo has seen it", false, "mac").unwrap()["says"].as_str(), there);
+            d.dismiss(&r.id).unwrap();
+            assert_eq!(d.hold_with(&r.id, " not before  Jo has seen it", false, "mac").unwrap_err().to_string(), gone);
+            assert_eq!(*heard.lock().unwrap(), if gone.starts_with("Not") { vec![vec![]] } else { vec![vec![], vec![7]] }, "{gone}");
+            let (r, ..) = d.raise(raise("Shop", "t1", "Which colour for the door in #7?"));
+            d.dismiss(&r.id).unwrap();
+            assert!(matches!(d.hold_with(&r.id, "", false, "mac"), Err(Refused::Closed { .. })) && d.gone_since(&r.id).is_none());
+        }
+    }
+
+    /// The merge sets out between the first look at it and the hold: the answer says so, for a card and a question that went.
+    #[test]
+    fn a_hold_finds_a_merge_out_that_set_out_just_before_it() {
+        for text in ["", "Merge #7, please"] {
+            let d = Decisions::telling(shared(), || Level::Decisions);
+            let out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (sets, is) = (out.clone(), out.clone());
+            d.on_hold(move |_| sets.store(true, std::sync::atomic::Ordering::SeqCst), move |_| Ok(vec![(is.load(std::sync::atomic::Ordering::SeqCst), pr(7, "dev", "t1"))]));
+            let (id, begins) = if text.is_empty() {
+                d.sync_prs(&[pr(7, "dev", "t1")]);
+                let id = d.merge_card();
+                d.sync_prs(&[]);
+                (id, "")
+            } else {
+                let id = d.raise(raise("Shop", "t1", text)).0.id;
+                d.dismiss(&id).unwrap();
+                (id, "It is over already. ")
+            };
+            let says = d.hold_with(&id, "", false, "mac").map_or_else(|e| e.to_string(), |v| v["says"].as_str().unwrap().to_string());
+            assert_eq!(says, format!("{begins}GitHub is merging PR #7 at this moment: the hold came too late for that. If it doesn't go in, it is on hold."));
         }
     }
 

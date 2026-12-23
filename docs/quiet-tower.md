@@ -901,6 +901,24 @@ card, means the card is still the user's but not now. Holding it
   - `decisions.json` can't be read: every PR open then may be on hold, so they
     are all the user's to merge, and say why (`Book::holds_lost`,
     `Pr::held_unknown`).
+- **So does what a session asks for a merge** ("merge #61, please"), or a
+  tower's raise about one, when the user puts that on hold: the PRs it means
+  are held as a merge card's own are (`Decision::merges_meant`,
+  `Hold::merges`).
+  - The one it names, when it names one that is known. Else, as soon as a merge
+    is spoken of in it, every open PR of its session, and those it names; its
+    session has none: every open one of its space. A PR too many waits for a
+    press; one too few would be merged against the user's word. The one it
+    names is merged: nothing waits with it any more.
+  - Its row under "On hold", `tower hold`'s answer and the phone's `hold` say
+    which. They are looked up again at each look, so a PR that comes later is
+    held too, and while none is known, each one it may mean is.
+  - The merge card that it goes into takes the hold over, with the user's
+    words, when it is about nothing else (`Book::hold_for_card`). Any other
+    merge card comes as ever and asks them; its held PRs are theirs to press.
+  - Put on hold when it is over already (its session went on, or it is on its
+    merge card), the word counts for the merge: those PRs are the user's to press,
+    and the answer says so (`Decisions::merge_held`). It isn't back itself.
 - **Held**: still open, still listed, but out of the queue and every count
   (the state has it in `decisions_held`, not `decisions`; not in
   `decisions_count`, the orb's badge, the phone's `count`, a mission's

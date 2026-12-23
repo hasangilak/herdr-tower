@@ -241,7 +241,7 @@ impl AutoMerger {
             return Err(format!("a new commit ({}) since it was looked at", now.head_sha));
         }
         match auto_path(&now, self.on()) {
-            Path::Ready if self.cards.as_ref().is_some_and(|c| c.holds_lost() || c.holds_merge(k)) => Err("you put its merge on hold".into()),
+            Path::Ready if self.cards.as_ref().is_some_and(|c| c.holds_lost() || c.holds_merge(&now)) => Err("you put its merge on hold".into()),
             Path::Ready => Ok(()),
             Path::Yours(why) | Path::Waits(why) => Err(why),
             Path::Off => Err("the setting is off".into()),
@@ -1950,14 +1950,14 @@ mod tests {
                 }
                 _ => cards.posted(Some("shop"), "t7", "web", "PR #61 has all that Jo asked for."),
             }
-            let waits = |cards: &super::super::decisions::Decisions, what: &str| {
-                assert!(!cards.holds_merge(&k) && !cards.get(&cards.merge_card()).unwrap().held(), "{end}: in front of them, {what}");
+            let waits = |prs: &Prs, cards: &super::super::decisions::Decisions, what: &str| {
+                assert!(!cards.holds_merge(&prs.get(&k).unwrap()) && !cards.get(&cards.merge_card()).unwrap().held(), "{end}: in front of them, {what}");
             };
-            waits(&cards, "at once");
+            waits(&prs, &cards, "at once");
             stays(&prs, &m, "it waits for them");
             drop((prs, cards, m));
             let (prs, cards, merges, m) = again();
-            waits(&cards, "started anew");
+            waits(&prs, &cards, "started anew");
             stays(&prs, &m, "it waits for them, started anew");
             assert!(!calls(&gh).contains("pr merge"), "{end}: {}", calls(&gh));
             // Their press.
@@ -2034,6 +2034,40 @@ mod tests {
         let e = cards.hold_with(&id, "not before Jo has seen it", false, "mac").unwrap_err();
         assert_eq!(e.to_string(), "Not put on hold: the tower merged PR #12 already.");
         assert!(cards.open_merges().is_empty() && prs.get("o/app#12").unwrap().held_ms.is_none());
+        // Nor is there for a session that asks for it, or asked.
+        let who = Some(crate::decisions::Who::new("t7", "web"));
+        let id = cards.raise(crate::decisions::Raise { text: "Merge #12, please".into(), why: "design".into(), space: Some("shop".into()), who, ..Default::default() }).0.id;
+        assert_eq!(cards.hold_with(&id, "", false, "mac").unwrap()["says"], "The tower merged PR #12 already.");
+        cards.dismiss(&id).unwrap();
+        assert_eq!(cards.hold_with(&id, "", false, "mac").unwrap_err().to_string(), "Not put on hold: the tower merged PR #12 already.");
+    }
+
+    /// A tower asks for a merge before anybody knows the PR, and the user puts that on hold. The PR comes, with another
+    /// one: both are the user's, and what was asked goes into their card, which isn't on hold. The PR waits all the same.
+    #[test]
+    fn a_hold_isnt_lost_in_a_card_of_several() {
+        for held in [false, true] {
+            let gh = fake_gh(&format!("auto-held-several-{held}"));
+            for n in [61, 62] {
+                serve(&gh, n, "dev", &["src/Cart.tsx"], "s1");
+            }
+            let k = "o/app#61".to_string();
+            let prs = Prs::at(gh.with_file_name("prs-61.json"), gh.clone());
+            let (cards, _, _) = with_cards(&gh, &prs);
+            let who = Some(crate::decisions::Who::new("t7", "web"));
+            let ask = crate::decisions::Raise { text: "Merge PR #61 into dev?".into(), why: "merge".into(), space: Some("shop".into()), who, by_tower: true, ..Default::default() };
+            let id = cards.raise(ask).0.id;
+            if held {
+                cards.hold_with(&id, "not before Jo has seen it", false, "mac").unwrap();
+            }
+            drop((prs, cards));
+            let prs = found(&gh, 61, &ui(), true);
+            prs.found(&[("o/app".into(), 62)], "t7", "web", Some("shop"), true);
+            let (cards, _, m) = with_cards(&gh, &prs);
+            assert!(cards.get(&id).unwrap().closed_ms.is_some() && !cards.get(&cards.merge_card()).unwrap().held());
+            pass_all(&prs, &k);
+            assert_eq!(m.tick(), if held { vec![] } else { vec![k] });
+        }
     }
 
     /// The last moment there is: the hold comes while GitHub answers the merge's own look. It is seen in the user's
@@ -2102,5 +2136,152 @@ mod tests {
         assert_eq!(prs.get("o/app#62").unwrap().held_ms, None);
         prs.let_go(&k, crate::history::now_ms());
         assert_eq!(m.tick(), [k]);
+    }
+
+    /// A session asks for the merge itself, and the user puts that on hold: no merge card, and a word to the tower's
+    /// own merges all the same, whoever wrote it down, and whatever comes of the question. It stands over a restart,
+    /// until they press.
+    #[test]
+    fn a_merge_that_a_session_asks_for_waits_while_that_is_on_hold() {
+        const NAMED: &str = "Still waiting on you: merging #61 into dev.";
+        for (n, (what, by, request)) in [
+            ("open", "", NAMED),
+            ("named", "mac", NAMED),
+            ("no number", "phone:p1", "It needs your merge."),
+            ("a tower, on their word", "tower", NAMED),
+            ("a question", "tower-shop", "Shall I merge it now?"),
+            ("a command", "mac", "gh pr merge 61 --squash"),
+            ("known later", "mac", "It needs your merge."),
+            ("replaced", "mac", NAMED),
+            ("over", "mac", NAMED),
+            ("its card is there", "mac", NAMED),
+            ("gone before", "mac", NAMED),
+            ("its checks fail first", "mac", NAMED),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let gh = fake_gh(&format!("auto-asked-{n}"));
+            let k = "o/app#61".to_string();
+            serve(&gh, 61, "dev", &["src/Cart.tsx"], "s1");
+            let checks = |status: &str, how: Option<&str>| github_says_of(&gh, 61, |v| v["statusCheckRollup"][0] = serde_json::json!({ "__typename": "CheckRun", "name": "test", "status": status, "conclusion": how }));
+            checks("IN_PROGRESS", None);
+            let prs = match what {
+                "known later" => Prs::at(gh.with_file_name("prs-61.json"), gh.clone()),
+                _ => found(&gh, 61, &ui(), true),
+            };
+            // (Without what its plan asks for passed, it is the user's from the start, and has its card.)
+            if !["its card is there", "known later"].contains(&what) {
+                pass_all(&prs, &k);
+            }
+            let (cards, merges, m) = with_cards(&gh, &prs);
+            let ask = |cards: &super::super::decisions::Decisions, request: &str| {
+                let mut set = crate::questions::wait_set("t7", "web", &format!("The cart is done. {request}"), request, "");
+                set.space = Some("shop".into());
+                if !request.ends_with("dev.") && !request.ends_with("merge.") {
+                    set.reason = "it is the user's to say".into();
+                }
+                crate::daemon::card::sync(&mut set);
+                cards.sync_questions(&[set], &|_| crate::decisions::State::Stopped, &|| true);
+            };
+            ask(&cards, request);
+            let all = cards.list(None, false)["decisions"].as_array().unwrap().clone();
+            assert_eq!(all.len(), 1 + usize::from(what == "its card is there"), "{what}");
+            let id = all.iter().find(|d| d["kind"] == "question").unwrap()["id"].as_str().unwrap().to_string();
+            if what == "gone before" {
+                // Its session went on a moment before the user put it on hold: that word counts for the merge.
+                cards.sync_questions(&[], &|_| crate::decisions::State::Stopped, &|| true);
+                let e = cards.hold_with(&id, "not before Jo has seen it", false, by).unwrap_err();
+                assert_eq!(e.to_string(), "It is over already. Its merge waits all the same: only your press merges #61.");
+                assert!(cards.gone_since(&id).is_some() && prs.get(&k).unwrap().held_line() == Some(HELD.into()), "asked of a tower or a session");
+            } else if !by.is_empty() {
+                let v = cards.hold_with(&id, "not before Jo has seen it", false, by).unwrap();
+                if what == "known later" {
+                    assert!(v["hold"]["merges"].is_null(), "{what}");
+                } else {
+                    // At once, and it says which.
+                    assert_eq!((v["hold"]["merges"].clone(), prs.get(&k).unwrap().held_line()), (serde_json::json!([k]), Some(HELD.into())), "{what}");
+                }
+            }
+            match what {
+                "replaced" => ask(&cards, "Which colour for the door?"),
+                "over" => cards.sync_questions(&[], &|_| crate::decisions::State::Stopped, &|| true),
+                "its checks fail first" => {
+                    // It is the user's now, so it gets its card, and that takes the hold over.
+                    let card = cards.get(&cards.merge_card()).unwrap();
+                    assert_eq!(card.hold.map(|h| (h.reason, h.by)), Some(("not before Jo has seen it".into(), "mac".into())), "{what}");
+                    // What is new on it brings that card back, as any. The merge stays theirs.
+                    checks("COMPLETED", Some("FAILURE"));
+                    prs.poll(&k);
+                    let card = cards.get(&cards.merge_card()).unwrap();
+                    assert_eq!((card.held(), card.back.map(|b| b.why)), (false, Some("PR #61's checks fail now".into())), "{what}");
+                }
+                _ => {}
+            }
+            let (prs, cards, merges, m) = match what {
+                "known later" => {
+                    drop((prs, cards, merges, m));
+                    let prs = found(&gh, 61, &ui(), true);
+                    let (cards, merges, m) = with_cards(&gh, &prs);
+                    (prs, cards, merges, m)
+                }
+                _ => (prs, cards, merges, m),
+            };
+            checks("COMPLETED", Some("SUCCESS"));
+            prs.poll(&k);
+            pass_all(&prs, &k);
+            if by.is_empty() {
+                assert_eq!(m.tick(), [k], "nothing held it");
+                continue;
+            }
+            let stays = |prs: &Prs, m: &AutoMerger, when: &str| {
+                assert_eq!((m.tick(), prscore::auto_path(&prs.get(&k).unwrap(), true)), (vec![], Path::Yours(HELD.into())), "{what}: {when}");
+                assert!(!calls(&gh).contains("pr merge"), "{what}: {}", calls(&gh));
+            };
+            stays(&prs, &m, "green");
+            assert!(!cards.merge_card().is_empty(), "{what}: the user can press for it");
+            drop((prs, cards, merges, m));
+            let prs = Prs::at(gh.with_file_name("prs-61.json"), gh.clone());
+            let (cards, merges, m) = with_cards(&gh, &prs);
+            stays(&prs, &m, "started anew");
+            let pr = prs.get(&k).unwrap();
+            let shown = [(k.clone(), crate::merges::As { head: pr.head_sha.clone(), base: pr.base.clone() })].into();
+            merges.request("start", "", &cards.merge_card(), &super::super::merges::Press { prs: std::slice::from_ref(&k), shown: &shown, now: vec![k.clone()] }, "mac").unwrap();
+            let t = std::time::Instant::now();
+            while !calls(&gh).contains("pr merge") {
+                assert!(t.elapsed().as_secs() < 20, "{what}: {}", calls(&gh));
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+
+    /// A session's "merge #12 now?" is put on hold while the tower is merging it: up to the last question nothing is
+    /// merged, and with the merge out the answer says so. So it is when that had just gone.
+    #[test]
+    fn rg_a_hold_on_what_a_session_asks_counts_at_any_moment() {
+        for gone in [false, true] {
+            let says = std::cell::RefCell::new(String::new());
+            let hold = |prs: &Prs, gh: &std::path::Path| {
+                let (cards, _, _) = with_cards(gh, prs);
+                let who = Some(crate::decisions::Who::new("t7", "web"));
+                let id = cards.raise(crate::decisions::Raise { text: "Merge #12 now?".into(), why: "design".into(), space: Some("shop".into()), who, ..Default::default() }).0.id;
+                if gone {
+                    cards.dismiss(&id).unwrap();
+                }
+                *says.borrow_mut() = match cards.hold_with(&id, "not before Jo has seen it", false, "mac") {
+                    Ok(v) => v["says"].as_str().unwrap_or("on hold").to_string(),
+                    Err(e) => e.to_string(),
+                };
+            };
+            at_every_question(&format!("rg-asked-{gone}"), hold, |at, too_late, merged, prs, _| {
+                let over = if gone { "It is over already. " } else { "" };
+                if too_late {
+                    assert!(says.borrow().starts_with(&format!("{over}GitHub is merging PR #12 at this moment")), "{at}: {}", says.borrow());
+                } else {
+                    let held = if gone { "It is over already. Its merge waits all the same: only your press merges #12." } else { "on hold" };
+                    assert_eq!((says.borrow().as_str(), merged.len(), prs.get("o/app#12").unwrap().held_line()), (held, 0, Some(HELD.into())), "{at}");
+                }
+            });
+        }
     }
 }
