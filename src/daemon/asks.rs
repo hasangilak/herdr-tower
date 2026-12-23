@@ -4876,6 +4876,16 @@ fn folder_of(t: &Value) -> &str {
 /// couldn't, or the question is still there: the user's to answer then.
 pub fn trust_ours(address: &str, name: &str, screen: &str, folder: &str) -> bool {
     let Some(why) = made_for(folder, &crate::reviews::folders_dir()) else { return false };
+    let _typing = hc::typing(address);
+    // (As it is now: `screen` may be from before a wait.)
+    let screen = &match hc::once_free(address, |s| crate::brain::trust_keys(s, true).map(|_| s.to_string())) {
+        Ok(Some(asks)) => asks,
+        Ok(None) => return true,
+        Err(e) => {
+            eprintln!("[questions] {address}: its folder-trust question isn't answered now ({e:#})");
+            return false;
+        }
+    };
     let press = |keys: &[&str]| {
         let mut args = vec!["keys", address];
         args.extend(keys);
@@ -11120,9 +11130,9 @@ pub(super) mod tests {
         let mut term = Guarded { term: Fake { screen: fixture("claude-permission.txt"), keys: vec![] }, open: &open };
         questions::drive(&mut term, &set, &ans0(), true).unwrap();
         assert_eq!(term.term.keys, ["1"], "while it is open, its answer goes in");
-        // Its terminal isn't free (a look above its screen that goes on): the answer waits for that, or says so.
-        struct Never;
-        impl questions::Term for Never {
+        // Its terminal isn't free yet: the answer says so, and not a key goes in.
+        struct Busy;
+        impl questions::Term for Busy {
             fn read(&mut self) -> String {
                 fixture("claude-permission.txt")
             }
@@ -11136,7 +11146,7 @@ pub(super) mod tests {
                 bail!("not free")
             }
         }
-        let stop = questions::drive(&mut Guarded { term: Never, open: &open }, &set, &ans0(), true).unwrap_err();
+        let stop = questions::drive(&mut Guarded { term: Busy, open: &open }, &set, &ans0(), true).unwrap_err();
         assert_eq!(stop.message, "not free; nothing pressed");
 
         // The next permission prompt (another command) is no redraw of this one: what was

@@ -5,9 +5,9 @@
 //! goes one writer at a time (`typing`).
 
 use std::collections::HashMap;
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
@@ -52,8 +52,10 @@ pub fn screen(address: &str) -> Result<Output> {
     run(&["read", address, "--lines", "0"])
 }
 
-/// How long a look at what is above a screen may take. Usually it is there in a second or two.
+/// How long somebody waits for a look at what is above a screen. Usually it is there in a second or two.
 const HISTORY_WITHIN: Duration = Duration::from_secs(5);
+/// When a look is taken to be over, whatever hc says.
+const HISTORY_ENDS: Duration = Duration::from_secs(90);
 /// A terminal where it took longer is asked only for its screen for this long.
 const SCREEN_ONLY: Duration = Duration::from_secs(3600);
 
@@ -61,25 +63,31 @@ const SCREEN_ONLY: Duration = Duration::from_secs(3600);
 /// somebody who wants to read there; only the screen where that is all to be had.
 ///
 /// hc scrolls a full-screen program for those lines (Claude Code's is one).
-/// In sessions with ultracode on that went on for a minute or so and had
-/// nothing more in the end (23 Dec; why there, isn't known; a made-up program
-/// with one colour that moves does the same). It goes on also when its caller
-/// has given up, and what is typed there waits behind it. So after one that
-/// took long, the terminal is left alone with it, and while one runs there is
-/// no second, from the window neither.
+/// Where something on that screen moves, this can take a minute. hc is at it
+/// until then, whoever still waits for it, and what is typed there comes after
+/// it. So after one that took long, the terminal is left alone with it, and
+/// while one runs there is no second, from the window neither, and nobody types (`typing`).
 pub fn history(address: &str, lines: u32) -> Result<Output> {
-    history_in(&crate::config::state_dir().join("history-reads"), address, lines, SystemTime::now(), &|args, limit| run_for(args, limit))
+    history_in(&reads_dir(), address, lines, SystemTime::now(), HISTORY_WITHIN, |args, limit| run_for(args, limit))
 }
 
-fn history_in(dir: &Path, address: &str, lines: u32, now: SystemTime, run: &dyn Fn(&[&str], Duration) -> Result<Output>) -> Result<Output> {
-    if let Some(mut mark) = (lines > 0).then(|| history_mark(dir, address, now)).flatten() {
-        match run(&["read", address, "--lines", &lines.to_string()], HISTORY_WITHIN) {
-            Err(e) if e.is::<TooLong>() => {
-                eprintln!("[hc] {address}: only its screen is read for the next hour ({e:#})");
-                let _ = mark.0.write_all(b"slow");
-            }
+fn history_in(dir: &Path, address: &str, lines: u32, now: SystemTime, within: Duration, run: impl Fn(&[&str], Duration) -> Result<Output> + Clone + Send + 'static) -> Result<Output> {
+    if let Some(held) = (lines > 0).then(|| for_history(dir, address, now)).flatten() {
+        let (tell, told) = std::sync::mpsc::channel();
+        let (mark, look, a) = (held.0.try_clone(), run.clone(), address.to_string());
+        thread::spawn(move || {
+            let out = look(&["read", &a, "--lines", &lines.to_string()], HISTORY_ENDS);
+            // (hc is done there only now, whoever still waits for it.)
+            drop(held);
+            let _ = tell.send(out);
+        });
+        match told.recv_timeout(within) {
             // (No answer at all says nothing about that terminal.)
-            out => return out,
+            Ok(out) => return out,
+            Err(_) => {
+                eprintln!("[hc] {address}: a look above its screen took longer than {}s: only its screen is read for the next hour", within.as_secs());
+                let _ = mark.and_then(|mut m| m.write_all(b"slow"));
+            }
         }
     }
     let screen = ["read", address, "--lines", "0"];
@@ -87,13 +95,11 @@ fn history_in(dir: &Path, address: &str, lines: u32, now: SystemTime, run: &dyn 
 }
 
 /// Waits until a key goes into terminal `address` at once. A look above its
-/// screen that began while it was at rest (`history`, or anybody's `hc read
-/// --lines`) goes on when a prompt comes up there meanwhile, and a key waits
-/// behind it: for the prompt that shows by then, whichever that is, and also
-/// one whose caller gave up. So F12 goes first, which no dialog of Claude
-/// Code's takes for anything. Whoever looks after this and finds the prompt
-/// still there can press: at a prompt hc scrolls nothing, so no such look
-/// comes in between.
+/// screen that somebody began by hand, while it was at rest, goes on when a
+/// prompt comes up there, and a key comes after it. So F12 goes first, which
+/// no dialog of Claude Code's takes for anything, also when it comes late. At
+/// a prompt hc begins no such look: what shows after this can be answered.
+/// Only where a prompt shows (`once_free`): a shell writes F12 out.
 pub fn free(address: &str) -> Result<()> {
     free_within(address, deadline_for(&["keys"]))
 }
@@ -107,43 +113,62 @@ pub fn free_within(address: &str, limit: Duration) -> Result<()> {
     Ok(())
 }
 
-/// Terminal `address` for one look above its screen, until this is dropped.
-/// None: somebody else is at it, in this program or another, or it took too
-/// long there less than an hour ago (the file has a word in it since then).
-fn history_mark(dir: &Path, address: &str, now: SystemTime) -> Option<Mark> {
-    std::fs::create_dir_all(dir).ok()?;
-    let mark = File::options().create(true).truncate(false).write(true).open(dir.join(address.replace('/', "_"))).ok()?;
-    mark.try_lock().ok()?;
-    let mark = Mark(mark);
-    let had = mark.0.metadata().ok()?;
+/// What `shows` finds on `address`'s screen (a prompt it can answer), looked
+/// at again once a key goes in at once (`free`): the keys are for that. None:
+/// it isn't there, or no longer. For whoever holds `typing`.
+pub fn once_free<T>(address: &str, shows: impl Fn(&str) -> Option<T>) -> Result<Option<T>> {
+    once_free_in(|| Ok(screen(address)?.stdout), || free(address), shows)
+}
+
+fn once_free_in<T>(look: impl Fn() -> Result<String>, free: impl FnOnce() -> Result<()>, shows: impl Fn(&str) -> Option<T>) -> Result<Option<T>> {
+    if shows(&look()?).is_none() {
+        return Ok(None);
+    }
+    free()?;
+    Ok(shows(&look()?))
+}
+
+/// Terminal `address` for one look above its screen. None: somebody else is
+/// at it, in this program or another, or types there, or it took too long
+/// less than an hour ago (its file has a word in it since then).
+fn for_history(dir: &Path, address: &str, now: SystemTime) -> Option<Held> {
+    let held = hold(dir, address, Duration::ZERO)?;
+    let had = held.0.metadata().ok()?;
     if had.len() > 0 && now.duration_since(had.modified().ok()?).is_ok_and(|ago| ago < SCREEN_ONLY) {
         return None;
     }
-    mark.0.set_len(0).ok()?;
-    Some(mark)
+    held.0.set_len(0).ok()?;
+    Some(held)
 }
 
-/// A terminal's file, locked until this is dropped. Unlocked by hand then: a program that somebody else here
-/// starts in that moment has the file open too for a few milliseconds, and would hold the lock on.
-struct Mark(File);
+/// A terminal for one alone, among all the tower's programs: a look above its
+/// screen, or whoever types there. Let go by word, as a program that is being
+/// started at that moment has the file too, until it begins.
+struct Held(File);
 
-impl Drop for Mark {
+impl Drop for Held {
     fn drop(&mut self) {
         let _ = self.0.unlock();
     }
 }
 
-/// A program that was given up after its time.
-#[derive(Debug)]
-struct TooLong(String);
-
-impl std::fmt::Display for TooLong {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
+fn reads_dir() -> PathBuf {
+    config::state_dir().join("history-reads")
 }
 
-impl std::error::Error for TooLong {}
+/// `address` for one alone, once it is free. None: it wasn't, for as long as `patience`.
+fn hold(dir: &Path, address: &str, patience: Duration) -> Option<Held> {
+    std::fs::create_dir_all(dir).ok()?;
+    let file = File::options().create(true).truncate(false).write(true).open(dir.join(address.replace('/', "_"))).ok()?;
+    let from = Instant::now();
+    while let Err(e) = file.try_lock() {
+        if matches!(e, TryLockError::Error(_)) || from.elapsed() >= patience {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Some(Held(file))
+}
 
 /// Runs a program to its end, or kills it after `limit`.
 pub fn output_within(mut cmd: Command, what: &str, limit: Duration) -> Result<Output> {
@@ -169,7 +194,7 @@ pub fn output_within(mut cmd: Command, what: &str, limit: Duration) -> Result<Ou
         if start.elapsed() > limit {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(TooLong(format!("{what} took longer than {}s", limit.as_secs())).into());
+            bail!("{what} took longer than {}s", limit.as_secs());
         }
         thread::sleep(Duration::from_millis(15));
     };
@@ -182,8 +207,12 @@ pub fn output_within(mut cmd: Command, what: &str, limit: Duration) -> Result<Ou
 
 /// Held while typing into a terminal (a prompt, an answer, keys), so two
 /// writers (the send queue, an answer from the phone, a note for the brain)
-/// never interleave their keys there.
+/// never interleave their keys there. No look above that screen runs
+/// meanwhile (`history`): a key would come after it, and the screen may be
+/// another one by then. So whoever presses a key for what is on the screen
+/// takes this first, and looks then (`once_free`).
 pub struct Typing {
+    _alone: Option<Held>,
     _guard: std::sync::MutexGuard<'static, ()>,
 }
 
@@ -194,7 +223,8 @@ pub fn typing(address: &str) -> Typing {
         // One small lock per address ever typed into: kept for the process's life.
         all.entry(address.to_string()).or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
     };
-    Typing { _guard: lock.lock().unwrap_or_else(|e| e.into_inner()) }
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    Typing { _alone: hold(&reads_dir(), address, HISTORY_ENDS), _guard: guard }
 }
 
 /// Runs hc with `--json` and parses what it prints.
@@ -665,8 +695,9 @@ pub fn clean(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
-    /// A look above the screen that takes long is given up, and the screen is there all the same. Then that
+    /// A look above the screen that takes long is not waited for, and the screen is there all the same. Then that
     /// terminal is asked for nothing more for an hour, another one is; and while one runs, there is no second.
     #[test]
     fn a_terminals_history_is_asked_for_once_when_it_takes_long() {
@@ -674,39 +705,41 @@ mod tests {
         const HANGS: u8 = 0;
         const GONE: u8 = 1;
         const THERE: u8 = 2;
-        let (asked, does) = (Mutex::new(vec![]), AtomicU8::new(HANGS));
-        let dir = crate::config::tests_own("history-reads-test").unwrap();
+        const LONG: Duration = Duration::from_secs(20);
+        let (asked, does) = (Arc::new(Mutex::new(vec![])), Arc::new(AtomicU8::new(HANGS)));
+        let dir = config::tests_own("history-reads-test").unwrap();
         let now = SystemTime::now();
         let out = |s: &str| Ok(Output { code: 0, stdout: s.into(), stderr: String::new() });
-        let run = |args: &[&str], limit: Duration| {
-            asked.lock().unwrap().push(format!("{} {}", args[1], args[3]));
+        let (a, d, at) = (asked.clone(), does.clone(), dir.clone());
+        let run = move |args: &[&str], limit: Duration| {
+            a.lock().unwrap().push(format!("{} {}", args[1], args[3]));
             if args[3] == "0" {
                 return out("screen");
             }
-            assert_eq!(limit, HISTORY_WITHIN);
+            assert_eq!(limit, HISTORY_ENDS);
             // Somebody else looks there meanwhile (the window has no more than the same file): the screen, at once.
-            let other = history_in(&dir, args[1], 40, now, &|args, _| {
+            let other = history_in(&at, args[1], 40, now, LONG, move |args, _| {
                 assert_eq!(args[3], "0", "two at a time");
                 out("screen")
             });
             assert_eq!(other.unwrap().stdout, "screen");
-            match does.load(SeqCst) {
-                // As it comes from a real one.
-                HANGS => {
-                    let mut cmd = Command::new("sleep");
-                    cmd.arg("5");
-                    output_within(cmd, "hc read", Duration::from_millis(20)).with_context(|| "running hc read t5 --lines 40")
-                }
-                GONE => bail!("running hc read: No such file or directory"),
-                _ => out("history"),
+            while d.load(SeqCst) == HANGS {
+                thread::sleep(Duration::from_millis(2));
             }
+            if d.load(SeqCst) == GONE { bail!("running hc read: No such file or directory") } else { out("history") }
         };
-        let read = |a: &str, lines: u32, min: u64| {
-            let said = history_in(&dir, a, lines, now + Duration::from_secs(60 * min), &run).map_or_else(|e| format!("{e:#}"), |o| o.stdout);
+        let waits = |within: Duration, a: &str, lines: u32, min: u64| {
+            let said = history_in(&dir, a, lines, now + Duration::from_secs(60 * min), within, run.clone()).map_or_else(|e| format!("{e:#}"), |o| o.stdout);
             (said, std::mem::take(&mut *asked.lock().unwrap()).join(", "))
         };
+        let read = |a: &str, lines: u32, min: u64| waits(LONG, a, lines, min);
         let is = |said: &str, asked: &str| (said.to_string(), asked.to_string());
-        assert_eq!(read("t5", 40, 0), is("screen", "t5 40, t5 0"));
+        assert_eq!(waits(Duration::from_millis(200), "t5", 40, 0), is("screen", "t5 40, t5 0"));
+        // It goes on there: no second one, and nobody types.
+        assert_eq!(read("t5", 40, 61), is("screen", "t5 0"));
+        assert!(hold(&dir, "t5", Duration::from_millis(50)).is_none());
+        does.store(THERE, SeqCst);
+        assert!(hold(&dir, "t5", LONG).is_some(), "it is over");
         assert_eq!(read("t5", 40, 1), is("screen", "t5 0"));
         assert_eq!(read("t5", 40, 59), is("screen", "t5 0"));
         // hc isn't there for a moment (an update of it): that says nothing about the terminal.
@@ -720,19 +753,63 @@ mod tests {
         assert_eq!(read("t5", 40, 62), is("history", "t5 40"), "and what was is forgotten");
     }
 
-    /// Whoever is done with a terminal leaves it to the next one at once, also while a program that somebody
-    /// else started in between still has its file open.
+    /// Whoever types waits until a look above that screen is over, though nobody waits for the look (the screen
+    /// may be another one by then); and none begins while somebody types.
     #[test]
-    fn a_terminals_mark_is_let_go_at_once() {
-        let dir = crate::config::tests_own("history-marks-test").unwrap();
-        let mark = || history_mark(&dir, "t5", SystemTime::now());
-        let first = mark().unwrap();
-        // (As a program has it that was started just now.)
-        let started = first.0.try_clone().unwrap();
-        assert!(mark().is_none(), "one at a time");
-        drop(first);
-        assert!(mark().is_some());
-        drop(started);
+    fn nobody_types_while_a_look_above_the_screen_runs() {
+        let (over, still) = std::sync::mpsc::channel::<()>();
+        let (still, said) = (Arc::new(Mutex::new(still)), Arc::new(Mutex::new(vec![])));
+        let s = said.clone();
+        let look = move |args: &[&str], _: Duration| {
+            if args[3] != "0" {
+                let _ = still.lock().unwrap().recv();
+                s.lock().unwrap().push("the look is over");
+            }
+            Ok(Output { code: 0, stdout: args[3].into(), stderr: String::new() })
+        };
+        let read = || history_in(&reads_dir(), "t-test-look", 40, SystemTime::now(), Duration::from_millis(50), look.clone()).unwrap().stdout;
+        assert_eq!(read(), "0", "given up");
+        let typist = thread::spawn({
+            let said = said.clone();
+            move || {
+                let _typing = typing("t-test-look");
+                said.lock().unwrap().push("typed");
+            }
+        });
+        thread::sleep(Duration::from_millis(150));
+        assert!(said.lock().unwrap().is_empty(), "nothing is typed yet");
+        over.send(()).unwrap();
+        typist.join().unwrap();
+        assert_eq!(*said.lock().unwrap(), ["the look is over", "typed"]);
+        let at_it = typing("t-test-other");
+        assert!(for_history(&reads_dir(), "t-test-other", SystemTime::now()).is_none());
+        drop(at_it);
+        // Free at once, though a program that is being started has the file for a moment longer.
+        let held = for_history(&reads_dir(), "t-test-other", SystemTime::now()).unwrap();
+        let _started = held.0.try_clone().unwrap();
+        drop(held);
+        assert!(for_history(&reads_dir(), "t-test-other", SystemTime::now()).is_some());
+    }
+
+    /// The keys are for what shows once they go in at once: not for a prompt that was there before. Nothing goes in
+    /// where none shows (a shell writes it out), nor when it can't be told that the terminal is free.
+    #[test]
+    fn a_prompt_is_looked_at_once_its_terminal_is_free() {
+        let answers = |before: &str, after: &str, free: bool| {
+            let waited = std::cell::Cell::new(false);
+            let look = || Ok(if waited.get() { after } else { before }.to_string());
+            let wait = || {
+                waited.set(true);
+                if free { Ok(()) } else { bail!("hc keys took longer than 60s") }
+            };
+            let said = once_free_in(look, wait, |s| s.strip_prefix("asks ").map(String::from)).map_err(|e| e.to_string());
+            (said, waited.get())
+        };
+        assert_eq!(answers("asks A", "asks A", true), (Ok(Some("A".into())), true));
+        assert_eq!(answers("asks A", "asks B", true), (Ok(Some("B".into())), true));
+        assert_eq!(answers("asks A", "at work", true), (Ok(None), true));
+        assert_eq!(answers("asks A", "asks A", false), (Err("hc keys took longer than 60s".into()), true));
+        assert_eq!(answers("$", "asks A", true), (Ok(None), false));
     }
 
     /// A row of `hc ls` has nine things and no more; the rest is only in the whole record.

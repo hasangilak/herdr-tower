@@ -1497,8 +1497,10 @@ pub fn drive(term: &mut dyn Term, set: &QuestionSet, answers: &[Answer], submit:
         picks.push((a.tab, pick_of(a, tab).map_err(|e| bad(e.to_string()))?));
     }
     picks.sort_by_key(|(t, _)| *t);
-    // Before the first look: the keys are for what shows after it.
-    term.free().map_err(|e| Stopped { step: "the prompt".into(), message: format!("{e:#}; nothing pressed") })?;
+    // A prompt shows: the keys are for the one that does once they go in at once.
+    if parse_screen(&term.read()).is_some() {
+        term.free().map_err(|e| Stopped { step: "the prompt".into(), message: format!("{e:#}; nothing pressed") })?;
+    }
     if set.kind != "claude-ask" {
         // A menu: one choice, Enter confirms.
         let Some((_, p)) = picks.first() else { return Err(bad("no answer".into())) };
@@ -7931,37 +7933,50 @@ mod countdown {
         }
     }
 
-    /// A key waited behind a look above the screen: by the time it would go in, that prompt had run out and
-    /// another one stood there. It is looked at only then, and nothing is pressed; nor when it can't be told
-    /// that the terminal is free.
+    /// A key had to wait, and by the time it would go in that prompt had run out: what shows then is looked at,
+    /// and nothing goes into another prompt, nor where it can't be told that the terminal is free, nor where none shows.
     #[test]
     fn a_key_that_had_to_wait_is_for_what_shows_then() {
-        struct Waits(Ticking, Option<&'static str>, bool);
+        #[derive(Clone, Copy, PartialEq)]
+        enum Then {
+            Same,
+            Another,
+            NotFree,
+            NoPrompt,
+        }
+        struct Waits(Ticking, Then, bool);
         impl Term for Waits {
             fn read(&mut self) -> String {
-                assert!(self.2, "looked before the terminal was free");
-                self.1.map_or_else(|| self.0.read(), |next| screen(119).replace("count.js", next))
+                match self.1 {
+                    Then::Another if self.2 => screen(119).replace("count.js", "other.js"),
+                    Then::NoPrompt => "$ ".into(),
+                    _ => self.0.read(),
+                }
             }
             fn keys(&mut self, keys: &[&str]) -> Result<()> {
+                assert!(self.2, "{keys:?} before the terminal was free");
                 self.0.keys(keys)
             }
             fn paste(&mut self, _: &str) -> Result<()> {
                 bail!("nothing to paste")
             }
             fn free(&mut self) -> Result<()> {
-                self.2 = self.0.secs > 0;
-                if self.2 { Ok(()) } else { bail!("hc keys took longer than 60s") }
+                self.2 = true;
+                if self.1 == Then::NotFree { bail!("hc keys took longer than 60s") } else { Ok(()) }
             }
         }
         let set = set_at(120);
-        let press = |secs: u32, next: Option<&'static str>| {
-            let mut term = Waits(Ticking { secs, gone: false, keys: vec![] }, next, false);
-            let end = drive(&mut term, &set, &[Answer { tab: 0, choice: json!(0), attachments: vec![] }], true);
-            (end.map_err(|e| e.message), term.0.keys)
-        };
-        assert_eq!(press(119, None), (Ok(()), vec!["1".to_string()]));
-        assert_eq!(press(119, Some("other.js")), (Err("the prompt on screen isn't this one; nothing pressed".into()), vec![]));
-        assert_eq!(press(0, None), (Err("hc keys took longer than 60s; nothing pressed".into()), vec![]));
+        let isnt_this = "the prompt on screen isn't this one; nothing pressed";
+        for (then, said, pressed, waited) in [
+            (Then::Same, None, vec!["1"], true),
+            (Then::Another, Some(isnt_this), vec![], true),
+            (Then::NotFree, Some("hc keys took longer than 60s; nothing pressed"), vec![], true),
+            (Then::NoPrompt, Some(isnt_this), vec![], false),
+        ] {
+            let mut term = Waits(Ticking { secs: 119, gone: false, keys: vec![] }, then, false);
+            let end = drive(&mut term, &set, &[Answer { tab: 0, choice: json!(0), attachments: vec![] }], true).err().map(|e| e.message);
+            assert_eq!((end.as_deref(), term.0.keys, term.2), (said, pressed.into_iter().map(String::from).collect(), waited));
+        }
     }
 
     #[test]

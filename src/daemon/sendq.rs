@@ -2566,8 +2566,8 @@ struct Herdr;
 
 impl Sessions for Herdr {
     fn answer_trust(&self, session: &str, yes: bool) -> Result<bool> {
-        let screen = hc::run(&["read", session, "--lines", "0"])?.stdout;
-        let Some(keys) = crate::brain::trust_keys(&screen, yes) else { return Ok(false) };
+        let _typing = hc::typing(session);
+        let Some(keys) = hc::once_free(session, |s| crate::brain::trust_keys(s, yes))? else { return Ok(false) };
         let mut args = vec!["keys", session];
         args.extend(keys);
         hc::run(&args)?;

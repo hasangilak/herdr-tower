@@ -173,8 +173,10 @@ pub fn settle(address: &str) {
         if t["state"] != "live" {
             return;
         }
-        let screen = hc::run(&["read", address, "--lines", "0"]).map(|o| o.stdout).unwrap_or_default();
-        if let Some(keys) = trust_answer(&screen) {
+        let _typing = hc::typing(address);
+        // (Not free yet: at the next turn.)
+        let Ok(asks) = hc::once_free(address, trust_answer) else { continue };
+        if let Some(keys) = asks {
             let mut args = vec!["keys", address];
             args.extend(keys);
             let _ = hc::run(&args);
