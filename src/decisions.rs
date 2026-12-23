@@ -631,10 +631,11 @@ impl Decision {
             return;
         }
         let Some(had) = self.options.iter().map(one).collect::<Option<Vec<_>>>() else { return };
-        let now = crate::choices::labelled(had.clone());
-        if now != had {
-            let opt = |(i, r): (usize, crate::questions::Rec)| Opt { label: r.label, why: r.why, pick: i == 0, answers: json!([{ "tab": 0, "choice": r.choice }]), ..Default::default() };
-            self.options = now.into_iter().enumerate().map(opt).collect();
+        for ((o, r), was) in self.options.iter_mut().zip(crate::choices::labelled(had.clone())).zip(had) {
+            if r != was {
+                o.label = r.label;
+                o.answers[0]["choice"] = r.choice;
+            }
         }
     }
 
@@ -5418,7 +5419,7 @@ mod tests {
     #[test]
     fn answers_kept_with_a_card_that_is_over_send_their_labels() {
         let opt = |label: &str, choice: Value| Opt { label: label.into(), answers: json!([{ "tab": 0, "choice": choice }]), ..Default::default() };
-        let hidden = || vec![opt("Paint the gate", json!({ "other": "Paint the gate, then the fence." })), opt("Not yet", json!({ "other": "Not yet." }))];
+        let hidden = || vec![Opt { pick: true, ..opt("Paint the gate", json!({ "other": "Paint the gate, then the fence." })) }, opt("Not yet", json!({ "other": "Not yet." }))];
         let card = |options: Vec<Opt>| Decision { kind: Kind::Question, turn_end: true, options, ..Default::default() };
         let raised = Decision { kind: Kind::Choice, turn_end: false, options: vec![Opt { label: "Paint".into(), text: "Paint it blue.".into(), ..Default::default() }], ..Default::default() };
         let dialog = Decision { turn_end: false, ..card(vec![opt("Yes", json!(0)), opt("Paint the gate", json!({ "other": "Paint both." }))]) };

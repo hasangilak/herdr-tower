@@ -17,7 +17,8 @@
 //!   The two of `generic` are the exception: each sends its label in a whole
 //!   sentence, always the same one.
 //! - A card kept from before that sends its labels too (`labelled`), also one
-//!   whose answers a tower wrote: nothing in it says who did.
+//!   whose answers a tower wrote: nothing in it says who did. Where a label
+//!   was cut, the button has the whole reply.
 //! - **Else** `generic` ("Go ahead", "Not yet"): when none can be read, or
 //!   none are there in fifteen seconds. Never a card without a button.
 //! - Each is a recommendation of the set's one question (its reply is the
@@ -40,16 +41,21 @@ pub fn generic() -> Vec<Rec> {
 
 /// The answers of a card kept from before an update: whatever else one was to
 /// send that the card never showed, it sends its label now. A label that
-/// was cut doesn't say all it decides, so the generic ones stand there then.
+/// was cut doesn't say all it decides: the button gets the whole reply, on one
+/// line. Either way it sends what stands on it, and which answers there are,
+/// their order and their reasons stay.
 pub fn labelled(recs: Vec<Rec>) -> Vec<Rec> {
-    let more = |r: &Rec| r.choice["other"].as_str().is_some_and(|o| o != r.label);
-    if recs == generic() || !recs.iter().any(more) {
+    if recs == generic() {
         return recs;
     }
-    if recs.iter().any(|r| more(r) && r.label.ends_with('…')) {
-        return generic();
-    }
-    recs.into_iter().map(|r| if more(&r) { Rec { choice: json!({ "other": r.label }), ..r } } else { r }).collect()
+    let says = |r: Rec| match r.choice["other"].as_str() {
+        Some(o) if o != r.label => {
+            let label = if r.label.ends_with('…') { o.split_whitespace().collect::<Vec<_>>().join(" ") } else { r.label };
+            Rec { choice: json!({ "other": label }), label, why: r.why }
+        }
+        _ => r,
+    };
+    recs.into_iter().map(says).collect()
 }
 
 /// They are the generic ones.
