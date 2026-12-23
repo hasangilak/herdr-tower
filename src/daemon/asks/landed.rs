@@ -102,16 +102,19 @@ pub(super) struct Going {
     /// This run types it now. (Never in the file: what a start finds there, nobody types any more.)
     #[serde(skip)]
     typing: bool,
+    /// When this run found it in the file: it is looked for from then on.
+    #[serde(skip)]
+    found_ms: u64,
 }
 
 impl Going {
     fn new(session: &str, reply: Reply, typed: String, typed_ms: u64) -> Going {
-        Going { session: session.into(), reply, typed, typed_ms, from: vec![], beside: false, back_ms: None, told_ms: None, also: None, again: false, typing: false }
+        Going { session: session.into(), reply, typed, typed_ms, from: vec![], beside: false, back_ms: None, told_ms: None, also: None, again: false, typing: false, found_ms: 0 }
     }
 
     /// It is on its way in, as far as anybody knows.
     fn goes_in(&self, now: u64) -> bool {
-        self.back_ms.is_none() && self.told_ms.is_none() && now.saturating_sub(self.typed_ms) < GOING_IN_MS
+        self.back_ms.is_none() && self.told_ms.is_none() && now.saturating_sub(self.typed_ms.max(self.found_ms)) < GOING_IN_MS
     }
 
     /// The tower's own answer to `set`.
@@ -369,9 +372,13 @@ impl Asks {
         (g.from, g.typing) = ((self.arrivals.places)(address), true);
         let free = {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            // (Another answer went in while Herdr was asked. One that waited is its card's answer itself.)
+            let waited = i.taken.values().any(|w| w.set == g.reply.set);
+            let gone = || i.past.iter().rev().find(|p| p.id == g.reply.set).is_some_and(|p| p.state.phase == Phase::Closed { why: CloseWhy::AnsweredHere });
+            let answered = !waited && i.sets.iter().find(|s| s.id == g.reply.set).map_or_else(gone, |s| s.state.answered_here());
             // (One that waited waits no more, whether it goes in or not.)
             i.taken.retain(|_, w| w.set != g.reply.set);
-            let free = !i.going.iter().any(|o| o.reply.set == g.reply.set && o.goes_in(g.typed_ms));
+            let free = !answered && !i.going.iter().any(|o| o.reply.set == g.reply.set && o.goes_in(g.typed_ms));
             if free {
                 keep(&mut i, g.clone());
             }
@@ -936,7 +943,7 @@ impl Asks {
             }
         }
         // (One whose card came back long ago and is over since then is looked for no longer.)
-        let stay: Vec<Going> = stay.into_iter().filter(|g| !g.rests(now) || self.get(&g.reply.set).is_some()).collect();
+        let stay: Vec<Going> = stay.into_iter().filter(|g| !g.rests(now) || self.get(&g.reply.set).is_some()).map(|g| Going { found_ms: now, ..g }).collect();
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).going = stay.clone();
         self.save();
         for g in stay {

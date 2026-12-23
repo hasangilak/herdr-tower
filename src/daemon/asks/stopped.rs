@@ -323,6 +323,8 @@ fn a_question_asked_anew_while_the_first_answer_is_looked_for_stays_open() {
                 until(&format!("{at}: it is known what became of it"), || !r.a.inner.lock().unwrap().going.iter().any(settled));
                 r.a.clock.forward(5_001);
                 until(&format!("{at}: it is the user's"), || r.a.get(&id).is_some_and(|s| s.state.phase == Phase::Open && s.state.decision == Decision::Escalated) && r.cards() == 1);
+                // (The card is there a moment before what it says.)
+                until(&format!("{at}: it says so, or has nothing to say"), || r.line(&id).is_empty() == (is_there == Some(true)));
                 short(60);
                 assert!(r.a.get(&id).is_some() && r.typed().is_empty() && r.heard().len() < 2, "{at}: {:?}", r.heard());
                 assert_eq!(r.line(&id).is_empty(), is_there == Some(true), "{at}: {}", r.line(&id));
@@ -610,4 +612,65 @@ fn what_a_tower_wrote_is_read_again() {
         }
         assert!(r.typed().is_empty(), "{at}");
     }
+}
+
+/// The user's answer goes in while Herdr is asked where the transcript ends: the tower's own isn't typed behind it.
+#[test]
+fn the_towers_own_answer_steps_back_for_one_that_went_in_meanwhile() {
+    let dir = tmp("stop-places");
+    let r = run(&dir.0, |_| ());
+    let q = r.a.asked_after(asks_now(), true);
+    let users = r.a.clone();
+    let mut own = r.a.clone();
+    let set = q.clone();
+    own.arrivals.places = Arc::new(move |_: &str| {
+        users.reply_to(&set, &says(YES), true, Some(row("done", 4))).unwrap();
+        vec![]
+    });
+    let said = own.reply_to(&q, &says(NO), false, Some(row("done", 4)));
+    assert_eq!(r.typed(), vec![YES.to_string()], "{said:?}");
+}
+
+/// The tower was down for longer than an answer is on its way, and the first
+/// looks fail. Whoever answers the card in that moment, on a screen that has
+/// it still, waits for what becomes of the first one: nothing is typed twice.
+#[test]
+fn after_a_long_stop_the_first_answer_still_goes_in() {
+    for (by_user, ago) in [(true, 10_000), (true, 4 * 60_000), (false, 10_000), (false, 4 * 60_000)] {
+        let dir = tmp(&format!("stop-long-{by_user}-{ago}"));
+        let id = stopped_typing(&dir.0, Way::AtOnce, by_user);
+        let path = dir.0.join("questions.json");
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let back = |v: &mut Value| *v = json!(v.as_u64().unwrap() - ago);
+        back(v.pointer_mut("/going/0/typed_ms").unwrap());
+        back(v.pointer_mut("/sets/0/at_ms").unwrap());
+        crate::save::whole(&path, &v.to_string()).unwrap();
+        let mut r = run(&dir.0, |_| ());
+        r.a.arrivals.within = Duration::from_secs(60);
+        let slow = Arc::new(Mutex::new(true));
+        let s = slow.clone();
+        r.a.arrivals.there = Arc::new(move |_: &str, _: &str, _: &[Place]| if *s.lock().unwrap() { Err(crate::daemon::arrived::NoWord) } else { Ok(Some(true)) });
+        starts(&r, &dir.0, &live("done", 5));
+        short(40);
+        let _ = r.answer(&id, YES, "done", 5);
+        *slow.lock().unwrap() = false;
+        until("the first is in", || r.a.get(&id).is_none() && r.a.inner.lock().unwrap().going.is_empty());
+        assert!(r.typed().is_empty() && r.heard().is_empty(), "by the user {by_user}, {ago}: {:?} {:?}", r.typed(), r.heard());
+    }
+}
+
+/// One that waited is its card's answer itself: it is typed, once.
+#[test]
+fn the_towers_own_answer_that_waited_goes_in_once() {
+    let dir = tmp("stop-waited-own");
+    let r = run(&dir.0, |_| ());
+    let q = r.a.asked_after(asks_now(), true);
+    r.a.reply_to(&q, &says(NO), false, Some(row("working", 4))).unwrap();
+    assert!(r.typed().is_empty());
+    r.a.seen(&q.session, &row("done", 5), &crate::hc::SessionStatus::Done);
+    short(60);
+    assert_eq!(r.typed().len(), 1, "{:?}", r.typed());
+    r.a.seen(&q.session, &row("done", 5), &crate::hc::SessionStatus::Done);
+    short(60);
+    assert_eq!(r.typed().len(), 1);
 }
