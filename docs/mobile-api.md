@@ -991,8 +991,9 @@ as this one does:
 The question and its answer also land in the history, as the session's
 (`GET /v1/history?session=t7&kind=progress`): entries of `kind: "progress"`
 with `status` `asked:<who>` for the question (`asked:user`, `asked:phone`,
-`asked:brain`), and `btw` or `transcript` for the answer. The Mac shows them
-in the session's thread.
+`asked:brain`), `btw` or `transcript` for the answer, and `open` for a note
+that the side chat of a question couldn't be closed yet. The Mac shows them in
+the session's thread.
 
 **Task lists** (feature `tasks`). A Claude session that keeps a task list
 (Claude Code's TaskCreate/TaskUpdate, or the older TodoWrite) carries it,
@@ -1618,7 +1619,7 @@ An answer to a session that is still working waits until its turn ends. That
 can take an hour. Until then it can be taken back, not only in the first four
 seconds.
 One to a session at rest waits the same way while a side question's panel is
-open there: what is typed under it would be lost. It goes in once that is
+open there, or a side chat that has the typing: what is typed would be lost. It goes in once that is
 closed, within half an hour; after that it isn't sent any more, and the user
 has their words back in a note.
 

@@ -82,6 +82,195 @@ pub fn panel(screen: &str) -> Option<Panel> {
     Some(Panel { question: asked.trim_start().trim_start_matches("/btw").trim().to_string(), answer, request })
 }
 
+/// Where what is typed at a session's terminal goes while its side chat stands there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Typing {
+    /// Into the session, as if no chat stood there.
+    Session,
+    /// Into the chat: the session never gets it.
+    Chat,
+    /// Its footer isn't one that is known, or its box says something else: nobody can tell.
+    Unknown,
+}
+
+/// A session's side chat: where Claude Code has it (from 2.1.353 on, not for
+/// everybody), `/btw` is asked and answered in it instead of a panel. A
+/// session has one, every question goes into the same, and it stays until
+/// somebody closes it. The typing stays in it as well after a question.
+///
+/// Esc never closes it. While the typing goes to the session, an Esc stops
+/// its turn; so nothing here is ever a reason for one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chat {
+    /// Each question that shows, and its answer so far. (No question: it is scrolled away over its answer.)
+    pub said: Vec<(String, String)>,
+    /// So many rows are scrolled away over what shows, and under it.
+    pub over: usize,
+    pub under: usize,
+    /// An answer is being written.
+    pub coming: bool,
+    pub typing: Typing,
+    /// Something is half typed in its own box.
+    pub draft: bool,
+    /// Something of the session's waits behind that, and doesn't show before the typing is given back.
+    pub request: bool,
+}
+
+/// What its box says while nothing is typed in it.
+const EMPTY_BOX: &str = "Ask a side question";
+
+/// The side chat `screen` shows, if it shows one.
+///
+/// It stands right of the session behind a border that begins in the first
+/// row, or, in a narrow window, in a frame over the input box. Its own box
+/// (`❯` under a rule) is the last thing in it, with one line under that. A
+/// column without such a box (a plan's, a mod's) is none.
+pub fn chat(screen: &str) -> Option<Chat> {
+    let own = crate::questions::own_side(screen);
+    let last: Vec<&str> = own.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let rows: Vec<&str> = screen.lines().collect();
+    let framed = frame(&rows).map(|at| within(&rows, &at));
+    let mut chat = crate::questions::columns(screen).into_iter().chain(framed).find_map(|rows| in_chat(&rows))?;
+    chat.request = chat.typing != Typing::Session && last.iter().rev().take(6).any(|l| l.starts_with("Waiting for your answer"));
+    Some(chat)
+}
+
+/// `screen` without the side chat on it, whose typing goes to the session (`chat`): the session's own rows.
+pub fn without_chat(screen: &str) -> String {
+    let own = crate::questions::own_side(screen);
+    let rows: Vec<&str> = own.lines().collect();
+    let away = frame(&rows).filter(|at| in_chat(&within(&rows, at)).is_some()).unwrap_or_default();
+    rows.iter().enumerate().filter(|(i, _)| !away.contains(i)).map(|(_, l)| *l).collect::<Vec<_>>().join("\n")
+}
+
+/// The rows of the last frame that begins at the screen's left edge, both edges with it. (What a session prints is
+/// further in. In a narrow window the chat's stands over the input box.)
+fn frame(rows: &[&str]) -> Option<std::ops::Range<usize>> {
+    let edge = |l: &str, from: char, to: char| l.starts_with(from) && l.trim_end().ends_with(to);
+    let end = rows.iter().rposition(|l| edge(l, '╰', '╯'))?;
+    let top = rows[..end].iter().rposition(|l| !edge(l, '│', '│')).filter(|i| edge(rows[*i], '╭', '╮'))?;
+    Some(top..end + 1)
+}
+
+/// What stands in the frame at `at`, without its borders.
+fn within<'a>(rows: &[&'a str], at: &std::ops::Range<usize>) -> Vec<&'a str> {
+    let inside = |l: &'a str| l.trim_end().strip_prefix('│').and_then(|l| l.strip_suffix('│')).unwrap_or(l);
+    rows[at.start + 1..at.end - 1].iter().map(|l| inside(l)).collect()
+}
+
+/// How a chat's last line begins, and what else it says.
+const FOR_SESSION: &str = "ctrl+x tab to type here";
+const GO_BACK: &str = "esc to go back";
+const STOP: &str = "esc to stop";
+const OF_SESSION: [&str; 1] = ["/btw to hide"];
+const OF_CHAT: [&str; 2] = ["ctrl+x c/f/s to copy/fork/send", "ctrl+x x to close"];
+
+/// Where the typing goes by a chat's `footer`, and whether an answer is being written.
+fn footed(footer: &str) -> (Typing, bool) {
+    let mut parts = footer.split('·').map(str::trim);
+    let first = parts.next().unwrap_or("");
+    let mut known = |all: &[&str]| parts.all(|p| all.contains(&p));
+    match first {
+        FOR_SESSION if known(&OF_SESSION) => (Typing::Session, false),
+        GO_BACK if known(&OF_CHAT) => (Typing::Chat, false),
+        STOP if known(&OF_CHAT) => (Typing::Chat, true),
+        _ => (Typing::Unknown, false),
+    }
+}
+
+/// "↑ 1 more · ↓ 6 more": so many rows over what shows, and under it.
+fn scrolled(l: &str) -> Option<(usize, usize)> {
+    let (mut over, mut under) = (0, 0);
+    for part in l.split('·').map(str::trim) {
+        let n = |arrow: char| part.strip_prefix(arrow)?.trim().strip_suffix("more")?.trim().parse::<usize>().ok();
+        match (n('↑'), n('↓')) {
+            (Some(n), _) => over = n,
+            (_, Some(n)) => under = n,
+            _ => return None,
+        }
+    }
+    Some((over, under))
+}
+
+/// The chat in `rows` (without their border), if it is one.
+fn in_chat(rows: &[&str]) -> Option<Chat> {
+    let end = rows.iter().rposition(|l| !l.trim().is_empty())?;
+    let rule = |l: &str| l.trim().chars().count() >= 10 && l.trim().chars().all(|c| c == '─');
+    let Some(at) = rows[..end].iter().rposition(|l| l.trim_start().starts_with('❯')).filter(|i| *i > 0 && rule(rows[i - 1])) else {
+        // (Its last line, and no box that is known over it: nobody can tell what takes the typing. Never "no chat".)
+        let its = |p: &str| matches!(p, FOR_SESSION | GO_BACK | STOP) || OF_SESSION.contains(&p) || OF_CHAT.contains(&p);
+        return rows[end].split('·').map(str::trim).any(its).then(|| Chat { said: vec![], over: 0, under: 0, coming: false, typing: Typing::Unknown, draft: false, request: false });
+    };
+    let typed = rows[at].trim().trim_start_matches('❯').trim();
+    let (typed, here) = typed.strip_suffix('⏎').map_or((typed, false), |t| (t.trim(), true));
+    let (says, mut coming) = footed(rows[end].trim());
+    let typing = if (says == Typing::Chat) == here { says } else { Typing::Unknown };
+    let (mut said, mut over, mut under): (Vec<(String, String)>, usize, usize) = (vec![], 0, 0);
+    // What the last row belongs to: a question, an answer, or neither (a tool's line).
+    enum On {
+        Question,
+        Answer,
+        Else,
+    }
+    let (mut on, mut gap) = (On::Answer, false);
+    for l in &rows[..at - 1] {
+        let t = l.trim();
+        // (Its cross stands in the first row.)
+        if t.is_empty() || t == "✕" {
+            gap = true;
+            continue;
+        }
+        if let Some((o, u)) = scrolled(t) {
+            (over, under) = (o, u);
+            continue;
+        }
+        if l.len() - l.trim_start().len() <= 1 {
+            if let Some(q) = t.strip_prefix('❯') {
+                said.push((q.trim().to_string(), String::new()));
+                on = On::Question;
+            } else if let Some(a) = t.strip_prefix('⏺').map(str::trim).filter(|a| !a_call(a)) {
+                // (What it wrote before it used a tool is no answer yet: the last one counts.)
+                match said.last_mut() {
+                    Some(last) => last.1 = a.to_string(),
+                    None => said.push((String::new(), a.to_string())),
+                }
+                on = On::Answer;
+            } else {
+                coming |= at_work(t);
+                on = On::Else;
+            }
+        } else {
+            if said.is_empty() {
+                said.push(Default::default());
+            }
+            let last = said.last_mut()?;
+            match on {
+                On::Question => last.0.extend([" ", t]),
+                On::Answer => {
+                    if !last.1.is_empty() {
+                        last.1.push(if gap || an_item(t) { '\n' } else { ' ' });
+                    }
+                    last.1.push_str(t);
+                }
+                On::Else => {}
+            }
+        }
+        gap = false;
+    }
+    Some(Chat { said, over, under, coming, typing, draft: !typed.is_empty() && typed != EMPTY_BOX, request: false })
+}
+
+/// "Read(shed.md)": a tool it used on its way to the answer.
+fn a_call(l: &str) -> bool {
+    l.ends_with(')') && l.split_once('(').is_some_and(|(name, _)| name.chars().all(|c| c.is_alphanumeric() || c == '_'))
+}
+
+/// A list's next line: one of its own, also when no empty one stands over it.
+fn an_item(l: &str) -> bool {
+    let number = l.trim_start_matches(|c: char| c.is_ascii_digit());
+    l.starts_with("- ") || l.starts_with("• ") || number.len() < l.len() && number.starts_with(". ")
+}
+
 /// Only the panel at work, no answer yet ("✻ Answering…", "· Thinking…").
 pub fn at_work(answer: &str) -> bool {
     let a = answer.trim();
@@ -167,6 +356,132 @@ pub fn record(address: &str, text: &str, status: &str) {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    pub const IN_SESSION: &str = "ctrl+x tab to type here · /btw to hide";
+    pub const IN_CHAT: &str = "esc to go back · ctrl+x c/f/s to copy/fork/send";
+    pub const COMING: &str = "esc to stop · ctrl+x x to close";
+
+    /// A session at rest with its side chat right of it, as Claude Code 2.1.357 draws both at 144 columns: `rows` over
+    /// the chat's own box, and what stands in that (`None`: nothing). `left`: the session's own rows over its input box.
+    pub fn beside(left: &[&str], rows: &[&str], typed: Option<&str>, footer: &str) -> String {
+        let rule = "─".repeat(63);
+        let mark = if footer.starts_with("esc to") { " ⏎" } else { "" };
+        let mut right = vec![format!("{}✕", " ".repeat(61))];
+        right.extend(rows.iter().map(|r| r.to_string()));
+        right.resize(right.len().max(16), String::new());
+        right.extend([rule.clone(), format!(" ❯ {}{mark}", typed.unwrap_or("Ask a side question")), rule, format!("   {footer}")]);
+        let own = |i: usize| left.get(i).copied().unwrap_or("");
+        let wide = "─".repeat(144);
+        let column: String = right.iter().enumerate().map(|(i, r)| format!("{}{}│{r}\n", own(i), " ".repeat(80 - own(i).chars().count()))).collect();
+        format!("{column}{wide}\n❯ \n{wide}\n  ⏸ manual mode on · ? for shortcuts · ← for agents\n")
+    }
+
+    /// The same in a window of 90 columns: the chat stands in a frame over the input box.
+    pub fn framed(left: &[&str], rows: &[&str], typed: Option<&str>, footer: &str) -> String {
+        let mark = if footer.starts_with("esc to") { " ⏎" } else { "" };
+        let mut inside: Vec<String> = rows.iter().map(|r| r.to_string()).collect();
+        inside.extend([format!(" {}", "─".repeat(86)), format!(" ❯ {}{mark}", typed.unwrap_or("Ask a side question")), format!("   {footer}")]);
+        let own: String = left.iter().map(|l| format!("{l}\n")).collect();
+        let framed: String = inside.iter().map(|l| format!("│{l}{}│\n", " ".repeat(88 - l.chars().count()))).collect();
+        let wide = "─".repeat(90);
+        format!("{own}\n╭{}✕─╮\n{framed}╰{}╯\n\n{wide}\n❯ \n{wide}\n  ⏸ manual mode on · ? for shortcuts\n", "─".repeat(86), "─".repeat(88))
+    }
+
+    pub const ROOF: [&str; 5] = ["", " ❯ is the roof tight?", "", " ⏺ The roof is tight. The doors hang, and the windows are", "   left."];
+
+    /// Both layouts of the side chat, and every footer it was seen with: who gets what is typed. One that isn't known,
+    /// or whose box says something else, is a chat all the same.
+    #[test]
+    fn a_side_chat_says_who_gets_what_is_typed() {
+        use Typing::*;
+        let known = [
+            (IN_SESSION, Session, false),
+            ("ctrl+x tab to type here", Session, false),
+            (IN_CHAT, Chat, false),
+            ("esc to go back · ctrl+x x to close", Chat, false),
+            ("esc to go back · ctrl+x c/f/s to copy/fork/send · ctrl+x x to close", Chat, false),
+            (COMING, Chat, true),
+            ("esc to stop · ctrl+x c/f/s to copy/fork/send", Chat, true),
+            ("esc to leave it · ctrl+x x to close", Unknown, false),
+            ("ctrl+x tab to type here · enter to send it to both", Unknown, false),
+            ("tab to type here", Unknown, false),
+        ];
+        for draw in [beside, framed] {
+            for (footer, typing, coming) in known {
+                let c = chat(&draw(&["❯ paint the shed"], &ROOF, None, footer)).unwrap_or_else(|| panic!("{footer}"));
+                assert_eq!((c.typing, c.coming, c.draft, c.request), (typing, coming, false, false), "{footer}");
+                assert_eq!(c.said, [("is the roof tight?".to_string(), "The roof is tight. The doors hang, and the windows are left.".to_string())], "{footer}");
+                assert!(chat(&draw(&[], &ROOF, Some("and the door"), footer)).unwrap().draft, "{footer}");
+            }
+            // The mark in its box says where the typing goes as well.
+            let other = draw(&[], &ROOF, None, IN_CHAT).replace(" ⏎", "  ");
+            assert_eq!(chat(&other).unwrap().typing, Unknown);
+            let other = draw(&[], &ROOF, None, IN_SESSION).replace("a side question", "a side question ⏎");
+            assert_eq!(chat(&other).unwrap().typing, Unknown);
+            // Its last line without a box that is known: nobody can tell either, and it isn't "no chat".
+            for footer in [IN_CHAT, IN_SESSION, COMING] {
+                let c = chat(&draw(&[], &ROOF, None, footer).replace(" ❯ Ask a side question", " > Ask a side question")).unwrap_or_else(|| panic!("{footer}"));
+                assert_eq!((c.typing, c.said.len()), (Unknown, 0), "{footer}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_side_chat_is_read_with_all_that_shows_of_it() {
+        let said = |rows: &[&str]| chat(&beside(&["❯ paint the shed", "│ a │ b │"], rows, None, IN_CHAT)).unwrap();
+        let of = |c: &Chat| c.said.iter().map(|(q, a)| format!("{q} = {a}")).collect::<Vec<_>>();
+        // A long question, a tool on the way, paragraphs, a list and a table of the chat's own.
+        let c = said(&[
+            "", " ❯ and how is it going? In two or three short sentences:", "   what is done so far.", "", " ⏺ Let me look.", " ⏺ Read(shed.md)", " ✘ Bash(ls) · failed", "", " ⏺ The doors hang.", "",
+            "   The windows are left:", "   - north", "   - south", "", " ❯ /btw and the gate?", "", " ⏺ Sometimes.",
+        ]);
+        assert_eq!(of(&c), ["and how is it going? In two or three short sentences: what is done so far. = The doors hang.\nThe windows are left:\n- north\n- south", "/btw and the gate? = Sometimes."]);
+        assert_eq!((c.over, c.under), (0, 0));
+        // Scrolled: how much of it is away. An answer whose question is.
+        let c = said(&[" ❯ name forty boats", "", " ⏺ 1. Heron", "   2. Tern", " ↑ 5 more · ↓ 14 more"]);
+        assert_eq!((of(&c), c.over, c.under), (vec!["name forty boats = 1. Heron\n2. Tern".to_string()], 5, 14));
+        let c = said(&["   3. Gull", " ❯ is that all?", " ⏺ Yes.", " ↑ 23 more"]);
+        assert_eq!((of(&c), c.over, c.under), (vec![" = 3. Gull".to_string(), "is that all? = Yes.".to_string()], 23, 0));
+        // Being answered.
+        let c = said(&["", " ❯ is the roof tight?", "", " ✳ Answering…"]);
+        assert!(c.coming && c.said[0].1.is_empty());
+        assert!(!said(&["", " ❯ is the roof tight?", "", " ✘ Side chats are off for this session. /btw still works."]).coming);
+    }
+
+    /// What only looks like one: a plan beside the chat, a mod's column, words about it, and the panel of `/btw`.
+    #[test]
+    fn a_column_without_a_box_of_its_own_is_no_side_chat() {
+        let with_box = beside(&[], &ROOF, None, IN_SESSION);
+        let plan: String = with_box.replace(" ❯ Ask a side question", "   I need from you    ").replace(IN_SESSION, "→ to comment                          ");
+        assert!(crate::questions::has_side(&plan) && chat(&plan).is_none(), "{plan}");
+        let words = format!("⏺ Its last line says\n  {IN_CHAT}\n  ❯ Ask a side question ⏎\n{}\n❯ \n{}\n", "─".repeat(90), "─".repeat(90));
+        assert!(chat(&words).is_none() && panel(&with_box).is_none());
+        assert_eq!(chat(SCREEN), None);
+        // The panel of `/btw` under a chat beside it: that is in front.
+        let both = beside(&["· Painting… (7s)"], &ROOF, None, "ctrl+x tab to type here");
+        let both = format!("{}{}\n  /btw is the door shut?\n    It is.\n\n  c to copy · f to fork · esc to close\n", both.split_once(&"─".repeat(144)).unwrap().0, "▔".repeat(144));
+        assert_eq!(panel(&both).unwrap().answer, "It is.");
+    }
+
+    /// A prompt that comes up while something is half typed in the chat doesn't show.
+    #[test]
+    fn a_request_behind_a_half_typed_line_is_seen() {
+        let waits = ["❯ paint the shed", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "  Waiting for your answer… · esc to go back"];
+        assert!(chat(&beside(&waits, &ROOF, Some("and the door"), "esc to go back · ctrl+x x to close")).unwrap().request);
+        assert!(!chat(&beside(&["❯ paint the shed"], &ROOF, Some("and the door"), IN_CHAT)).unwrap().request);
+        // (The words alone, further up in the conversation, are none.)
+        let said = ["Waiting for your answer is all that is left.", "", "", "", "", "", "", "", "a", "b", "c", "d", "e"];
+        assert!(!chat(&beside(&said, &ROOF, None, IN_CHAT)).unwrap().request);
+    }
+
+    #[test]
+    fn a_session_is_read_without_its_side_chat() {
+        for draw in [beside, framed] {
+            let own = without_chat(&draw(&["❯ paint the shed", "⏺ It is blue."], &ROOF, None, IN_SESSION));
+            assert!(own.contains("❯ paint the shed\n⏺ It is blue.") && own.contains("⏸ manual mode on"), "{own}");
+            assert!(!["roof", "✕", "ctrl+x", "╭", "╰", "Ask a side"].iter().any(|w| own.contains(w)), "{own}");
+        }
+    }
 
     /// The answer of the panel on `screen`, if it shows one.
     fn btw_answer(screen: &str) -> Option<String> {

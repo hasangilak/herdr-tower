@@ -2019,7 +2019,7 @@ impl SendQueue {
         let was = b.covered_up.get(&s.address).cloned();
         let mut c = was.clone().unwrap_or(CoveredUp { since_ms: now, why, told: false });
         c.why = why;
-        if !c.told && now.saturating_sub(c.since_ms) >= COVERED_TELL_MS {
+        if !c.told && !why.quiet() && now.saturating_sub(c.since_ms) >= COVERED_TELL_MS {
             c.told = true;
             h.tell(Note {
                 space: None,
@@ -2188,7 +2188,8 @@ impl SendQueue {
             _ if lost => self.lost(h, &mut b, item.id, s),
             // Somebody else is at that terminal, and not a key of it went: as if it had not been tried, or a turn
             // the session takes meanwhile would say that it came (`turn_says`). The next round has it again.
-            Err(e) if e.is::<hc::NotFree>() => {
+            // (Or something came up on its screen since that would take the words: as little.)
+            Err(e) if e.is::<hc::NotFree>() || e.is::<InTheWay>() => {
                 if let Some(i) = b.items.iter_mut().find(|i| i.id == item.id) {
                     let _ = i.apply(ItemEv::Release);
                     (i.first_ms, i.turn_before, i.busy) = (before.0, before.1, false);
@@ -2600,7 +2601,7 @@ impl Sessions for Herdr {
         let id = super::typed::note_as(session, text, by, busy);
         // While it works: only if it still does as hc types (never into a dialog: hc refuses one).
         // (Not for long: the queue's next round waits for each of this one.)
-        let sent = hc::send_started(session, text, busy.then_some("working"), hc::SOON);
+        let sent = hc::send_started(session, text, busy.then_some("working"), hc::SOON, || Ok(super::aside::still_free(session)?));
         super::typed::done(id, sent.is_ok());
         if sent? { Ok(()) } else { Err(NotStarted.into()) }
     }
@@ -2761,6 +2762,8 @@ mod tests {
         send_fails: Mutex<bool>,
         /// Somebody else is at every terminal.
         not_free: Mutex<bool>,
+        /// Something came up on its screen since the look.
+        taken: Mutex<bool>,
         /// What went into the history: (session, text, kind).
         recorded: Mutex<Vec<(String, String, String)>>,
         peers: Mutex<Vec<crate::peers::Message>>,
@@ -2805,6 +2808,7 @@ mod tests {
                 watched: Default::default(),
                 send_fails: Default::default(),
                 not_free: Default::default(),
+                taken: Default::default(),
                 recorded: Default::default(),
                 peers: Default::default(),
                 level: Mutex::new(level),
@@ -2904,6 +2908,9 @@ mod tests {
             }
             if *self.not_free.lock().unwrap() {
                 return Err(hc::NotFree::test(session));
+            }
+            if *self.taken.lock().unwrap() {
+                return Err(InTheWay::Chat.into());
             }
             self.sent.lock().unwrap().push((session.into(), text.into()));
             if busy {
@@ -4091,6 +4098,49 @@ mod tests {
         h.panels.lock().unwrap().clear();
         q.tick(&h);
         assert_eq!((h.sent().len(), q.items().len()), (1, 0));
+    }
+
+    /// A side chat of the tower's own is the tower's to close: it is on the list why the instructions wait, and nobody
+    /// hears of it, however long that takes. A chat of the user's is told like their panel.
+    #[test]
+    fn a_side_chat_of_the_towers_own_is_told_to_nobody() {
+        let (q, _d) = queue();
+        let h = Fake::default();
+        h.set("t5", "idle");
+        *h.panels.lock().unwrap() = BTreeSet::from(["t5".to_string()]);
+        q.add_with(&h, "t5", "Paint the boat shed.", &[], None).unwrap();
+        let Look::Live(t5) = h.look("t5") else { panic!("it is there") };
+        let looks = |why: InTheWay| {
+            for _ in 0..3 {
+                q.in_the_way(&h, &t5, Some(Err(why)), crate::history::now_ms());
+                q.lock().covered_up.values_mut().for_each(|c| c.since_ms -= COVERED_TELL_MS);
+            }
+            (h.notes().len(), q.covered_up()["t5"] == why.to_string())
+        };
+        let own = looks(InTheWay::Own); assert_eq!(own, (0, true), "{:?}", h.notes());
+        assert_eq!(looks(InTheWay::Chat), (1, true));
+        assert!(h.notes()[0].contains("ctrl+x tab"), "{}", h.notes()[0]);
+    }
+
+    /// A side chat that came up between the look and the typing has the typing: not a key goes, and it counts as not
+    /// tried.
+    #[test]
+    fn an_instruction_is_looked_after_once_more_as_it_is_typed() {
+        use super::super::progress::tests::{IN_CHAT, ROOF, beside};
+        super::super::aside::SCREENS.lock().unwrap().insert("sq1".into(), beside(&[], &ROOF, None, IN_CHAT));
+        let why = Herdr.send_as("sq1", "Paint the boat shed.", false, "queue").unwrap_err();
+        assert_eq!(why.downcast_ref::<InTheWay>(), Some(&InTheWay::Chat), "{why:#}");
+        let (q, _d) = queue();
+        let h = Fake::default();
+        h.set("t5", "idle");
+        *h.taken.lock().unwrap() = true;
+        q.add_with(&h, "t5", "Paint the boat shed.", &[], None).unwrap();
+        q.tick(&h);
+        let waits = q.items()[0].clone();
+        assert_eq!((h.sent().len(), waits.tries, waits.first_ms, h.notes().len()), (0, 0, None, 0));
+        *h.taken.lock().unwrap() = false;
+        q.tick(&h);
+        assert_eq!(h.sent().len(), 1);
     }
 
     /// Its session is idle, so nothing else says that it doesn't arrive: its

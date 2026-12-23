@@ -498,23 +498,10 @@ const PANEL_ROWS: usize = 8;
 /// screen or beside the answer under the cursor: a table in a command begins
 /// under the dialog's header and ends before its answers. Rows the panel
 /// doesn't reach (it ends a few above the last) stay whole.
-fn own_side(screen: &str) -> std::borrow::Cow<'_, str> {
+pub fn own_side(screen: &str) -> std::borrow::Cow<'_, str> {
     let rows: Vec<&str> = screen.lines().collect();
-    // Where borders stand in a row: (the byte, the column).
-    let borders = |l: &str| -> Vec<(usize, usize)> {
-        let mut at = 0;
-        let mut out = vec![];
-        for (i, c) in l.char_indices() {
-            if matches!(c, '│' | '┃') && at >= PANEL_COL {
-                out.push((i, at));
-            }
-            at += c.width().unwrap_or(0);
-        }
-        out
-    };
     let all: Vec<Vec<(usize, usize)>> = rows.iter().map(|l| borders(l)).collect();
-    // The one at `col`: something the terminal draws wider than it says may push it over by one or two.
-    let near = |i: usize, col: usize| all[i].iter().min_by_key(|(_, c)| c.abs_diff(col)).filter(|(_, c)| c.abs_diff(col) <= 2).map(|(b, _)| *b);
+    let near = |i: usize, col: usize| near(&all[i], col);
     let cursor = rows.iter().rposition(|l| option_line(l).is_some_and(|(cursor, ..)| cursor));
     let mut edge: Vec<Option<usize>> = vec![None; rows.len()];
     for at in [(!rows.is_empty()).then_some(0), cursor].into_iter().flatten() {
@@ -532,6 +519,32 @@ fn own_side(screen: &str) -> std::borrow::Cow<'_, str> {
         return screen.into();
     }
     rows.iter().zip(edge).map(|(l, e)| e.map_or(*l, |e| l[..e].trim_end())).collect::<Vec<_>>().join("\n").into()
+}
+
+/// Where borders stand in a row: (the byte, the column).
+fn borders(l: &str) -> Vec<(usize, usize)> {
+    let mut at = 0;
+    let mut out = vec![];
+    for (i, c) in l.char_indices() {
+        if matches!(c, '│' | '┃') && at >= PANEL_COL {
+            out.push((i, at));
+        }
+        at += c.width().unwrap_or(0);
+    }
+    out
+}
+
+/// The one at `col`: something the terminal draws wider than it says may push it over by one or two.
+fn near(row: &[(usize, usize)], col: usize) -> Option<usize> {
+    row.iter().min_by_key(|(_, c)| c.abs_diff(col)).filter(|(_, c)| c.abs_diff(col) <= 2).map(|(b, _)| *b)
+}
+
+/// What stands right of each border that goes down from the top of the screen without a gap, row by row.
+pub fn columns(screen: &str) -> Vec<Vec<&str>> {
+    let rows: Vec<(&str, Vec<(usize, usize)>)> = screen.lines().map(|l| (l, borders(l))).collect();
+    let right = |col: usize| rows.iter().map_while(move |(l, at)| near(at, col).map(|b| l[b..].split_at('│'.len_utf8()).1));
+    let tops = rows.first().map(|(_, at)| at.clone()).unwrap_or_default();
+    tops.iter().map(|(_, col)| right(*col).collect::<Vec<_>>()).filter(|own| own.len() >= PANEL_ROWS).collect()
 }
 
 /// A side column (a mod's panel) stands beside the chat on `screen`.

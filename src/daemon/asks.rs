@@ -624,6 +624,8 @@ struct Inner {
     msgs: HashMap<String, String>,
     /// Sessions whose dialog couldn't be looked at: the radar's next round does (`Asks::look_due`).
     look_again: HashSet<String>,
+    /// Sessions whose card is about a prompt that a side chat hides: read as soon as it shows (`Asks::look_again`).
+    hidden: HashSet<String>,
     /// Sets the brain was told about. A set's id leaves when the session
     /// stops showing it (answered, gone), so the same dialog asked again is
     /// told again.
@@ -1645,7 +1647,11 @@ impl Asks {
             self.reply_sees(address, status);
         }
         if !blocked {
-            self.inner.lock().unwrap_or_else(|e| e.into_inner()).look_again.remove(address);
+            {
+                let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                i.look_again.remove(address);
+                i.hidden.remove(address);
+            }
             let gone = status.ended();
             self.close_where(address, |s| s.kind != "text", |s| over_why(s, gone), true);
             if gone {
@@ -1811,8 +1817,21 @@ impl Asks {
         });
     }
 
-    /// One look at every open tabbed dialog (one `hc read` each).
+    /// One look at every open tabbed dialog (one `hc read` each), and at every prompt a side chat hides: Herdr says
+    /// the same of it before and after it shows.
     fn look_again(&self) {
+        let hidden: Vec<String> = self.inner.lock().unwrap_or_else(|e| e.into_inner()).hidden.iter().cloned().collect();
+        for address in hidden {
+            if super::aside::screen_of(&address).is_none_or(|s| behind_a_line(&s)) {
+                continue;
+            }
+            {
+                let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                i.hidden.remove(&address);
+                i.msgs.remove(&address);
+            }
+            self.refresh(&address);
+        }
         let open: Vec<QuestionSet> = {
             let i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             i.sets
@@ -2118,6 +2137,9 @@ impl Asks {
                 notice = said_by(&name, &title);
             }
             None => {}
+        }
+        if behind_a_line(screen) {
+            self.inner.lock().unwrap_or_else(|e| e.into_inner()).hidden.insert(address.to_string());
         }
         let told = match self.decisions.get() {
             Some(d) => {
@@ -4192,7 +4214,12 @@ fn type_into(address: &str, text: &str) -> Result<()> {
     let _typing = hc::typing_within(address, hc::SOON)?;
     let from = super::arrived::places(address);
     let typed = questions::clean_text(text);
-    until_in(|| type_once(address, text), || super::arrived::arrived_behind(address, &typed, &from).unwrap_or(None))
+    // (A side question may have gone in since, or something took the first try.)
+    let go = || {
+        super::aside::still_free(address)?;
+        type_once(address, text)
+    };
+    until_in(go, || super::arrived::arrived_behind(address, &typed, &from).unwrap_or(None))
 }
 
 /// Types a reply (`go`: whether a turn started on it). When none did and
@@ -4798,6 +4825,11 @@ fn made_for(folder: &str, reviews: &Path) -> Option<&'static str> {
 }
 
 /// What a session that asks to trust its folder asks, in a card's words:
+/// Something is half typed in the side chat on `screen`, and a prompt of the session's waits behind that.
+fn behind_a_line(screen: &str) -> bool {
+    super::progress::chat(screen).is_some_and(|c| c.request)
+}
+
 /// "Asks whether to trust its folder site" (the folder by its name, never the whole path).
 pub fn trust_line(folder: &str) -> String {
     let name = std::path::Path::new(folder.trim_end_matches('/')).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -4812,7 +4844,14 @@ pub fn trust_line(folder: &str) -> String {
 /// said "it shows something the tower can't read".
 pub fn read_blocked(name: &str, status: &Value, screen: &str, account: impl FnOnce() -> Option<String>) -> (String, String) {
     let (notice, title) = (blocked_notice(name, status), blocked_title(status));
-    if notice != format!("{name} needs you") {
+    let says = notice != format!("{name} needs you");
+    // (Herdr knows what it asks, and its screen doesn't show it.)
+    if behind_a_line(screen) {
+        let what = if says { title } else { "Needs you: a request waits".to_string() };
+        let title = format!("{what}, behind what is half typed in its side chat: ctrl+x tab there shows it");
+        return (said_by(name, &title), title);
+    }
+    if says {
         return (notice, title);
     }
     // (It is blocked, so something waits behind that panel, whatever words say so.)
@@ -4980,6 +5019,53 @@ pub(super) mod tests {
     /// Claude Code's folder-trust question as a reviewer's own folder gets
     /// it (both accounts, 17 Dec), its cursor on "No, exit".
     const REVIEWER_TRUST: &str = " Accessing workspace:\n\n /s/reviews/shop-review-web-12\n\n Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source project, or work from your team).\n\n Claude Code'll be able to read, edit, and execute files here.\n\n \u{26a0} This folder pre-approves 32 tool permissions in .claude/settings.local.json:\n   Bash(gh pr view:*), Bash(gh pr diff:*), Bash(gh pr checkout:*)\n\n These will apply without asking. Only proceed if you trust this configuration.\n\n Trusting this folder loads .claude/settings.local.json.\n Files here can run code and change settings without asking. Security guide\n\n \u{276f} No, exit\n   Yes, I trust this folder\n\n enter to confirm \u{b7} esc to cancel";
+
+    /// A prompt behind something half typed in a side chat: its card says so, and once it shows it is read, though
+    /// Herdr says the same of the session as before.
+    #[test]
+    fn a_prompt_a_side_chat_hid_is_read_once_it_shows() {
+        use crate::daemon::aside::SCREENS;
+        use crate::daemon::progress::tests::{IN_CHAT, ROOF, beside};
+        let (mut a, _) = asks();
+        let looked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = looked.clone();
+        a.looks = Arc::new(move |_: &str| {
+            n.fetch_add(1, Ordering::SeqCst);
+            Shown::Nothing
+        });
+        let mut waits = vec!["❯ paint the shed"];
+        waits.resize(19, "");
+        waits.push("  Waiting for your answer… · esc to go back");
+        let hidden = beside(&waits, &ROOF, Some("and the door"), IN_CHAT);
+        let looks = |screen: &str| {
+            SCREENS.lock().unwrap().insert("hd1".into(), screen.into());
+            a.look_again();
+            looked.load(Ordering::SeqCst)
+        };
+        assert_eq!(looks("Do you want to proceed?"), 0, "nothing hides one there");
+        let t = json!({ "address": "hd1", "state": "live", "status": { "state": "blocked", "kind": "permission", "msg": "approve Bash: npm test" } });
+        SCREENS.lock().unwrap().insert("hd1".into(), hidden.clone());
+        a.cant_read("hd1", &t, Some(&hidden));
+        assert_eq!(looks("Do you want to proceed?"), 0, "they sit in front of it: no card yet");
+        crate::daemon::aside::tests::left_alone_there("hd1");
+        a.cant_read("hd1", &t, Some(&hidden));
+        assert_eq!((looks(&hidden), looks(&hidden)), (0, 0));
+        assert_eq!((looks("Do you want to proceed?"), looks("Do you want to proceed?")), (1, 1), "once");
+    }
+
+    /// A side question goes in between the look and the typing: the answer isn't typed into its chat.
+    #[test]
+    fn an_answer_is_looked_after_once_more_as_it_is_typed() {
+        use crate::daemon::aside::{InTheWay, SCREENS};
+        use crate::daemon::progress::tests::{IN_CHAT, ROOF, beside};
+        let held = hc::typing_within("ty1", hc::SOON).unwrap();
+        let typed = std::thread::spawn(|| type_into("ty1", "The blue one."));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        SCREENS.lock().unwrap().insert("ty1".into(), beside(&[], &ROOF, None, IN_CHAT));
+        drop(held);
+        let why = typed.join().unwrap().unwrap_err();
+        assert_eq!(why.downcast_ref::<InTheWay>(), Some(&InTheWay::Chat), "{why:#}");
+    }
 
     /// 17 Dec: every reviewer without a checkout of its PR asked the user
     /// whether to trust the folder the tower had just made for it (28 times
@@ -8779,6 +8865,17 @@ pub(super) mod tests {
         // The user left a side question open, and something waits behind it.
         let behind = super::super::progress::tests::drawn(&[], "is the roof tight?", "    It is.\n\n  A request is waiting for your answer. It shows once this panel closes.", "esc to close");
         assert!(read_blocked("t1wc", &blocked, &behind, || panic!("no account asked")).1.contains("a request waits behind the side question open there"));
+        // Behind a side chat with something half typed in it: what it asks, and how to see it.
+        use crate::daemon::progress::tests::{IN_CHAT, IN_SESSION, ROOF, beside};
+        let mut waits = vec!["❯ paint the shed"];
+        waits.resize(19, "");
+        waits.push("  Waiting for your answer… · esc to go back");
+        let hidden = beside(&waits, &ROOF, Some("and the door"), IN_CHAT);
+        let titled = |status: &Value, screen: &str| read_blocked("t1wc", status, screen, || None).1;
+        let asks = json!({ "kind": "permission", "msg": "approve Bash: npm test" });
+        assert_eq!(titled(&asks, &hidden), format!("{}, behind what is half typed in its side chat: ctrl+x tab there shows it", blocked_title(&asks)));
+        assert_eq!(titled(&blocked, &hidden), "Needs you: a request waits, behind what is half typed in its side chat: ctrl+x tab there shows it");
+        assert_eq!(titled(&asks, &beside(&["❯ paint the shed"], &ROOF, None, IN_SESSION)), blocked_title(&asks));
         let old = format!("I'll remind you: please run /login later\n{}", "work line\n".repeat(20));
         assert!(!login_expired(&old), "a mention that scrolled up is no login screen");
         // A status that says what it asks keeps saying it.

@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::claude_code::Version;
+use crate::daemon::progress::{Typing, chat, without_chat};
 use crate::failover::Card;
 
 /// How long a session has to be left alone before it is restarted.
@@ -81,9 +82,15 @@ fn rule(l: &str) -> bool {
 /// dialog or a panel takes its place, a side column stands beside the chat, or
 /// another program runs there.
 pub fn read(screen: &str) -> Option<Screen> {
-    if crate::questions::has_side(screen) {
-        return None;
-    }
+    // A side chat beside it is in nobody's way while the typing goes to the session: it is there again after a
+    // restart. (What is half typed in it wouldn't be, nor an answer that is still written.)
+    let own = match chat(screen) {
+        Some(c) if c.typing == Typing::Session && !c.draft && !c.coming => without_chat(screen),
+        Some(_) => return None,
+        None if crate::questions::has_side(screen) => return None,
+        None => screen.to_string(),
+    };
+    let screen = own.as_str();
     let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
     let low = lines.iter().rposition(|l| rule(l))?;
     // Its upper edge may carry the session's name ("──── fix-login ─").
@@ -926,6 +933,20 @@ pub(crate) mod tests {
         // A side column beside the chat.
         let beside: String = (0..12).map(|i| format!("{:<60}│ note {i}\n", format!("line {i}"))).collect();
         assert_eq!(read(&screen(beside.trim_end(), LINE, "", FOOT)), None);
+        // A side chat: read beside it while the typing is the session's, else something would take its `/restart`.
+        use crate::daemon::progress::tests::{IN_CHAT, IN_SESSION, ROOF, beside as in_a_column, framed};
+        for draw in [in_a_column, framed] {
+            let left = ["❯ paint the shed", "⏺ It is blue.", ""];
+            let read_it = read(&draw(&left, &ROOF, None, IN_SESSION)).expect("it is read");
+            assert_eq!((read_it.typed.as_str(), read_it.open), ("", false));
+            let more = draw(&["❯ paint the shed", "⏺ It is green.", ""], &ROOF, None, IN_SESSION);
+            assert_ne!(read(&more).unwrap().words, read_it.words, "its own words count");
+            for (typed, footer) in [(None, IN_CHAT), (Some("and the door"), IN_SESSION), (None, "esc to leave it")] {
+                assert_eq!(read(&draw(&left, &ROOF, typed, footer)), None, "{typed:?} {footer}");
+            }
+            // (Its answer is still written: a restart would cut it off.)
+            assert_eq!(read(&draw(&left, &["", " ❯ is the roof tight?", "", " ✳ Answering…"], None, IN_SESSION)), None);
+        }
     }
 
     pub(crate) fn how_to_resume(at: usize) -> String {
