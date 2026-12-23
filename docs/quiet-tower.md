@@ -519,8 +519,9 @@ set (one question, no recommendations, the user's) now comes with them
   sends its label, word for word, and nothing else: a label is never cut,
   a reason may be. The same goes for a card kept from before an update
   (`choices::labelled`; where a label was cut there, the button has the
-  whole reply), and for an answer pressed on it that still waits for its
-  session. A tower's own answers may say more in the reply,
+  whole reply, and where a tower put the question in its own words, it goes
+  in front: "Delete the old menu? Yes"), and for an answer pressed on it
+  that still waits for its session. A tower's own answers may say more in the reply,
   how the work is done, but decide nothing the label doesn't
   say (`assets/tower-core.md`);
 - "Go ahead" ("Go ahead with what you proposed.") and "Not yet" ("Not

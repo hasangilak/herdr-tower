@@ -18,7 +18,9 @@
 //!   sentence, always the same one.
 //! - A card kept from before that sends its labels too (`labelled`), also one
 //!   whose answers a tower wrote: nothing in it says who did. Where a label
-//!   was cut, the button has the whole reply.
+//!   was cut, the button has the whole reply. Where a tower put the question
+//!   in its own words, the session never saw that: it goes in front of the
+//!   label ("Delete the old menu? Yes").
 //! - **Else** `generic` ("Go ahead", "Not yet"): when none can be read, or
 //!   none are there in fifteen seconds. Never a card without a button.
 //! - Each is a recommendation of the set's one question (its reply is the
@@ -42,16 +44,24 @@ pub fn generic() -> Vec<Rec> {
 /// The answers of a card kept from before an update: whatever else one was to
 /// send that the card never showed, it sends its label now. A label that
 /// was cut doesn't say all it decides: the button gets the whole reply, on one
-/// line. Either way it sends what stands on it, and which answers there are,
-/// their order and their reasons stay.
-pub fn labelled(recs: Vec<Rec>) -> Vec<Rec> {
+/// line. Either way it sends what stands on the card, and which answers there
+/// are, their order and their reasons stay. `question`: the card's, where it
+/// may be in a tower's words (`questions::in_its_own_words`): "Yes" alone
+/// would say nothing to a session that never saw it.
+pub fn labelled(recs: Vec<Rec>, question: Option<&str>) -> Vec<Rec> {
     if recs == generic() {
         return recs;
     }
     let says = |r: Rec| match r.choice["other"].as_str() {
         Some(o) if o != r.label => {
-            let label = if r.label.ends_with('…') { o.split_whitespace().collect::<Vec<_>>().join(" ") } else { r.label };
-            Rec { choice: json!({ "other": label }), label, why: r.why }
+            let line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+            let (label, asked) = if r.label.ends_with('…') { (line(o), String::new()) } else { (r.label, line(question.unwrap_or_default())) };
+            let sends = match asked.chars().last() {
+                None => label.clone(),
+                Some(c) if c.is_alphanumeric() => format!("{asked}: {label}"),
+                Some(_) => format!("{asked} {label}"),
+            };
+            Rec { choice: json!({ "other": sends }), label, why: r.why }
         }
         _ => r,
     };

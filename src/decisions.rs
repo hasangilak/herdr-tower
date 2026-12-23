@@ -628,7 +628,8 @@ impl Decision {
             return;
         }
         let Some(had) = self.options.iter().map(one).collect::<Option<Vec<_>>>() else { return };
-        for ((o, r), was) in self.options.iter_mut().zip(crate::choices::labelled(had.clone())).zip(had) {
+        let question = Some(self.title.as_str()).filter(|_| !crate::questions::in_its_own_words(&self.why));
+        for ((o, r), was) in self.options.iter_mut().zip(crate::choices::labelled(had.clone(), question)).zip(had) {
             if r != was {
                 o.label = r.label;
                 o.answers[0]["choice"] = r.choice;
@@ -5154,7 +5155,10 @@ mod tests {
         let dialog = Decision { turn_end: false, ..card(vec![opt("Yes", json!(0)), opt("Paint the gate", json!({ "other": "Paint both." }))]) };
         let path = std::env::temp_dir().join(format!("tower-decisions-labels-{}.json", std::process::id()));
         let kept = vec![raised, dialog];
-        let book = Book { closed: [vec![card(hidden())], kept.clone()].concat(), ..Default::default() };
+        // One in the session's own words, and one whose question a tower worded: the session never saw that.
+        let asks = |title: &str, why: &str| Decision { title: title.into(), why: why.into(), ..card(hidden()) };
+        let ours = vec![asks("I wait for the paint.", crate::questions::WAITS), asks("Blue for the gate?", "it is a matter of taste")];
+        let book = Book { closed: [ours, kept.clone()].concat(), ..Default::default() };
         book.save(&path).unwrap();
         assert_eq!(Book::load(&path), book, "its own file");
         let mut older: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -5162,9 +5166,11 @@ mod tests {
         std::fs::write(&path, older.to_string()).unwrap();
         let back = Book::load(&path);
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(back.closed[1..], kept);
-        let sends: Vec<(&str, &Value, bool)> = back.closed[0].options.iter().map(|o| (o.label.as_str(), &o.answers[0]["choice"]["other"], o.pick)).collect();
-        assert_eq!(sends, [("Paint the gate", &json!("Paint the gate"), true), ("Not yet", &json!("Not yet"), false)]);
+        assert_eq!(back.closed[2..], kept);
+        let sends = |i: usize| back.closed[i].options.iter().map(|o| (o.label.clone(), o.answers[0]["choice"]["other"].clone(), o.pick)).collect::<Vec<_>>();
+        let (gate, not) = ("Paint the gate".to_string(), "Not yet".to_string());
+        assert_eq!(sends(0), [(gate.clone(), json!("Paint the gate"), true), (not.clone(), json!("Not yet"), false)]);
+        assert_eq!(sends(1), [(gate, json!("Blue for the gate? Paint the gate"), true), (not, json!("Blue for the gate? Not yet"), false)]);
     }
 
     #[test]
