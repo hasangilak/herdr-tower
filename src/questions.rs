@@ -2781,11 +2781,11 @@ pub const RM_WARNED: &str = "Claude Code can't rule out a dangerous removal";
 /// Claude Code warns it can't rule out a removal (`RM_NOTICES`): the
 /// user's, whatever the command reads as and however it was scored.
 fn rm_warning(set: &QuestionSet) -> bool {
-    set.kind == "claude-permission"
-        && set.detail.lines().any(|l| {
-            let l = notice_text(l);
-            RM_NOTICES.iter().any(|n| l.contains(n))
-        })
+    set.kind == "claude-permission" && {
+        // (As one text: it is wrapped to the terminal's width.)
+        let said = set.detail.lines().map(notice_text).collect::<Vec<_>>().join(" ");
+        RM_NOTICES.iter().any(|n| said.contains(n))
+    }
 }
 
 /// A command that removes files or throws away changes in a way the
@@ -3227,10 +3227,7 @@ fn cut_with_rm_warning(set: &QuestionSet) -> bool {
     set.kind == "claude-permission"
         && set.command.is_empty()
         && !shows_command_start(set)
-        && set.detail.lines().any(|l| {
-            let l = notice_text(l);
-            RM_NOTICES.iter().any(|n| l.contains(n))
-        })
+        && rm_warning(set)
 }
 
 /// What a question asks, to read the rules from, and its shell command
@@ -5327,6 +5324,34 @@ pub(crate) mod tests {
         assert_eq!(of(&shown.replace("--tail-lines 4", "--tail-lines 5")), (false, None));
         // A time it can't read: two minutes, Claude Code's own.
         assert_eq!(withdraws_ms(&removal_prompt(plain, &["⚠ Claude Code will automatically block this request soon"])), Some(1_120_000));
+    }
+
+    /// The warning is one text, however its lines fall.
+    #[test]
+    fn a_warning_of_a_removal_is_seen_at_every_width() {
+        let plain = "node scripts/count.js";
+        assert_eq!(must_escalate(&removal_prompt(plain, &["This command requires approval"])), None, "nothing else speaks against it");
+        for said in [
+            "Claude Code can't be sure it read this command the way the shell will, so it can't rule out a dangerous removal. Read the command, and don't go ahead if you can't tell what it does.",
+            "Dangerous rm operation not ruled out — the shell may read this command differently than it was parsed",
+        ] {
+            for cols in 30..200 {
+                let mut lines = vec![String::from("│")];
+                for w in said.split(' ') {
+                    if lines.last().unwrap().chars().count() + 1 + w.chars().count() > cols {
+                        lines.push("│".into());
+                    }
+                    let l = lines.last_mut().unwrap();
+                    l.push(' ');
+                    l.push_str(w);
+                }
+                let mut set = removal_prompt(plain, &lines.iter().map(String::as_str).collect::<Vec<_>>());
+                assert_eq!(must_escalate(&set), Some(RM_WARNED), "{cols}: {}", set.detail);
+                // Its start has scrolled away, and its transcript has no word of it.
+                (set.title, set.detail, set.command) = ("Allow this?".into(), lines.join("\n"), String::new());
+                assert!(cut_with_rm_warning(&set), "{cols}");
+            }
+        }
     }
 
     #[test]
