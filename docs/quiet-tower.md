@@ -518,17 +518,21 @@ set (one question, no recommendations, the user's) now comes with them
   why ("Push and open the PR", "Push, no PR yet", "Not yet"). A button
   sends its label, word for word, and nothing else: a label is never cut,
   a reason may be. The same goes for a card kept from before an update
-  (`choices::labelled`). A tower's own answers may say more in the reply,
+  (`choices::labelled`; where a label was cut there, the button has the
+  whole reply), and for an answer pressed on it that still waits for its
+  session. A tower's own answers may say more in the reply,
   how the work is done, but decide nothing the label doesn't
   say (`assets/tower-core.md`);
 - "Go ahead" ("Go ahead with what you proposed.") and "Not yet" ("Not
   yet: hold off and wait for me."), when the call fails, brings fewer than
-  two, or takes longer than fifteen seconds (`OWN_MS`). Only these two send
-  more than their label: the same thing in a whole sentence.
+  two, or takes longer than fifteen seconds (`OWN_MS`). Of those made here
+  only these two send more than their label: the same thing in a whole
+  sentence.
 
 **The answers on a card never change once somebody can see it.** (22 Dec:
 a card came with the generic ones, and its own took their place seconds
-later: a tap or a number key sent an answer nobody had read.) So until its
+later: a tap or a number key sent an answer nobody had read. The one
+exception is the first start of a tower that sends labels, `labelled`.) So until its
 answers are there the card is still to come (`QuestionSet::coming`): it is
 no decision, isn't said and isn't counted, and panels and phones read its
 set as undecided. It comes once (`Asks::comes`), and what is read later is
@@ -867,9 +871,10 @@ card, means the card is still the user's but not now. Holding it
 - `questions` is unchanged.
 
 `decisions.json`: `{"open": [Decision], "closed": [Decision], "settled_prs":
-{"owner/repo#n": "dismissed"|"stopped"}}`, each decision as stored (the
+{"owner/repo#n": "dismissed"|"stopped"}, "labels": true}`, each decision as stored (the
 shape below plus `told`, `tabs`, `left`, `answer`, `closed_ms`, and each
-option's `answers` or `text`).
+option's `answers` or `text`). `labels`: its answers send what their
+labels say; a file without it is an older tower's (`Decision::labelled`).
 
 ## A command gets a receipt: acts, and undo
 

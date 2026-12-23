@@ -251,6 +251,24 @@ const ENDED: &str = "it has ended";
 const REPLACED: &str = "it has ended, and another session is in its place";
 
 impl Reply {
+    /// An answer pressed before an update that still waits for its session: what
+    /// goes in is what its button said, as with its card (`choices::labelled`).
+    /// What the user typed themselves, a tower's own answer, and one whose
+    /// label was cut (its button has all of it now) go in as they are.
+    fn labelled(&mut self) {
+        let Some(card) = self.card.as_deref_mut() else { return };
+        let had: Vec<questions::Rec> = card.set.recommendations.iter().flatten().flat_map(|t| t.options.clone()).collect();
+        card.labelled();
+        let now = card.set.recommendations.iter().flatten().flat_map(|t| &t.options);
+        let pressed = had.iter().zip(now).find(|(was, _)| was.choice["other"].as_str().is_some_and(|o| o.trim() == self.text));
+        if let Some((was, now)) = pressed.filter(|(was, now)| !self.own && was.label == now.label)
+            && was.choice != now.choice
+        {
+            self.request = self.request.take().map(|_| now.label.clone());
+            self.text = now.label.clone();
+        }
+    }
+
     /// `text` in answer to `set`, for its session as it is now (`t`, `hc get`).
     fn to(set: &QuestionSet, text: &str, t: Option<&Value>, status: &SessionStatus, by_user: bool, now_ms: u64) -> Reply {
         Reply {
@@ -641,7 +659,8 @@ impl Saved {
             Saved::default()
         });
         if !saved.labels {
-            saved.sets.iter_mut().chain(saved.replies.values_mut().filter_map(|r| r.card.as_deref_mut())).for_each(SavedSet::labelled);
+            saved.sets.iter_mut().for_each(SavedSet::labelled);
+            saved.replies.values_mut().for_each(Reply::labelled);
         }
         saved
     }
@@ -5463,13 +5482,20 @@ pub(super) mod tests {
     fn a_card_kept_from_before_an_update_sends_its_labels() {
         let one = |label: &str, sends: &str| questions::Rec { label: label.into(), why: String::new(), choice: json!({ "other": sends }) };
         let hidden = || vec![one("Paint the gate blue", "Paint the gate blue, and only if it is dry the fence as well."), one("Not yet", "Leave the gate, and sweep the yard first.")];
-        let cut = vec![one("Paint the gate and the fence behind it blue, and…", "Paint both blue, and send the bill."), one("Not yet", "Not yet.")];
+        let cut = vec![one("Paint the gate and the fence behind it blue, and…", "Paint both blue,\nand send the bill."), one("Not yet", "Not yet.")];
+        // Its pick holds off, and another one was cut: the pick stays what it was.
+        let beside = vec![
+            questions::Rec { why: "it rained".into(), ..one("Not yet, the paint is wet", "Not yet, the paint is wet. Sweep the yard.") },
+            one("Paint the gate and the fence behind the old shed…", "Paint the gate and the fence behind the old shed, both blue."),
+            one("Another colour…", "Another colour…"),
+        ];
         let new = vec![one("Paint the gate blue…", "Paint the gate blue…"), one("Not yet", "Not yet")];
         let go = "Go ahead with what you proposed.";
         for (what, recs, older, sends) in [
             ("hidden words", hidden(), true, "Paint the gate blue"),
             ("this tower's own file", hidden(), false, "Paint the gate blue, and only if it is dry the fence as well."),
-            ("cut", cut, true, go),
+            ("cut", cut, true, "Paint both blue, and send the bill."),
+            ("another one is cut", beside, true, "Not yet, the paint is wet"),
             ("generic", crate::choices::generic(), true, go),
             ("sends its label", new, true, "Paint the gate blue…"),
         ] {
@@ -5517,11 +5543,56 @@ pub(super) mod tests {
                 let on_set: Vec<Value> = set.recommendations.unwrap()[0].options.iter().map(|o| json!([o.label, o.choice["other"]])).collect();
                 let on_card: Vec<Value> = d.get(&card).unwrap().options.iter().map(|o| json!([o.label, o.answers[0]["choice"]["other"]])).collect();
                 assert_eq!(on_set, on_card, "{what}");
+                // The same answers in the same order: the pick is the tower's still, and why.
+                let shown = d.get(&card).unwrap().options;
+                assert_eq!(shown.iter().map(|o| (o.pick, o.why.as_str())).collect::<Vec<_>>(), recs.iter().enumerate().map(|(i, r)| (i == 0, r.why.as_str())).collect::<Vec<_>>(), "{what}");
+                if older && recs != crate::choices::generic() {
+                    assert!(on_card.iter().all(|o| o[0] == o[1]), "{what}: each sends what stands on it: {on_card:?}");
+                }
                 let send = |_: &str, _: &str| -> Result<Value> { panic!("it is typed") };
                 super::super::decisions::tests::answered_with(&d, &a, &card, &json!({ "choice": 0 }), &send);
                 assert_eq!(*typed.lock().unwrap(), [sends], "{what}");
             }
         }
+    }
+
+    /// An answer pressed before an update that still waits for its session goes in as its button said.
+    /// Not a tower's own, whose words were for the session, and not what the user typed.
+    #[test]
+    fn an_answer_that_waits_over_an_update_goes_in_as_its_button_said() {
+        let hidden = "Paint the gate blue, and only if it is dry the fence as well.";
+        let whole = "Paint both blue,\nand send the bill.";
+        let one = |label: &str, sends: &str| questions::Rec { label: label.into(), why: String::new(), choice: json!({ "other": sends }) };
+        let recs = vec![one("Paint the gate blue", hidden), one("Paint the gate and the fence…", whole), one("Not yet", "Not yet.")];
+        for (text, own, older, goes_in) in [
+            (hidden, false, true, "Paint the gate blue"),
+            (hidden, true, true, hidden),
+            (hidden, false, false, hidden),
+            (whole, false, true, whole),
+            ("Paint it blue, and the fence.", false, true, "Paint it blue, and the fence."),
+            ("Not yet.", false, true, "Not yet"),
+        ] {
+            for asked in [true, false] {
+                let what = format!("{text:?}, own: {own}, older: {older}");
+                let dir = tmp("labels-wait");
+                let path = dir.0.join("questions.json");
+                let mut set = questions::wait_set("tw-l2", "yard", GATE, GATE_ASK, "");
+                set.recommendations = Some(vec![questions::TabRecs { tab: 0, options: recs.clone() }]);
+                let r = Reply { own, card: Some(Box::new(SavedSet::of(&set))), request: asked.then(|| text.to_string()), ..Reply::to(&set, text, None, &SessionStatus::Working, !own, 1_000) };
+                let kept = Saved { replies: [("tw-l2".to_string(), r)].into(), labels: !older, ..Default::default() };
+                kept.write(&path).unwrap();
+                let now = Saved::load(&path).replies.remove("tw-l2").unwrap();
+                assert_eq!((now.text.as_str(), now.request.as_deref()), (goes_in, asked.then_some(goes_in)), "{what}");
+                let sends: Vec<Value> = now.card.unwrap().set.recommendations.unwrap()[0].options.iter().map(|o| o.choice["other"].clone()).collect();
+                assert_eq!(sends[0], if older { "Paint the gate blue" } else { hidden }, "{what}: its card, if it is taken back");
+            }
+        }
+        // Several questions, files, the generic ones: as they were.
+        let mut set = questions::wait_set("tw-l2", "yard", GATE, GATE_ASK, "");
+        set.recommendations = Some(vec![questions::TabRecs { tab: 0, options: crate::choices::generic() }]);
+        let mut r = Reply { card: Some(Box::new(SavedSet::of(&set))), ..Reply::to(&set, "Go ahead with what you proposed.", None, &SessionStatus::Working, true, 1_000) };
+        r.labelled();
+        assert_eq!(r.text, "Go ahead with what you proposed.");
     }
 
     /// Three sessions end their turns waiting for the same thing: a decision
