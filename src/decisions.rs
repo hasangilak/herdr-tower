@@ -631,7 +631,7 @@ impl Decision {
             return;
         }
         let Some(had) = self.options.iter().map(one).collect::<Option<Vec<_>>>() else { return };
-        let question = Some(self.title.as_str()).filter(|_| !crate::questions::in_its_own_words(&self.why));
+        let question = Some(self.title.as_str()).filter(|q| !crate::questions::in_its_own_words(if self.full.trim().is_empty() { &self.detail } else { &self.full }, q));
         for ((o, r), was) in self.options.iter_mut().zip(crate::choices::labelled(had.clone(), question)).zip(had) {
             if r != was {
                 o.label = r.label;
@@ -5427,8 +5427,9 @@ mod tests {
         let path = std::env::temp_dir().join(format!("tower-decisions-labels-{}.json", std::process::id()));
         let kept = vec![raised, dialog];
         // One in the session's own words, and one whose question a tower worded: the session never saw that.
-        let asks = |title: &str, why: &str| Decision { title: title.into(), why: why.into(), ..card(hidden()) };
-        let ours = vec![asks("I wait for the paint.", crate::questions::WAITS), asks("Blue for the gate?", "it is a matter of taste")];
+        let said = "The wood is dry. Please confirm how I paint the gate.";
+        let asks = |title: &str| Decision { title: title.into(), detail: said.into(), why: crate::questions::WAITS.into(), ..card(hidden()) };
+        let ours = vec![asks("Please confirm how I paint the gate."), asks("Blue for the gate?")];
         let book = Book { closed: [ours, kept.clone()].concat(), ..Default::default() };
         book.save(&path).unwrap();
         assert_eq!(Book::load(&path), book, "its own file");
