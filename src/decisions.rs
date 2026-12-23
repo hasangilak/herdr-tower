@@ -2347,11 +2347,12 @@ impl Book {
                     && same
                     && !self.open.iter().any(|o| o.id == c.id)
                     && match c.state {
+                        // (Not a prompt the tower can't read: it may be another one, and is said, so under an id the phone has not seen.)
+                        _ if c.kind == Kind::Blocked => false,
                         // (What a turn ended on, with other answers: it isn't told again, so it is a new card.)
                         State::Stopped if d.turn_end && !same_options(&c.options, &d.options) => false,
                         State::Stopped => ago < AGAIN_MS && (c.kind == Kind::Merge || same_who),
-                        // (Not a prompt the tower can't read: it may be another one, and is said, so under an id the phone has not seen.)
-                        State::Answered => ago < AGAIN_ANSWERED_MS && same_who && c.kind != Kind::Blocked,
+                        State::Answered => ago < AGAIN_ANSWERED_MS && same_who,
                         _ => false,
                     }
             })
@@ -3628,9 +3629,19 @@ impl Book {
         if blocked {
             return Changes::default();
         }
-        let over: Vec<String> =
-            self.open.iter().filter(|d| d.kind == Kind::Blocked && d.sessions.iter().any(|w| w.address == address)).map(|d| d.id.clone()).collect();
+        let over = self.blocked_cards(address);
         Changes { fresh: vec![], closed: over.iter().filter_map(|id| self.answered(id, "in its own terminal", now)).collect() }
+    }
+
+    /// What a session is blocked on can be read after all, and has a card of
+    /// its own: the one that said it can't is over, and nobody answered it.
+    pub fn blocked_is_read(&mut self, address: &str, now: u64) -> Changes {
+        let over = self.blocked_cards(address);
+        Changes { fresh: vec![], closed: over.iter().filter_map(|id| self.close(id, State::Stopped, now)).collect() }
+    }
+
+    fn blocked_cards(&self, address: &str) -> Vec<String> {
+        self.open.iter().filter(|d| d.kind == Kind::Blocked && d.sessions.iter().any(|w| w.address == address)).map(|d| d.id.clone()).collect()
     }
 
     /// The question set `set` was answered in its session's own terminal: its

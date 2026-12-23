@@ -2086,7 +2086,13 @@ impl Asks {
             }
         }
         match shown {
-            Shown::Dialog(set) => Some(self.upsert(*set)),
+            Shown::Dialog(set) => {
+                // (It couldn't be read before, and had a card for that: one prompt is one card.)
+                if let Some(d) = self.decisions.get() {
+                    d.blocked_is_read(address);
+                }
+                Some(self.upsert(*set))
+            }
             Shown::Unknown(e) => {
                 eprintln!("[questions] {address}: Herdr doesn't say what it shows ({e}); looking again in a moment");
                 None
@@ -5051,6 +5057,30 @@ pub(super) mod tests {
         a.cant_read("hd1", &t, Some(&hidden));
         assert_eq!((looks(&hidden), looks(&hidden)), (0, 0));
         assert_eq!((looks("Do you want to proceed?"), looks("Do you want to proceed?")), (1, 1), "once");
+    }
+
+    /// A prompt that couldn't be read, and then can: its card for that goes, so it is one card.
+    #[test]
+    fn a_prompt_that_can_be_read_after_all_is_one_card() {
+        let (mut a, d, _, _) = recording(None);
+        let t = json!({ "address": "tw-h9", "state": "live", "status": { "state": "blocked", "kind": "permission", "msg": "approve Bash: npm test" } });
+        a.cant_read("tw-h9", &t, Some("nothing anybody knows"));
+        let kinds = || d.list(None, false)["decisions"].as_array().unwrap().iter().map(|d| d["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(kinds(), ["blocked"]);
+        let first = d.list(None, false)["decisions"][0]["id"].as_str().unwrap().to_string();
+        a.looks = Arc::new(|_: &str| Shown::Dialog(Box::new(dialog_of("tw-h9"))));
+        let set = a.refresh("tw-h9").unwrap();
+        a.escalate(&set.id, "yours to say");
+        assert_eq!((kinds().len(), kinds().contains(&"blocked".to_string())), (1, false));
+        assert_eq!(d.get(&first).unwrap().state, crate::decisions::State::Stopped, "and nobody answered it");
+        // Herdr says blocked all the while: it stays one card.
+        a.refresh("tw-h9").unwrap();
+        assert!(!kinds().contains(&"blocked".to_string()));
+        // Soon after, one that can't be read again: maybe another one, so it is a new card.
+        a.cant_read("tw-h9", &t, Some("nothing anybody knows"));
+        let list = d.list(None, false)["decisions"].as_array().unwrap().clone();
+        let again = list.iter().find(|d| d["kind"] == "blocked").expect("it has a card again");
+        assert_ne!(again["id"], first.as_str());
     }
 
     /// A side question goes in between the look and the typing: the answer isn't typed into its chat.

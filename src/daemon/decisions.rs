@@ -600,14 +600,20 @@ impl Decisions {
     /// A session as the radar sees it, blocked or not: what it was blocked
     /// on is over once it is not.
     pub fn session_blocked(&self, address: &str, blocked: bool) {
-        if blocked {
-            return;
-        }
-        let about =
-            lock(&self.book).open.iter().any(|d| d.kind == decisions::Kind::Blocked && d.sessions.iter().any(|w| w.address == address));
-        if about {
+        if !blocked && self.says_blocked(address) {
             self.round("a session no longer blocked", |b, now| b.sync_blocked(address, false, now));
         }
+    }
+
+    /// What it is blocked on can be read after all: that has a card of its own now.
+    pub fn blocked_is_read(&self, address: &str) {
+        if self.says_blocked(address) {
+            self.round("a prompt that can be read after all", |b, now| b.blocked_is_read(address, now));
+        }
+    }
+
+    fn says_blocked(&self, address: &str) -> bool {
+        lock(&self.book).open.iter().any(|d| d.kind == decisions::Kind::Blocked && d.sessions.iter().any(|w| w.address == address))
     }
 
     /// The question set `set` was answered in its session's own terminal: the
