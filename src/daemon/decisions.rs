@@ -1648,7 +1648,10 @@ pub(super) mod tests {
     }
 
     /// Every button of the tower's cards, pressed: what goes out, to a session,
-    /// a task or a plan, is what the card said it sends, or its label.
+    /// a task or a plan, is what the card said it sends, or its label. A press
+    /// that says what was shown goes in while that is still so, also once another
+    /// session has added to a card for the whole account; one that doesn't say it
+    /// (an older app) always does.
     #[test]
     fn what_a_press_sends_is_what_its_card_said() {
         let asks = |s: &Shared| crate::daemon::asks::Asks::new(s.clone(), Arc::new(crate::daemon::lan::hub::Hub::default()), "normal");
@@ -1670,9 +1673,10 @@ pub(super) mod tests {
             ("revision", &|b| plan(b, "rev:2"), [None, None]),
         ];
         for (kind, make, want) in kinds {
-            for (n, want) in want.into_iter().enumerate() {
+            for (n, says) in [(0, true), (0, false), (1, true), (1, false)] {
+                let want = want[n];
                 let s = shared();
-                let file = std::env::temp_dir().join(format!("tower-press-{}-{kind}-{n}.json", std::process::id()));
+                let file = std::env::temp_dir().join(format!("tower-press-{}-{kind}-{n}-{says}.json", std::process::id()));
                 let _ = std::fs::remove_file(&file);
                 let d = Decisions::at(s.clone(), file.clone());
                 let id = make(&d);
@@ -1682,6 +1686,13 @@ pub(super) mod tests {
                 assert!(said.as_ref().is_none_or(|(l, _)| *l == label));
                 let said = said.map(|(_, text)| text);
                 assert_eq!(said.is_some(), want.is_some(), "{kind}, {label}: {said:?}");
+                let hear = if kind == "account" {
+                    let more = d.raise(Raise { why: "money".into(), detail: "The menu's checks never ran.".into(), ..raise("Bakery", "t2", "GitHub Actions won't start: the payment failed. Go on?") });
+                    assert_eq!(more.0.id, id);
+                    2
+                } else {
+                    1
+                };
                 let out: Mutex<Vec<String>> = Mutex::default();
                 let put = |text: &str| out.lock().unwrap().push(text.to_string());
                 let send = |session: &str, text: &str| -> Result<Value> {
@@ -1708,12 +1719,16 @@ pub(super) mod tests {
                     let no = d.answer_with(&id, &json!({ "choice": n, "label": label, "sends": other }), true, &carry);
                     assert!(matches!(no, Err(Refused::Changed(_))) && out.lock().unwrap().is_empty() && d.get(&id).unwrap().closed_ms.is_none(), "{kind}, {label}: {no:?}");
                 }
-                d.answer_with(&id, &json!({ "choice": n, "label": label, "sends": said }), true, &carry).unwrap();
+                let mut press = json!({ "choice": n, "label": label });
+                if says {
+                    press["sends"] = json!(said);
+                }
+                d.answer_with(&id, &press, true, &carry).unwrap();
                 let _ = std::fs::remove_file(&file);
                 let out = out.into_inner().unwrap();
                 match said {
                     Some(said) => {
-                        assert_eq!(out, [said.clone()], "{kind}, {label}");
+                        assert_eq!(out, vec![said.clone(); hear], "{kind}, {label}");
                         assert!(want.is_some_and(|w| w.is_empty() || w == said), "{kind}, {label}: {said}");
                     }
                     // (A dropped task gets no words; a revision's answer is only read for which one it is.)
