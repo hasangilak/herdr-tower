@@ -360,6 +360,12 @@ impl Decision {
         self.state == Stage::Open
     }
 
+    /// Why it came back from hold. (An answer that never arrived sets `back` too, so that the
+    /// phone rings for it: `again` says the very same then, and that is the card's line.)
+    pub fn from_hold(&self) -> Option<&BackOf> {
+        self.back.as_ref().filter(|b| self.again.as_ref() != Some(*b))
+    }
+
     /// In `space` (any case, as the daemon matches a space's name).
     pub fn in_space(&self, space: &str) -> bool {
         !self.space.is_empty() && self.space.eq_ignore_ascii_case(space.trim())
@@ -431,6 +437,7 @@ impl Decision {
         match (self.kind, self.waiting) {
             (_, 0) if self.why == crate::decisions::HERDR_WHY => "The tower can't reach Herdr".into(),
             (_, 0) if self.why == crate::decisions::DISK_WHY => "Everything stops on a full disk".into(),
+            (_, 0) if self.why == crate::decisions::UNREAD_WHY => "What depends on that file waits".into(),
             (_, 0) => "Nothing is blocked".into(),
             (Kind::Failed, 1) => "1 session stopped".into(),
             (Kind::Failed, n) => format!("{n} sessions stopped"),
@@ -1904,6 +1911,9 @@ pub const TAKE_BACK_MS: u64 = 4000;
 /// How long a card taken back may take to be in the queue again and still open by itself.
 const COMING_MS: u64 = 5000;
 
+/// What a card says of a "Merge all" the tower took and gave no answer to: it may merge them.
+pub const UNANSWERED: &str = "The tower has your press and hasn't said what came of it. If it merges them, this card shows it.";
+
 /// What an answer sends to the daemon once it goes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Send {
@@ -1923,7 +1933,8 @@ impl Send {
         match self {
             Send::Answer { target, body } => crate::answers::answer(&target, body, true).map(|_| String::new()),
             Send::Merge { card, prs, shown } => {
-                let r = crate::protocol::send(&crate::protocol::Request::MergeChain { action: "start".into(), id: String::new(), card, prs, shown, by: "mac".into() })?;
+                let r = crate::protocol::send(&crate::protocol::Request::MergeChain { action: "start".into(), id: String::new(), card, prs, shown, by: "mac".into() })
+                    .map_err(|e| if crate::protocol::unanswered(&e) { anyhow::anyhow!(UNANSWERED) } else { e })?;
                 if !r.ok {
                     anyhow::bail!("{}", r.error.unwrap_or_else(|| "the tower said no".into()));
                 }
@@ -2023,6 +2034,13 @@ impl Deck {
     pub fn failed(&mut self, id: &str, why: String) {
         self.left.retain(|l| l.id != id);
         self.trouble.insert(id.to_string(), why);
+    }
+
+    /// The state was read again. A press the tower gave no answer to (`UNANSWERED`): its merging
+    /// runs, so the card shows what came of it.
+    pub fn begun(&mut self, state: &Value) {
+        let runs = |id: &str| state["merges"].as_array().into_iter().flatten().any(|c| c["card"] == id && c["over"] != true);
+        self.trouble.retain(|id, why| why != UNANSWERED || !runs(id));
     }
 
     /// Why the last answer to `id` didn't go.
@@ -2205,6 +2223,15 @@ pub fn receipt_text(what: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// An answer that never arrived sets `back` for the phone's sake: here its own line is shown.
+    #[test]
+    fn a_lost_answer_is_not_back_from_hold() {
+        let line = |why: &str| Some(super::BackOf { why: why.into(), at_ms: 7 });
+        let of = |back, again| super::Decision { back, again, ..Default::default() }.from_hold().is_some();
+        assert!(of(line("the oars are counted"), None) && of(line("the oars are counted"), line("Asked again.")));
+        assert!(!of(line("Your answer didn't arrive."), line("Your answer didn't arrive.")) && !of(None, line("Asked again.")));
+    }
+
     use super::*;
 
     /// The user's answers that wait, one line for each card, each taken back by its card's id; the tower's own have none.

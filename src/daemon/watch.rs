@@ -150,6 +150,12 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Watches {
+    /// Nothing of the disk in it.
+    #[cfg(test)]
+    pub fn for_test() -> Watches {
+        Watches { book: Default::default(), radar: Arc::default(), sending: Arc::default(), kick: Arc::new((Mutex::new(false), Condvar::new())) }
+    }
+
     fn save(book: &Book) {
         book.save_to(&Book::path());
     }
@@ -401,6 +407,16 @@ impl Watches {
         b.outbox = rest;
         Self::save(&b);
     }
+}
+
+/// How a session stands with its folder-trust question (`Radar::trust_check`).
+enum Trusted {
+    /// Nothing more to wait for: it reports a status, is gone, or its question was answered or passed on.
+    Over,
+    /// It shows none, and reports no status yet.
+    NotYet,
+    /// It shows one that is the tower's to answer, and somebody else is at its terminal.
+    Later,
 }
 
 #[derive(Clone)]
@@ -762,7 +778,7 @@ impl Radar {
             // A watched terminal here that never reported a status may be
             // stuck on a first-run question.
             for w in self.watches.all().into_iter().filter(|w| !w.contains('/')) {
-                self.trust_check(&w);
+                let _ = self.trust_check(&w);
             }
             // A watched remote terminal may sit on a machine that isn't listed (yet), or none is polled.
             for w in self.watches.remote().into_iter().filter(|w| !read.contains(w)) {
@@ -783,6 +799,8 @@ impl Radar {
             Some(m) if !raw.contains('/') => format!("{m}/{raw}"),
             _ => raw.to_string(),
         };
+        let without = machine.is_none().then(|| self.without_panel(&address, t)).flatten();
+        let t = without.as_ref().unwrap_or(t);
         let is_voice = machine.is_none() && t["name"].as_str() == Some(brain::VOICE_NAME);
         // Another terminal at an address the radar knew: the old one ended.
         let created_ms = hc::created_ms(t);
@@ -996,6 +1014,37 @@ impl Radar {
         }
     }
 
+    /// `t` as it was before a side question's panel came up, when that is all
+    /// that blocks it (`aside::needs_nobody`): Claude Code reports a dialog as
+    /// soon as anything of the session's waits behind one. So nothing below
+    /// takes it for a session that waits for the user, or for one that
+    /// stopped; what it did meanwhile is seen once the panel is gone.
+    fn without_panel(&self, address: &str, t: &Value) -> Option<Value> {
+        let known = lock(&self.seen).get(address).filter(|s| s.live).cloned();
+        // (A row of `hc ls` names no program: as it was known.)
+        let app = hc::agent_app(t).or_else(|| known.as_ref().map(|s| s.app.clone()));
+        if hc::status_live(t) != SessionStatus::Blocked || app.as_deref() != Some("claude-code") {
+            return None;
+        }
+        let was = known.map(|s| s.status);
+        // (Blocked at the last look too: on something else, or the panel was left alone too long.)
+        if was == Some(SessionStatus::Blocked) || !only_a_panel(address, &SessionStatus::Blocked) {
+            return None;
+        }
+        let fits = |s: &SessionStatus| s.ready() || *s == SessionStatus::Working;
+        let was = was.filter(fits).or_else(|| super::sessions::registry().get(address).map(|h| h.state).filter(fits)).unwrap_or(SessionStatus::Working);
+        let mut t = t.clone();
+        match t["status"].as_object_mut() {
+            Some(s) => {
+                s.insert("state".into(), was.word().into());
+            }
+            None => t["status"] = was.word().into(),
+        }
+        // (Its turn count went up for that all the same: `Asks::seen`.)
+        t["behind_panel"] = true.into();
+        Some(t)
+    }
+
     /// A question a session asks, told to the user (`asks`): as a blocked
     /// session's notice, held for another space in focus as usual.
     /// (Only its first paragraph is spoken.)
@@ -1082,32 +1131,39 @@ impl Radar {
         let me = self.clone();
         let address = address.to_string();
         thread::spawn(move || {
-            for _ in 0..12 {
+            let mut looks = 0;
+            while looks < 12 {
                 thread::sleep(Duration::from_secs(4));
-                if me.trust_check(&address) {
-                    return;
+                match me.trust_check(&address) {
+                    Trusted::Over => return,
+                    Trusted::NotYet => looks += 1,
+                    // (Its question is there, and somebody else at its terminal: that is no look.)
+                    Trusted::Later => {}
                 }
             }
         });
     }
 
-    /// True once there's nothing more to wait for: the terminal reports a
-    /// status, is gone, or its trust question was passed on.
-    fn trust_check(&self, address: &str) -> bool {
-        let Some(t) = hc::get(address) else { return true };
+    /// Whether a session still has to get past its folder-trust question.
+    fn trust_check(&self, address: &str) -> Trusted {
+        let Some(t) = hc::get(address) else { return Trusted::Over };
         if t["state"] != "live" || hc::status_word(&t).is_some() {
-            return true;
+            return Trusted::Over;
         }
         let shown = hc::run(&["read", address, "--lines", "0"]).map(|o| o.stdout).unwrap_or_default();
         let screen = shown.to_lowercase();
         if !screen.contains("trust") {
-            return false;
+            return Trusted::NotYet;
         }
         let name = hc::spoken_name(&t);
         let folder = t["cwd"].as_str().unwrap_or("its folder");
         // A folder the tower made for it: the tower's to say yes to, nobody is asked.
-        if super::asks::trust_prompt(&shown, folder) == Some(super::asks::Trust::Answer) && super::asks::trust_ours(address, &name, &shown, folder) {
-            return true;
+        if super::asks::trust_prompt(&shown, folder) == Some(super::asks::Trust::Answer) {
+            match super::asks::trust_ours(address, &name, &shown, folder) {
+                super::asks::Ours::Answered => return Trusted::Over,
+                super::asks::Ours::Later => return Trusted::Later,
+                super::asks::Ours::Users => {}
+            }
         }
         let report = Pending {
             address: address.to_string(),
@@ -1131,7 +1187,7 @@ impl Radar {
             self.watches.owe(report);
         }
         self.watches.kick();
-        true
+        Trusted::Over
     }
 
     fn gone(&self, address: &str) {
@@ -1238,7 +1294,7 @@ impl Radar {
     /// (said out loud once meanwhile). From a space out of focus, a report
     /// on work the user asked for goes through, marked so; other news is held.
     fn deliver_now(&self) {
-        self.deliver_with(crate::tell::level(), &super::brains::note);
+        self.deliver_with(crate::tell::level(), &super::brains::note_soon);
     }
 
     /// `deliver_now` at `level`, `note` handing each report to a brain (its
@@ -1303,6 +1359,11 @@ impl Radar {
                         status_line(p);
                     }
                     true
+                }
+                // Somebody else is at that brain's terminal for a moment: no reason to say it out loud meanwhile.
+                Err(e) if e.is::<hc::NotFree>() => {
+                    eprintln!("[radar] a report waits: {e:#}");
+                    false
                 }
                 Err(e) => {
                     if !p.spoken {
@@ -1392,6 +1453,9 @@ impl Radar {
             {
                 return;
             }
+            if only_a_panel(&terminal, &status) {
+                return;
+            }
             me.fire_watch(&terminal, &hc::spoken_name(&t), crate::spaces::space_of(&t), &status, "");
         });
     }
@@ -1423,11 +1487,12 @@ impl Radar {
                 let whole = if a.contains('/') || row.status.is_none() && !before.watches.contains_key(&a) { None } else { row.whole() };
                 called.insert(a.clone(), whole.as_ref().map_or_else(|| (hc::spoken_name(&row.thin()), row.space().map(String::from)), |t| (hc::spoken_name(t), crate::spaces::space_of(t))));
                 let t = whole.unwrap_or_else(|| row.thin());
+                let status = at_start(&a, hc::status(&t), before.seen.get(&a));
                 now.insert(
                     a.clone(),
                     Now {
                         live: row.live,
-                        status: hc::status(&t),
+                        status,
                         created_ms: hc::created_ms(&t),
                         turn: hc::turn(&t),
                     },
@@ -1610,6 +1675,20 @@ pub fn test_daemon() -> bool {
     std::env::var_os("HERDER_TOWER_TEST").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
+/// Whether a session of this Mac is blocked by nothing but a side question's panel (`aside`).
+fn only_a_panel(address: &str, status: &SessionStatus) -> bool {
+    *status == SessionStatus::Blocked && !address.contains('/') && super::aside::needs_nobody(address, super::aside::screen_of(address).as_deref())
+}
+
+/// What `address` counts as at a start of the tower: blocked by nothing but a side question's panel, it is what the
+/// last run saw it do before that (`was`), or at work.
+fn at_start(address: &str, status: SessionStatus, was: Option<&SessionStatus>) -> SessionStatus {
+    if !only_a_panel(address, &status) {
+        return status;
+    }
+    was.filter(|s| **s != SessionStatus::Blocked).cloned().unwrap_or(SessionStatus::Working)
+}
+
 /// A session this daemon leaves alone (no alerts, cards, reports or jobs):
 /// test sessions for the real tower, and every other session for a test
 /// daemon, so the two never answer, announce or report the same session.
@@ -1641,19 +1720,59 @@ mod tests {
     use super::is_test;
     use serde_json::json;
 
+    /// The tower starts while a side question's panel stands somewhere: that session isn't blocked, so nothing is
+    /// told of it. With anything else there it is.
+    #[test]
+    fn at_a_start_a_side_questions_panel_blocks_nobody() {
+        use super::{SessionStatus, at_start};
+        use crate::daemon::aside::SCREENS;
+        let [blocked, idle, working] = ["blocked", "idle", "working"].map(SessionStatus::parse);
+        let panel = crate::daemon::progress::tests::drawn(&[], "is the roof tight?", "    It is.", "c to copy \u{b7} f to fork \u{b7} esc to close");
+        SCREENS.lock().unwrap().extend([("tw-start1".to_string(), panel), ("tw-start2".into(), "A drawing of a boat.".into())]);
+        let counts = |at: &str, status: &SessionStatus, was: Option<&SessionStatus>| at_start(at, status.clone(), was);
+        assert_eq!(counts("tw-start1", &blocked, Some(&idle)), idle);
+        assert_eq!((counts("tw-start1", &blocked, None), counts("tw-start1", &blocked, Some(&blocked))), (working.clone(), working));
+        assert_eq!((counts("tw-start2", &blocked, Some(&idle)), counts("far/tw-start1", &blocked, Some(&idle))), (blocked.clone(), blocked));
+        assert_eq!(counts("tw-start1", &idle, None), idle);
+        for at in ["tw-start1", "tw-start2"] {
+            SCREENS.lock().unwrap().remove(at);
+        }
+    }
+
+    /// Somebody else is at a tower's terminal as a report is handed over: it waits in the outbox, and isn't said
+    /// out loud meanwhile, as when that tower can't take it. The others get theirs in the same round.
+    #[test]
+    fn a_report_waits_for_whoever_is_at_its_towers_terminal() {
+        let (r, said) = radar();
+        for (a, space) in [("tw-n1", "shop"), ("tw-n2", "site")] {
+            super::lock(&r.watches.book).watches.insert(a.into(), super::Watch::default());
+            assert!(r.fire_watch(a, "menu", Some(space.into()), &crate::hc::SessionStatus::Done, ""));
+        }
+        let given = std::cell::RefCell::new(vec![]);
+        let round = |free: bool| {
+            r.deliver_with(crate::tell::Level::Everything, &|space, _, _| {
+                if space == Some("shop") && !free {
+                    return Err(crate::hc::NotFree::test("tw-tower"));
+                }
+                given.borrow_mut().push(space.unwrap().to_string());
+                Ok(())
+            });
+            super::lock(&r.watches.book).outbox.iter().map(|p| (p.address.clone(), p.spoken)).collect::<Vec<_>>()
+        };
+        assert_eq!(round(false), [("tw-n1".to_string(), false)]);
+        assert_eq!(round(false), [("tw-n1".to_string(), false)]);
+        assert!(said.try_recv().is_err(), "nothing is said for it");
+        assert_eq!((round(true).len(), given.into_inner()), (0, vec!["site".to_string(), "shop".to_string()]));
+    }
+
     /// A radar of a test's own: what the user is shown (its state), and what is said.
     fn radar() -> (super::Radar, std::sync::mpsc::Receiver<crate::daemon::tts::Msg>) {
-        use std::sync::{Arc, Condvar, Mutex, OnceLock};
+        use std::sync::Arc;
         let (asks, decisions, _) = crate::daemon::asks::tests::deciding(|| crate::tell::Level::Decisions);
         let shared = crate::daemon::state::Shared::new(crate::daemon::state::State::new("ptt", "test", "test"));
         let mute = crate::config::state_dir().join("no-mute-here");
         let (mouth, said) = crate::daemon::tts::Mouth::for_test(Arc::new(crate::daemon::lan::hub::Hub::default()), mute);
-        let watches = super::Watches {
-            book: Arc::new(Mutex::new(super::Book::default())),
-            radar: Arc::new(OnceLock::new()),
-            sending: Arc::default(),
-            kick: Arc::new((Mutex::new(false), Condvar::new())),
-        };
+        let watches = super::Watches::for_test();
         (super::Radar { shared, mouth, alerts: Default::default(), watches, asks, decisions, seen: Arc::default(), waiting: Arc::default(), written: Arc::default(), prompts: Arc::default() }, said)
     }
 
@@ -1739,6 +1858,95 @@ mod tests {
         r.gone("tw-keep5");
         r.fire_prompts(later());
         assert_eq!(reports(&r), ["exited"]);
+    }
+
+    /// A side question's panel stands on a session's screen, and something of
+    /// the session's waits behind it: Claude Code calls that a dialog. The
+    /// session goes on as it was: no alert, no report to its tower, no end of
+    /// its turn, whoever asked. A real prompt is one as before.
+    #[test]
+    fn a_side_questions_panel_is_no_prompt() {
+        use crate::daemon::aside::SCREENS;
+        use crate::daemon::progress::tests::drawn;
+        use crate::hc::SessionStatus;
+        let small = "c to copy \u{b7} f to fork \u{b7} esc to close";
+        let free = drawn(&[], "is the roof tight?", "    It is.", small);
+        let behind = drawn(&[], "is the roof tight?", "    It is.\n\n  A request is waiting for your answer. It shows once this panel closes.", small);
+        let prompt = "\n Do you want to proceed?\n \u{276f} 1. Yes\n   2. No\n\n Esc to cancel\n".to_string();
+        for (n, (screen, was, blocked)) in [(&free, "working", false), (&free, "done", false), (&behind, "working", false), (&prompt, "working", true)].into_iter().enumerate() {
+            let a = format!("tw-panel{n}");
+            let (r, said) = radar();
+            let at = |state: &str| {
+                let t = json!({ "address": a, "name": "roof", "state": "live", "turn": 3, "created_ms": 1, "status": { "app": "claude-code", "state": state, "msg": if state == "blocked" { "dialog open" } else { "" } } });
+                r.observe(&t, None, true);
+                super::lock(&r.seen)[&a].status.clone()
+            };
+            assert_eq!(at(was), SessionStatus::from(was));
+            super::lock(&r.watches.book).watches.insert(a.clone(), super::Watch { note: "the roof".into(), ..Default::default() });
+            SCREENS.lock().unwrap().insert(a.clone(), screen.clone());
+            assert_eq!(at("blocked"), SessionStatus::from(if blocked { "blocked" } else { was }), "{screen}");
+            let owed = !super::lock(&r.watches.book).outbox.is_empty() || super::lock(&r.prompts).contains_key(&a);
+            assert_eq!((owed, r.watches.watched(&a)), (blocked, true), "a panel is not reported, and its watch goes on either way: {screen}");
+            // The same from a row of `hc ls`, which says only the word.
+            r.observe(&json!({ "address": a, "name": "roof", "state": "live", "turn": 3, "created_ms": 1, "status": "blocked" }), None, true);
+            assert_eq!(super::lock(&r.seen)[&a].status, SessionStatus::from(if blocked { "blocked" } else { was }), "a row: {screen}");
+            if !blocked {
+                // Its panel is closed, and it stops: that is reported.
+                SCREENS.lock().unwrap().remove(&a);
+                at("working");
+                at("done");
+                assert!(!r.watches.watched(&a), "{was}");
+            }
+            assert!(blocked || r.shared.get().alerts.is_empty() && said.try_recv().is_err());
+        }
+    }
+
+    /// The user's answer waits for its session's turn to end, and something
+    /// stops that turn: Herdr's count goes up for it. It waits on, with a
+    /// side question's panel over that (the user's, or the tower's own) as
+    /// without one. It goes in once, at the turn's end, and is over when its
+    /// session had a turn of its own by then.
+    #[test]
+    fn an_answer_waits_through_what_comes_up_behind_a_panel() {
+        use crate::daemon::aside::SCREENS;
+        use crate::daemon::progress::tests::drawn;
+        let small = "c to copy \u{b7} f to fork \u{b7} esc to close";
+        let q = "is the roof tight?";
+        let behind = drawn(&[], q, "    It is.\n\n  A request is waiting for your answer. It shows once this panel closes.", small);
+        let free = drawn(&[], q, "    It is.", small);
+        let prompt = "\n Do you want to proceed?\n \u{276f} 1. Yes\n   2. No\n\n Esc to cancel\n".to_string();
+        let (asks_for, dialog) = (("permission", "approve Bash: touch roof.txt"), ("", "dialog open"));
+        let rows = [("no panel", &prompt, asks_for, false), ("a request", &behind, asks_for, false), ("a request, the tower's panel", &behind, asks_for, true), ("a job's end", &free, dialog, false)];
+        // (How it goes on: the state and count after that turn, and how often the answer was typed by then.)
+        let ends = [("done", 6, 1), ("working", 6, 0)];
+        for (n, ((what, screen, (kind, msg), own), (end, count, times))) in rows.into_iter().flat_map(|r| ends.map(|e| (r, e))).enumerate() {
+            let a = format!("tw-behind{n}");
+            let (mut r, _said) = radar();
+            let typed = crate::daemon::asks::tests::noting_what_is_typed(&mut r.asks);
+            let see = |state: &str, turn: u64| {
+                let (kind, msg) = if state == "blocked" { (kind, msg) } else { ("", "") };
+                r.observe(&json!({ "address": a, "name": "roof", "state": "live", "turn": turn, "created_ms": 1, "status": { "app": "claude-code", "state": state, "kind": kind, "msg": msg } }), None, true);
+                r.asks.waiting_answers().len()
+            };
+            see("working", 4);
+            crate::daemon::asks::tests::answered_at_work(&r.asks, &a, "Yes, both.", true);
+            if own {
+                crate::daemon::aside::tests::asked_there(&a, q, screen.clone());
+            } else {
+                SCREENS.lock().unwrap().insert(a.clone(), screen.clone());
+            }
+            let up = [see("blocked", 5), see("blocked", 5)];
+            // Closed: a request shows by itself then and is answered, a job's end lets it work on at once.
+            if kind == "permission" {
+                SCREENS.lock().unwrap().insert(a.clone(), prompt.clone());
+                assert_eq!(see("blocked", 5), 1, "{what}: the request by itself");
+            }
+            SCREENS.lock().unwrap().insert(a.clone(), "\u{276f} ".into());
+            assert_eq!((up, see("working", 5)), ([1, 1], 1), "{what}: (while it is up, at work again)");
+            assert!(typed.lock().unwrap().is_empty(), "{what}: typed too early");
+            assert_eq!((see(end, count), typed.lock().unwrap().len()), (0, times), "{what}, then {end}: (waiting, typed)");
+            SCREENS.lock().unwrap().remove(&a);
+        }
     }
 
     /// A session at a first-run question, or at a menu while it is at rest,

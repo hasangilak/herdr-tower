@@ -176,7 +176,7 @@ impl Win<'_> {
         self.draw();
     }
 
-    fn step(&mut self, n: u64) -> Step {
+    pub(super) fn step(&mut self, n: u64) -> Step {
         let k = format!("acme/shop#{n}");
         self.panel.read_with(self.cx, |p, cx| p.tower.read(cx).acts.steps.get(&k).cloned().unwrap_or_default())
     }

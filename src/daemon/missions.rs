@@ -73,6 +73,8 @@ pub struct Missions {
     room_since: Arc<Mutex<Option<u64>>>,
     /// A finding's space is opening (one at a time).
     opening: Arc<AtomicBool>,
+    /// The last look couldn't keep the missions (their file can't be read or written).
+    unkept: Arc<AtomicBool>,
     /// The bug spaces closed once their fix is merged, as the looks follow them.
     merged: Arc<Mutex<MergedWatch>>,
     /// How a bug space whose fix is merged is closed (`missions::close_named`,
@@ -189,6 +191,12 @@ fn record(space: &str, status: &str, text: String) {
     history::later(move || history::append(entry));
 }
 
+/// The sessions of a look, unless the PRs aren't known: with none known, a
+/// space whose PR still waits for its merge looks done. (None: nothing moves.)
+fn with_prs_known<T>(sessions: Option<T>, prs: Option<&crate::prs::Prs>) -> Option<T> {
+    sessions.filter(|_| prs.is_none_or(|p| p.unread().is_none()))
+}
+
 impl Missions {
     pub fn new(shared: Shared, decisions: super::decisions::Decisions, agendas: super::agendas::Agendas, tell: impl Fn(crate::agenda::Note) + Send + Sync + 'static) -> Missions {
         Missions {
@@ -211,6 +219,7 @@ impl Missions {
             findings: Arc::new(|open| !cfg!(test) && findings_line(open)),
             room_since: Arc::default(),
             opening: Arc::default(),
+            unkept: Arc::default(),
             merged: Arc::default(),
             // (Tests never close a real space.)
             close: Arc::new(|space| if cfg!(test) { anyhow::bail!("tests close no space") } else { missions::close_named(space, false, false) }),
@@ -324,14 +333,17 @@ impl Missions {
         }
         let seen = sessions.clone();
         // What is open, kept in case a restart closes it, and offered back when one did (`crate::reopen`).
-        if let (Some(r), Some(list)) = (super::reopen::get(), &seen) {
+        // (Its first look leaves out what a closed space held: not before the spaces are known.)
+        let known = spaces::last_known(&crate::config::ui_dir());
+        let sessions = with_prs_known(sessions, crate::prs::daemon());
+        if let (Some(r), Some(list), Some(_)) = (super::reopen::get(), &seen, &known) {
             r.look(list, &get);
         }
         let view = self.settle(sessions, &crate::config::ui_dir(), now, auto_close_hours);
         // The spaces' own brains follow: started with a space's first session, stopped with its last.
-        // (Not while Herdr can't be asked: nothing is known of who is there.)
-        match (super::brains::get(), seen) {
-            (Some(brains), Some(list)) => {
+        // (Not while Herdr can't be asked, nor while nothing is known of the spaces: a closed one would get a brain.)
+        match (super::brains::get(), seen.zip(known)) {
+            (Some(brains), Some((list, _))) => {
                 brains.round(&list, &spaces::load_from(&crate::config::ui_dir()), &view);
                 self.shared.with(|s| s.missions.clone())
             }
@@ -341,8 +353,8 @@ impl Missions {
 
     /// The missions after one look (`sessions`: every live session in a
     /// space; None: Herdr couldn't be asked, so the missions keep the
-    /// sessions they had and nothing moves): move them, act on what moved,
-    /// publish them.
+    /// sessions they had and nothing moves; the same while their own file
+    /// can't be read or written): move them, act on what moved, publish them.
     fn settle(&self, sessions: Option<Vec<missions::Seen>>, ui: &Path, now: u64, auto_close_hours: u64) -> Value {
         let asked = sessions.is_some();
         let sessions = match sessions {
@@ -379,16 +391,28 @@ impl Missions {
         // The first look of this run, or the first in a while (the Mac slept, Herdr
         // couldn't be asked, the clock moved): what wasn't watched isn't a space left alone.
         let away = asked && missions::was_away(lock(&self.looked).replace(now), now);
-        let effects = match asked {
-            true => spaces::update_in(ui, |s| {
+        let (asked, effects) = match asked {
+            true => match spaces::update_in(ui, |s| {
                 if away {
                     missions::after_away(s, now, auto_close_hours);
                 }
                 let facts = src.facts(s);
                 missions::step(s, &facts, now, auto_close_hours)
-            }),
-            false => vec![],
+            }) {
+                Ok(effects) => (true, effects),
+                Err(e) => {
+                    // (Said once a stretch: a look comes every few seconds.)
+                    if !self.unkept.swap(true, Ordering::SeqCst) {
+                        eprintln!("[missions] no space moves for now: {e:#}");
+                    }
+                    (false, vec![])
+                }
+            },
+            false => (false, vec![]),
         };
+        if asked {
+            self.unkept.store(false, Ordering::SeqCst);
+        }
         for e in &effects {
             self.act(e, ui, now);
         }
@@ -620,6 +644,11 @@ impl Missions {
                     m.report_asked_ms = now;
                     Some(missions::report_note(space, &goal, &m.done_when))
                 });
+                // (Not kept as asked: it isn't asked, or it would be again.)
+                let note = note.unwrap_or_else(|e| {
+                    eprintln!("[missions] {space}'s closing report isn't asked for: {e:#}");
+                    None
+                });
                 if note.is_some() {
                     record(space, "ready", format!("{space} is ready to close: every request there is finished."));
                 }
@@ -635,7 +664,7 @@ impl Missions {
                 Err(e) => {
                     eprintln!("[missions] {space} wasn't closed by itself: {e:#}");
                     // Not again at once: after its hours, or with the day's archive.
-                    spaces::update_in(ui, |s| {
+                    let _ = spaces::update_in(ui, |s| {
                         if let Some(m) = s.missions.get_mut(space) {
                             match m.state {
                                 State::Quiet => m.archived_ms = Some(now),
@@ -743,7 +772,7 @@ mod tests {
             move |space| {
                 lock(&c).push(space.to_string());
                 // As the real close does: its mission is closed.
-                spaces::update_in(&ui2, |s| s.missions.get_mut(space).unwrap().state = State::Closed);
+                spaces::update_in(&ui2, |s| s.missions.get_mut(space).unwrap().state = State::Closed).unwrap();
                 Ok(serde_json::json!({ "sessions_ended": [{ "address": "t1" }], "tower_ended": [] }))
             },
         );
@@ -855,7 +884,7 @@ mod tests {
         assert_eq!((lines.len(), again.len()), (1, 0));
         // Switched off: nothing is followed, nothing closes, though it would.
         assert!(crate::config::Config::default().findings.close_when_merged, "on by default");
-        spaces::update_in(&ui, |s| s.missions.get_mut(FIXED).unwrap().state = State::Ready);
+        spaces::update_in(&ui, |s| s.missions.get_mut(FIXED).unwrap().state = State::Ready).unwrap();
         m.close_on.store(false, Ordering::SeqCst);
         for i in 0..6 {
             looks(now + 6 * CLOSE_AFTER_MS + i * 20_000);
@@ -938,7 +967,7 @@ mod tests {
         // Held news from the space, not read yet.
         spaces::update_in(&ui, |s| {
             s.read_ms.insert("Shop".into(), 5);
-        });
+        }).unwrap();
         let raised = m.decisions.raise(Raise { by_tower: true, detail: String::new(), space: Some("Shop".into()), who: None, why: "design".into(), text: "Tabs or a sidebar?".into(), options: vec![] }).0.id;
         m.decisions.sync_prs(&[pr(88, "t1", "Shop")]);
         let v = m.settle(Some(vec![seen("Shop", "t1", "working"), seen("Docs", "t7", "idle")]), &ui, now, 24);
@@ -997,12 +1026,12 @@ mod tests {
         spaces::update_in(&ui, |s| {
             s.agendas.insert(space.into(), "Fix: the smoke suite reports the chat rate limit as failures".into());
             s.missions.insert(space.into(), missions::Mission::born(now - 6 * 60_000));
-        });
+        }).unwrap();
         let v = m.settle(Some(vec![seen(space, "t9", "working")]), &ui, now, 0);
         assert_eq!(v["spaces"][0]["state"], "open");
         // The user's Resolve: under way, then its request dropped with it, as `close_as` does.
         let t = now + 5 * 60_000;
-        spaces::update_in(&ui, |s| missions::closing_in(s, space, t));
+        spaces::update_in(&ui, |s| missions::closing_in(s, space, t)).unwrap();
         l.close(&a, true, "its space was closed", t + 50).unwrap();
         l.save_to(&agendas).unwrap();
         let m = Missions { agendas: super::super::agendas::Agendas::at(agendas.clone()), ..m };
@@ -1018,7 +1047,7 @@ mod tests {
         spaces::update_in(&ui, |s| {
             let x = s.missions.get_mut(space).unwrap();
             (x.state, x.closed_ms, x.archived_ms, x.closing_ms) = (State::Closed, Some(t + 8_000), Some(t + 8_000), None);
-        });
+        }).unwrap();
         let v = m.settle(Some(vec![]), &ui, t + 60_000, 0);
         assert_eq!(v["closed_today"], serde_json::json!([space]));
         assert!(lock(&told).is_empty());
@@ -1037,7 +1066,7 @@ mod tests {
         spaces::update_in(&ui, |s| {
             s.agendas.insert("Shop".into(), "Ship the checkout".into());
             s.missions.insert("Shop".into(), missions::Mission { done_when: "it is live".into(), ..missions::Mission::born(now - HOUR) });
-        });
+        }).unwrap();
         // Its task still runs: open.
         let v = m.settle(Some(vec![seen("Shop", "t1", "working")]), &ui, now, 24);
         assert_eq!((v["spaces"][0]["state"].as_str(), v["spaces"][0]["requests"][0]["done"].as_u64(), v["spaces"][0]["requests"][0]["total"].as_u64()), (Some("open"), Some(0), Some(1)));
@@ -1055,7 +1084,7 @@ mod tests {
         m.settle(Some(vec![seen("Shop", "t1", "idle")]), &ui, now + 180_000, 24);
         assert_eq!(lock(&told).len(), 1);
         // The report is written (`tower space report`): the mission shows it.
-        spaces::update_in(&ui, |s| s.missions.get_mut("Shop").unwrap().report = "The checkout is live.".into());
+        spaces::update_in(&ui, |s| s.missions.get_mut("Shop").unwrap().report = "The checkout is live.".into()).unwrap();
         let v = m.settle(Some(vec![seen("Shop", "t1", "idle")]), &ui, now + 240_000, 24);
         assert_eq!(v["spaces"][0]["report"], "The checkout is live.");
         // search-llm, 15 Nov: after its report was filed, the space went open
@@ -1079,11 +1108,60 @@ mod tests {
         spaces::update_in(&ui, |s| {
             let x = s.missions.get_mut("Shop").unwrap();
             (x.state, x.closed_ms, x.archived_ms) = (State::Closed, Some(now + 400_000), Some(now + 400_000));
-        });
+        }).unwrap();
         m.decisions.sync_prs(&[pr(90, "t1", "Shop")]);
         let v = m.settle(Some(vec![]), &ui, now + 420_000, 24);
         assert_eq!((v["spaces"].as_array().map(Vec::len), v["closed_today"].clone()), (Some(0), serde_json::json!(["Shop"])));
         assert!(shared.get().decisions.is_empty(), "a closed space keeps nothing in front of the user, its merge neither");
         let _ = std::fs::remove_dir_all(ui.parent().unwrap());
+    }
+
+    /// The spaces can't be read: a space whose hours are over doesn't close,
+    /// nothing is told or asked for, and the file stays as it is. Once it
+    /// reads, the space moves as it would have.
+    #[test]
+    fn no_space_moves_while_their_file_cant_be_read() {
+        use crate::kept::tests::{WAYS, held, mend, spoil};
+        let now = 100 * HOUR;
+        for (n, how) in WAYS.into_iter().enumerate() {
+            let mut l = Ledger::default();
+            let a = l.open("Ship the checkout", "", "user", 0, &["Shop".to_string()], now - HOUR);
+            let tag = Tag { agenda: Some(a), space: Some("Shop".into()), ..Default::default() };
+            let task = l.register(&Reg { queue_id: 1, session: "t1".into(), name: "web".into(), text: "ship it".into(), tag, session_space: None }, &Default::default(), now - HOUR).unwrap().task;
+            l.apply(&task, TaskEv::Verify { how: "checked".into() }, now - HOUR / 2).unwrap();
+            let (m, _shared, ui, told) = missions(&format!("unread-{n}"), &l);
+            spaces::update_in(&ui, |s| {
+                s.agendas.insert("Shop".into(), "Ship the checkout".into());
+                s.missions.insert("Shop".into(), missions::Mission { seen_ms: now - HOUR, ..missions::Mission::born(now - HOUR) });
+            })
+            .unwrap();
+            let file = spaces::path_in(&ui);
+            let good = std::fs::read(&file).unwrap();
+            let bad = spoil(&file, how);
+            for i in 0..3 {
+                m.settle(Some(vec![seen("Shop", "t1", "idle")]), &ui, now + i * 20_000, 1);
+                m.settle(Some(vec![]), &ui, now + i * 20_000 + 10_000, 1);
+            }
+            assert_eq!((held(&file), lock(&told).len()), (bad, 0), "{how}");
+            mend(&file, &good);
+            let v = m.settle(Some(vec![seen("Shop", "t1", "idle")]), &ui, now + 80_000, 1);
+            assert_eq!(v["spaces"][0]["state"], "ready", "{how}: {v}");
+        }
+    }
+
+    /// With no PR known, a space whose PR still waits looks done: no look moves anything until they are.
+    #[test]
+    fn a_look_waits_for_the_prs() {
+        let dir = std::env::temp_dir().join(format!("tower-missions-daemon-prs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |text: &str| {
+            std::fs::write(dir.join("prs.json"), text).unwrap();
+            crate::prs::Prs::at(dir.join("prs.json"), "/usr/bin/false".into())
+        };
+        assert_eq!(with_prs_known(Some(1), None), Some(1));
+        assert_eq!(with_prs_known(Some(1), Some(&at("{}"))), Some(1));
+        assert_eq!(with_prs_known(Some(1), Some(&at("{\"prs\": ["))), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

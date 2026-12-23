@@ -1444,12 +1444,13 @@ impl Lan {
             ("POST", ["prs", owner, repo, n, "resolve"]) => {
                 let key = format!("{owner}/{repo}#{n}");
                 let Some(t) = self.tower() else { return Some(Response::error(503, "starting", "the tower is still starting")) };
-                match t.resolve_pr(&key, &format!("phone:{}", device.id)) {
+                let body = req.json().unwrap_or_default();
+                match t.resolve_pr(&key, body["sends"].as_str(), &format!("phone:{}", device.id)) {
                     Ok(v) => {
                         eprintln!("[phone] {} asked to resolve {key}'s conflicts", device.name);
                         Response::json(200, &v)
                     }
-                    Err(e) => Response::error(409, "not_resolvable", &format!("{e:#}")),
+                    Err(e) => Response::error(409, if e.is::<crate::fixes::Other>() { "changed" } else { "not_resolvable" }, &format!("{e:#}")),
                 }
             }
             ("POST", ["prs", owner, repo, n, "merge"]) => {
@@ -1604,7 +1605,7 @@ impl Lan {
                 }
                 let body = req.json().unwrap_or_default();
                 let question = body["question"].as_str().map(clean_text).unwrap_or_default();
-                match super::progress::ask(address, question.trim(), "phone") {
+                match super::progress::ask(address, question.trim(), "phone", None) {
                     Ok(v) => Response::json(200, &v),
                     Err(e) => {
                         let msg = format!("{e:#}");
@@ -1639,8 +1640,8 @@ impl Lan {
                 if !valid_address(address) {
                     return Some(Response::error(400, "bad_address", "an address looks like t3 or vps/t3"));
                 }
-                let lines = q("lines").and_then(|l| l.parse::<u32>().ok()).unwrap_or(60).min(400).to_string();
-                match crate::hc::run(&["read", address, "--lines", &lines]) {
+                let lines = q("lines").and_then(|l| l.parse::<u32>().ok()).unwrap_or(60).min(400);
+                match crate::hc::history(address, lines) {
                     Ok(o) if o.code == 0 => Response::json(200, &json!({ "address": address, "screen": o.stdout })),
                     Ok(o) => Response::error(404, "no_session", o.stderr.trim()),
                     Err(e) => Response::error(503, "hc", &format!("{e:#}")),
@@ -1967,30 +1968,17 @@ impl Lan {
         if let Err(r) = attach_tab_files(&mut answers, &files) {
             return r;
         }
-        if let Some(no) = self.not_meant(device, id, json!({ "answers": body["answers"], "shown_ms": body["shown_ms"] })) {
-            return no;
-        }
         let submit = body["submit"].as_bool().unwrap_or(true);
-        // Words that may ask something back go the way of its card, where they are read first.
-        let given = json!({ "answers": answers, "submit": submit, "shown": id, "by": format!("phone:{}", device.id) });
-        if crate::asked_back::words(&given).is_some_and(|w| crate::asked_back::may_ask(&w))
-            && let Some(t) = self.tower()
-            && let Some(card) = t.card_of(id)
-        {
-            return match t.answer(&card, &given, submit) {
-                Ok(_) => Response::json(200, &json!({ "ok": true, "id": id, "submitted": submit })),
-                Err(e) => {
-                    let msg = e.to_string();
-                    Response::error(409, question_code(&msg), &msg)
-                }
-            };
+        // The same way in as an answer on its card: `Tower::answer`.
+        let mut given = json!({ "answers": answers, "submit": submit, "by": format!("phone:{}", device.id) });
+        // (Whoever chose a file for it had the card in view long enough.)
+        if files.is_empty() {
+            given["shown_ms"] = body["shown_ms"].clone();
         }
-        match self.ctx.asks.answer(id, &answers, submit) {
-            Ok(set) => Response::json(200, &json!({ "ok": true, "id": set.id, "submitted": submit })),
-            Err(e) => {
-                let msg = format!("{e:#}");
-                Response::error(409, question_code(&msg), &msg)
-            }
+        let Some(t) = self.tower() else { return starting() };
+        match t.answer(id, &given, submit) {
+            Ok(v) => Response::json(200, &json!({ "ok": true, "id": v["id"], "submitted": submit })),
+            Err(e) => not_given(&e),
         }
     }
 
@@ -2245,6 +2233,17 @@ fn stateless(state: &Value) -> Value {
 /// The tower isn't whole yet (the daemon is starting): nothing can be asked of it.
 fn starting() -> Response {
     Response::error(503, "starting", "the tower is still starting: try again in a moment")
+}
+
+/// What the page of a question says when its answer wasn't taken.
+fn not_given(e: &super::decisions::Refused) -> Response {
+    use super::decisions::Refused;
+    let msg = e.to_string();
+    match e {
+        Refused::Soon(soon) => quiet::too_soon(soon),
+        Refused::Changed(_) => Response::error(409, "changed", &msg),
+        _ => Response::error(409, question_code(&msg), &msg),
+    }
 }
 
 /// Why a question set didn't take its answers, as a code: `stopped`

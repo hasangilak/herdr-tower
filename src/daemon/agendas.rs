@@ -496,8 +496,19 @@ impl Agendas {
         }
     }
 
-    /// `tower agenda …` (and `tower job done|failed`, as `judge`).
+    /// `tower agenda …` (and `tower job done|failed`, as `judge`). An answer of the user's that waits for a task
+    /// this drops isn't sent, and they hear that.
     pub fn request(&self, c: &agenda::Cmd) -> Response {
+        self.done(c, false)
+    }
+
+    /// `request`, for what the user does themselves on a card, and for Undo: what goes with a task they drop
+    /// is no news to them.
+    pub fn by_the_user(&self, c: &agenda::Cmd) -> Response {
+        self.done(c, true)
+    }
+
+    fn done(&self, c: &agenda::Cmd, by_the_user: bool) -> Response {
         let ok = |v: serde_json::Value| Response { ok: true, error: None, state: Some(v) };
         let now = now_ms();
         if c.action == "requeue" {
@@ -522,11 +533,19 @@ impl Agendas {
         // Dropped work leaves the queue too, so it doesn't go in after all.
         let mut value = acted.value;
         if let Some(ctx) = self.ctx.get() {
-            let mut left = vec![];
+            let (mut left, mut theirs) = (vec![], vec![]);
             for id in &acted.cancel {
-                if let Err(e) = ctx.sendq.cancel(*id) {
-                    left.push(format!("#{id}: {e:#}"));
+                match ctx.sendq.cancel(*id) {
+                    Err(e) => left.push(format!("#{id}: {e:#}")),
+                    Ok(super::sendq::Item { card: Some(card), text, .. }) if !by_the_user => {
+                        ctx.decisions.dropped(&card, &text);
+                        theirs.push(format!("#{id} was the user's answer to card {card}. It isn't sent, and they were told"));
+                    }
+                    Ok(_) => {}
                 }
+            }
+            if !theirs.is_empty() {
+                value["the_users_answer"] = json!(theirs);
             }
             if !left.is_empty() {
                 value["not_cancelled"] = json!(left);
@@ -564,7 +583,7 @@ impl Agendas {
             }
             (id, session, text)
         };
-        let (added, address, name) = ctx.sendq.add(&session, &text, &[])?;
+        let (added, address, name) = ctx.sendq.add_for_card(&session, &text, &c.card, c.asked_ms)?;
         let (id, sent) = match added {
             super::sendq::Added::Sent { id } => (id, true),
             super::sendq::Added::Queued { id, .. } => (id, false),
@@ -603,6 +622,13 @@ fn look(session: &str) -> Live {
     }
 }
 
+/// Nothing to judge while its session moves to another account, waits for
+/// one or is restarted on an update, or while a job it started runs (its
+/// turn's end isn't the work's; the tower is told when the job ends or goes quiet).
+fn left_unjudged(session: &str) -> bool {
+    session.is_empty() || super::failover::holds(session) || super::restart::holds(session) || super::running::holds(session)
+}
+
 /// The facts for each probed task: one look per session, outside the ledger's lock.
 fn gather(ctx: &Ctx, probes: &[Probe]) -> BTreeMap<String, Facts> {
     let mut lives: BTreeMap<String, Live> = BTreeMap::new();
@@ -615,10 +641,7 @@ fn gather(ctx: &Ctx, probes: &[Probe]) -> BTreeMap<String, Facts> {
             agenda::QueueFact::Waiting { session, .. } if !session.is_empty() => session.clone(),
             _ => p.session.clone(),
         };
-        // Nothing to judge while its session moves to another account, or
-        // waits for one, or while a job it started runs (its turn's end isn't
-        // the work's; the tower is told when the job ends or goes quiet).
-        if session.is_empty() || super::failover::holds(&session) || super::running::holds(&session) {
+        if left_unjudged(&session) {
             out.insert(p.task.clone(), Facts { queue, ..Default::default() });
             continue;
         }
@@ -638,7 +661,7 @@ fn gather(ctx: &Ctx, probes: &[Probe]) -> BTreeMap<String, Facts> {
         });
         let working = matches!(&live, Live::Here { status: hc::SessionStatus::Working, .. });
         let screen = (p.look && working)
-            .then(|| hc::run(&["read", &session, "--lines", "30"]).ok().filter(|o| o.code == 0).map(|o| agenda::screen_hash(&o.stdout)))
+            .then(|| hc::screen(&session).ok().filter(|o| o.code == 0).map(|o| agenda::screen_hash(&o.stdout)))
             .flatten();
         out.insert(p.task.clone(), Facts { queue, live: Some(live), hook, question, screen, ..Default::default() });
     }
@@ -650,8 +673,76 @@ mod tests {
     use super::retries;
     use crate::agenda::{FailedTask, Ledger, Reg, Tag, TaskEv};
 
+    /// A task is dropped, or closed with its request, and the user's "try again, but …" still waits for its
+    /// session: it isn't sent, and they hear so once, in their words. Not when they dropped it themselves, on a
+    /// card or by undoing what was opened for them.
+    #[test]
+    fn the_users_words_that_go_with_a_dropped_task_are_said() {
+        use crate::daemon::{asks, decisions, sendq, state, watch};
+        use std::sync::{Arc, Mutex};
+        let dir = std::env::temp_dir().join(format!("herder-tower-agenda-dropped-{}", std::process::id()));
+        for (n, (action, by_user, text, told)) in [
+            ("abandon", false, "The user says: leave the small boats out", Some("What you wrote on \"\"Count the oars\" failed after a retry: it stopped\" didn't go in: its task was dropped before it was sent.\n\nYou wrote: \"leave the small boats out\"")),
+            ("close", false, "The user says: leave the small boats out", Some("What you wrote on")),
+            ("abandon", false, crate::decisions::ONCE_MORE, Some("Your answer to \"\"Count the oars\" failed after a retry: it stopped\" didn't go in: its task was dropped before it was sent.\n\nYour answer: \"Try again\"")),
+            ("abandon", true, "The user says: leave the small boats out", None),
+            ("undo", true, "The user says: leave the small boats out", None),
+            ("abandon", false, "", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let a = super::Agendas::at(dir.join("agendas.json"));
+            let (asks, _, _) = asks::tests::deciding(|| crate::tell::Level::Decisions);
+            let shared = state::Shared::new(state::State::new("ptt", "test", "test"));
+            let d = decisions::Decisions::at(shared.clone(), dir.join("decisions.json"));
+            let user = Arc::new(Mutex::new(vec![]));
+            let u = user.clone();
+            d.on_back(move |_, line| u.lock().unwrap().push(line.to_string()));
+            let q = sendq::SendQueue::at(dir.join("queue.json"));
+            assert!(a.ctx.set(super::Ctx { sendq: q.clone(), watches: watch::Watches::for_test(), asks, shared, decisions: d.clone() }).is_ok());
+            let card = d.failed(crate::decisions::Failure { task: "a1.1".into(), title: "Count the oars".into(), space: None, who: None, why: "it stopped".into() }).1.id;
+            let now = super::now_ms();
+            // (An instruction of the tower's own is nobody's answer.)
+            let id = if text.is_empty() { q.waits_for("t5", "Count the oars.", "") } else { q.waits_for("t5", text, &card) };
+            let (request, task) = {
+                let mut l = a.lock();
+                let request = l.open("get the harbour ready", "", "user", 0, &[], now);
+                let reg = Reg { queue_id: id, session: "t5".into(), name: "oars".into(), text: "Count the oars".into(), tag: Tag { agenda: Some(request.clone()), ..Default::default() }, session_space: None };
+                (request, l.register(&reg, &Default::default(), now).unwrap().task)
+            };
+            if action == "undo" {
+                use crate::daemon::{acts, missions};
+                let (watches, missions) = (watch::Watches::for_test(), missions::Missions::new(a.ctx.get().unwrap().shared.clone(), d.clone(), a.clone(), |_| {}));
+                let hands = acts::Real { sendq: &q, agendas: &a, watches: &watches, decisions: &d, missions: &missions };
+                crate::acts::Hands::forget(&hands, &crate::acts::Opened { address: "t5".into(), task: Some(task.clone()), ..Default::default() });
+                assert_eq!((user.lock().unwrap().len(), q.items().len(), a.lock().task(&task).unwrap().state), (0, 0, crate::agenda::TaskState::Abandoned), "{n}");
+                continue;
+            }
+            let c = crate::agenda::Cmd { action: action.into(), target: if action == "close" { request } else { task }, force: true, text: "not needed".into(), ..Default::default() };
+            let r = if by_user { a.by_the_user(&c) } else { a.request(&c) };
+            assert!(r.ok && q.items().is_empty(), "{n}: {:?}", r.error);
+            let user = user.lock().unwrap().clone();
+            assert_eq!(user.len(), usize::from(told.is_some()), "{n}: {user:?}");
+            assert!(user.iter().all(|line| line.starts_with(told.unwrap())), "{n}: {user:?}");
+            assert_eq!(d.written().len(), user.len(), "{n}: and the record has a line");
+            assert_eq!(r.state.unwrap()["the_users_answer"].to_string().contains(&format!("answer to card {card}")), told.is_some(), "{n}: whoever dropped it reads that");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Reading holds nothing up: the ledger is free while the model reads,
     /// one message is read at a time, and turned off nothing is.
+    #[test]
+    fn a_session_that_is_restarted_is_not_judged() {
+        super::super::restart::hold_in_test("ag1", true);
+        assert!(super::left_unjudged("ag1") && !super::left_unjudged("ag2"));
+        super::super::restart::hold_in_test("ag1", false);
+        assert!(!super::left_unjudged("ag1"));
+    }
+
     #[test]
     fn messages_are_read_one_by_one_with_the_ledger_free() {
         use crate::agenda::{Facts, HookFact, Live, QueueFact, TaskState};

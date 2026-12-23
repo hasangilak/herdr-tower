@@ -60,6 +60,15 @@ pub(super) fn todo_tools_line(on: bool) -> &'static str {
     }
 }
 
+/// What the restart-on-update switch means, in a line.
+pub(super) fn restart_line(on: bool) -> &'static str {
+    if on {
+        "On: once a session has been idle for a few minutes, it is restarted on the Claude Code update that is installed: the same conversation, name, model, effort and permission mode, and ultracode on again if it was on. Never while something is half typed, runs in the background or waits for you."
+    } else {
+        "Off: a session stays on the Claude Code it runs until you type /restart in it. That turns ultracode off."
+    }
+}
+
 /// What the auto-merge switch means, in a line.
 pub(super) fn auto_merge_line(on: bool) -> &'static str {
     if on {
@@ -247,6 +256,23 @@ impl Panel {
                 && let Some(full) = this.full.as_mut()
             {
                 full.todo_tools = None;
+            }
+        });
+    }
+
+    /// `tower auto-restart on|off`, likewise.
+    pub(super) fn set_restart_on_update(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.running("auto-restart") {
+            return;
+        }
+        if let Some(full) = self.full.as_mut() {
+            full.restart_on_update = Some(on);
+        }
+        self.run("auto-restart", vec!["auto-restart".into(), if on { "on" } else { "off" }.into()], cx, |this, result, _| {
+            if result.is_err()
+                && let Some(full) = this.full.as_mut()
+            {
+                full.restart_on_update = None;
             }
         });
     }
@@ -621,7 +647,7 @@ impl Panel {
             .collect(),
         );
 
-        // Sessions: whether the ones the tower starts keep a task list (step N of M).
+        // Sessions: whether the ones the tower starts keep a task list (step N of M), and idle ones get an update.
         let said_todo = crate::config::todo_tools();
         if let Some(full) = self.full.as_mut()
             && full.todo_tools == Some(said_todo)
@@ -629,6 +655,13 @@ impl Panel {
             full.todo_tools = None;
         }
         let todo_on = self.full.as_ref().and_then(|f| f.todo_tools).unwrap_or(said_todo);
+        let said_restart = crate::config::restart_on_update();
+        if let Some(full) = self.full.as_mut()
+            && full.restart_on_update == Some(said_restart)
+        {
+            full.restart_on_update = None;
+        }
+        let restart_on = self.full.as_ref().and_then(|f| f.restart_on_update).unwrap_or(said_restart);
         let sessions = card(
             "Sessions",
             vec![
@@ -639,6 +672,13 @@ impl Panel {
             ]
             .into_iter()
             .chain(self.said("todo-tools"))
+            .chain([
+                seg()
+                    .child(tg("auto-restart", "Restart idle sessions on a Claude Code update", restart_on).on_click(cx.listener(move |this, _, _, cx| this.set_restart_on_update(!restart_on, cx))))
+                    .into_any_element(),
+                para(restart_line(restart_on)),
+            ])
+            .chain(self.said("auto-restart"))
             .collect(),
         );
 

@@ -53,6 +53,7 @@ mod hooks;
 mod impact;
 mod install;
 mod introduce;
+mod kept;
 mod launch;
 mod links;
 mod mcps;
@@ -70,6 +71,7 @@ mod protocol;
 mod projects;
 mod releases;
 mod reopen;
+mod restart;
 mod pressed;
 mod prs;
 mod prscore;
@@ -100,7 +102,7 @@ mod backfill;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
@@ -378,6 +380,15 @@ enum Cmd {
     /// TaskUpdate tools only with CLAUDE_CODE_ENABLE_TODO_TOOLS=1). For sessions started from now on.
     /// `[sessions] todo_tools` in config.toml.
     TodoTools {
+        /// on, off or status (default).
+        #[arg(default_value = "status")]
+        action: String,
+    },
+    /// Whether an idle Claude Code session is restarted on an update that is installed ("Update
+    /// installed · /restart to apply"; on by default): the same conversation, name, model, effort and
+    /// permission mode, and ultracode on again if it was on. `[sessions] restart_on_update` in
+    /// config.toml. (`tower restart` is the tower itself.)
+    AutoRestart {
         /// on, off or status (default).
         #[arg(default_value = "status")]
         action: String,
@@ -1381,6 +1392,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Youtrack { action, args } => youtrack_cmd(&action, &args),
         Cmd::ClaudeCode { action, since, to, changelog, json } => claude_code::cmd(&action, since.as_deref(), to.as_deref(), changelog.as_deref(), json),
         Cmd::TodoTools { action } => todo_tools_cmd(&action),
+        Cmd::AutoRestart { action } => auto_restart_cmd(&action),
         Cmd::Advisor { model } => advisor_cmd(&model),
         Cmd::SessionModel { model, effort, json } => session_model_cmd(model.as_deref(), effort.as_deref(), json),
         Cmd::Scoring { action, value, low, medium, json } => scoring_cmd(&action, value.as_deref(), low, medium, json),
@@ -1565,6 +1577,7 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 let Some(set) = daemon::asks::detect(&target) else { bail!("{target} isn't blocked on a dialog the tower can read") };
                 let answers: Vec<questions::Answer> = serde_json::from_value(answers)?;
+                let _typing = hc::typing_within(&set.session, hc::HISTORY_ENDS)?;
                 let mut term = questions::Hc { address: set.session.clone() };
                 return match questions::drive(&mut term, &set, &answers, !no_submit) {
                     Ok(()) => {
@@ -1840,7 +1853,7 @@ fn review_cmd(action: &str, pr: &str, critical: Option<u32>, text: &str, as_json
         }
         r.state.unwrap_or_default()
     } else {
-        let book = reviews::Book::load_from(&reviews::path());
+        let book: reviews::Book = kept::read(&reviews::path()).map_err(|e| anyhow::anyhow!("the reviews can't be read ({e})"))?;
         match action.as_str() {
             "list" => json!({ "reviews": book.reviews.iter().rev().map(reviews::Review::view).collect::<Vec<_>>() }),
             "show" => json!({ "review": book.find(pr, None)?.view() }),
@@ -1980,7 +1993,7 @@ fn track_cmd(pr: &str, session: Option<&str>, space: Option<&str>, as_json: bool
 /// `tower pr cant-fix <pr> "<why>"`, `tower pr resolve <pr>`.
 fn pr_cmd(action: &str, pr: &str, why: &str) -> Result<()> {
     if action == "resolve" {
-        let r = protocol::send(&Request::ResolvePr { pr: pr.trim().to_string(), by: "cli".into() })?;
+        let r = protocol::send(&Request::ResolvePr { pr: pr.trim().to_string(), sends: None, by: "cli".into() })?;
         if !r.ok {
             bail!("{}", r.error.unwrap_or_default());
         }
@@ -2172,7 +2185,6 @@ fn automerge_cmd(action: &str) -> Result<()> {
 /// `tower youtrack …`: `[youtrack]` in config.toml (read by the daemon as it
 /// goes), its token in the Keychain, and the daemon's tickets.
 fn youtrack_cmd(action: &str, args: &[String]) -> Result<()> {
-    use anyhow::Context as _;
     let path = config::config_file();
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let now = config::Config::from_text(&text)?.youtrack;
@@ -2505,26 +2517,46 @@ fn chrono_hm(ms: u64) -> String {
     format!("{:02}-{:02} {:02}:{:02}", tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
 }
 
-/// `tower todo-tools on|off|status`: `[sessions] todo_tools` in config.toml.
-fn todo_tools_cmd(action: &str) -> Result<()> {
+/// `tower <cmd> on|off|status`: the switch `key` of `[sessions]` in
+/// config.toml (`of`: as a config has it). How it is now, and how it was.
+fn sessions_switch(cmd: &str, key: &str, action: &str, of: fn(&config::Sessions) -> bool) -> Result<(bool, bool)> {
     let path = config::config_file();
     let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let now = config::Config::from_text(&text)?.sessions.todo_tools;
+    let now = of(&config::Config::from_text(&text)?.sessions);
     let on = match action.trim() {
         "on" => true,
         "off" => false,
         "status" | "" => now,
-        _ => bail!("tower todo-tools on|off|status"),
+        _ => bail!("tower {cmd} on|off|status"),
     };
     if on != now {
-        let new = config::with_table_key(&text, "sessions", "todo_tools", if on { "true" } else { "false" });
+        let new = config::with_table_key(&text, "sessions", key, if on { "true" } else { "false" });
         // Kept only once it reads back as asked.
-        if config::Config::from_text(&new)?.sessions.todo_tools != on {
-            bail!("couldn't set [sessions] todo_tools in {}", path.display());
+        if of(&config::Config::from_text(&new)?.sessions) != on {
+            bail!("couldn't set [sessions] {key} in {}", path.display());
         }
         std::fs::create_dir_all(config::config_dir())?;
         crate::save::whole(&path, new)?;
     }
+    Ok((on, now))
+}
+
+/// `tower auto-restart on|off|status`: `[sessions] restart_on_update` in config.toml.
+fn auto_restart_cmd(action: &str) -> Result<()> {
+    let (on, was) = sessions_switch("auto-restart", "restart_on_update", action, |s| s.restart_on_update)?;
+    if !std::io::stdout().is_terminal() {
+        println!("{}", serde_json::json!({ "restart_on_update": on, "changed": on != was }));
+    } else if on {
+        println!("On: an idle Claude Code session is restarted on an installed update, and ultracode is turned on again if it was on.");
+    } else {
+        println!("Off: a session stays on the Claude Code it runs until you type /restart in it (that turns ultracode off).");
+    }
+    Ok(())
+}
+
+/// `tower todo-tools on|off|status`: `[sessions] todo_tools` in config.toml.
+fn todo_tools_cmd(action: &str) -> Result<()> {
+    let (on, now) = sessions_switch("todo-tools", "todo_tools", action, |s| s.todo_tools)?;
     if !std::io::stdout().is_terminal() {
         println!("{}", serde_json::json!({ "todo_tools": on, "changed": on != now }));
     } else if on {
@@ -2895,7 +2927,12 @@ fn queue_cmd(args: &[String]) -> Result<()> {
             if items.is_empty() {
                 println!("Nothing queued.");
             }
-            let status = |s: &str| hc::get(s).filter(|t| t["state"] == "live").map(|t| hc::status_word(&t).unwrap_or_default());
+            let status = |s: &str| {
+                let word = hc::get(s).filter(|t| t["state"] == "live").map(|t| hc::status_word(&t).unwrap_or_default())?;
+                // Free, and still nothing goes in: why.
+                let why = v["in_the_way"][s].as_str().filter(|_| hc::SessionStatus::parse(&word).ready());
+                Some(why.map_or(word.clone(), |why| format!("{word}, but {why}")))
+            };
             for line in daemon::sendq::describe(&items, status) {
                 println!("{line}");
             }
@@ -3176,7 +3213,9 @@ fn start(
     if let Some(sp) = space_name.as_deref().filter(|_| on.is_none() && !no_worktree) {
         let rules = config::Config::load().map(|c| c.spaces).unwrap_or_default();
         let folder = cwd.clone().or_else(|| target.as_ref().map(|t| t.folder.clone()).filter(|f| !f.is_empty()));
-        if let Some(folder) = folder.filter(|_| rules.worktrees && missions::is_mission(sp)) {
+        if let Some(folder) = folder.filter(|_| rules.worktrees)
+            && missions::is_mission(sp).with_context(|| format!("not started: whether {sp}'s sessions get a worktree isn't known (--no-worktree starts it in {folder} itself)"))?
+        {
             match worktrees::ensure(std::path::Path::new(&folder), sp) {
                 Ok(Some(m)) => {
                     port = worktrees::pick_port(&rules.port_range, &worktrees::handed_ports());
@@ -3189,8 +3228,10 @@ fn start(
                         port.map(|p| format!(", with port {p} for a dev server")).unwrap_or_default()
                     ));
                     // Remembered with the space before the session opens: closing the space finds it either way.
-                    if worktrees::place(std::path::Path::new(&m.place.repo), sp).path == m.place.path {
-                        missions::opened(sp, Some(&m.place));
+                    if worktrees::place(std::path::Path::new(&m.place.repo), sp).path == m.place.path
+                        && let Err(e) = missions::opened(sp, Some(&m.place))
+                    {
+                        notes.push(format!("{sp} doesn't remember that worktree ({e:#}): its session does"));
                     }
                     cwd = Some(m.cwd.clone());
                     made = Some(m);
@@ -3267,7 +3308,8 @@ fn start(
             let undone = match worktrees::take_back(&m.place, m.branch_made) {
                 worktrees::Removal::Removed | worktrees::Removal::Gone => {
                     if let Some(sp) = space_name.as_deref() {
-                        missions::forget_worktree(sp, &m.place.path);
+                        // (Still remembered: closing the space finds it gone, and forgets it.)
+                        let _ = missions::forget_worktree(sp, &m.place.path);
                     }
                     format!("the worktree made for it ({}) was taken back", m.place.path)
                 }
@@ -3281,7 +3323,9 @@ fn start(
     if space.is_some()
         && let Some(sp) = &placed
     {
-        missions::opened(sp, None);
+        if let Err(e) = missions::opened(sp, None) {
+            notes.push(format!("{sp} isn't marked open ({e:#})"));
+        }
     }
     let on_account = account.as_deref().map(|a| format!(" on the {a} account")).unwrap_or_default();
     let in_space = match &placed {
@@ -3516,7 +3560,8 @@ fn progress_cmd(session: Option<&str>, question: &str, by: &str, json_out: bool)
     if !protocol::is_running() {
         bail!("the tower's voice isn't running (tower up): it asks the sessions");
     }
-    let r = protocol::send(&Request::Progress { session: session.into(), question: question.into(), by: by.into() })?;
+    let from = std::env::var("HC_TERMINAL_ID").unwrap_or_default();
+    let r = protocol::send(&Request::Progress { session: session.into(), question: question.into(), by: by.into(), from })?;
     if !r.ok {
         bail!("{}", r.error.unwrap_or_default());
     }

@@ -283,7 +283,7 @@ impl Hands for Real<'_> {
     fn forget(&self, s: &Opened) {
         // Its task is dropped before its session ends: nothing is told as stalled or failed.
         if let Some(task) = &s.task {
-            let r = self.agendas.request(&crate::agenda::Cmd { action: "abandon".into(), target: task.clone(), text: "undone".into(), ..Default::default() });
+            let r = self.agendas.by_the_user(&crate::agenda::Cmd { action: "abandon".into(), target: task.clone(), text: "undone".into(), ..Default::default() });
             if !r.ok {
                 eprintln!("[acts] {task} stays as it is: {}", r.error.unwrap_or_default());
             }
@@ -302,7 +302,8 @@ impl Hands for Real<'_> {
         let done = crate::worktrees::remove(place);
         // The space no longer keeps a worktree that is gone.
         if let (Removal::Removed | Removal::Gone, Some(space)) = (&done, space) {
-            crate::spaces::update(|s| {
+            // (Not kept: closing the space finds it gone, and forgets it.)
+            let _ = crate::spaces::update(|s| {
                 if let Some(name) = crate::missions::of(s, space).map(|(k, _)| k.clone())
                     && let Some(m) = s.missions.get_mut(&name)
                 {

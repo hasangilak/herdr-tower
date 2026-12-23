@@ -138,7 +138,7 @@ impl Reader {
         for line in lines.lines() {
             let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
             let at = v["timestamp"].as_str().and_then(crate::releases::ms_of_iso).unwrap_or(0);
-            if v["isSidechain"].as_bool() == Some(true) {
+            if v["isSidechain"].as_bool() == Some(true) || crate::questions::own_command(&v) {
                 continue;
             }
             match v["type"].as_str() {
@@ -477,6 +477,19 @@ mod tests {
         let p = r.progress(None, ms(312)).unwrap();
         assert_eq!((p.steps, p.done), (Some(2), 2));
         assert!(p.line.starts_with("all 2 steps done"), "{}", p.line);
+    }
+
+    #[test]
+    fn a_restart_on_an_update_is_no_turn() {
+        let mut r = Reader::default();
+        r.read(&[prompt(0, "migrate the db"), says(3, "Migrated.")].join("\n"));
+        r.read(&crate::questions::tests::rows_of_a_restart().join("\n"));
+        let p = r.progress(None, ms(20)).unwrap();
+        assert_eq!((p.turn_ms, p.said.as_deref()), (Some(ms(0)), Some("Migrated.")));
+        // `/goal …` is written the same way, and starts one.
+        r.read(&crate::questions::tests::rows_of_a_goal().join("\n"));
+        let goal = crate::releases::ms_of_iso("2026-01-05T10:05:00.000Z");
+        assert_eq!(r.progress(None, goal.unwrap() + 1000).and_then(|p| p.turn_ms), goal);
     }
 
     /// The older TodoWrite: the whole list in each call.

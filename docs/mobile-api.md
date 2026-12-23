@@ -453,7 +453,7 @@ the Mac's mDNSResponder refused it).
 | `GET /v1/screenshots?limit=30&session=t3` | `{"screenshots":[{"id","at","session","name","space","account","job","caption","path","url"}]}`, newest first (still on disk: kept 30 days). |
 | `GET /v1/attachments/{folder}/{name}` | A picture someone sent with a message (the image itself, by its bytes: `image/png`, `image/jpeg`, `image/webp`, `image/gif`). `{folder}/{name}` is the end of its path in a `request` entry's `attachments` (`…/attachments/1794165000000-phone/1-login.png` → `/v1/attachments/1794165000000-phone/1-login.png`), URL-encoded (panel attachments keep their original names, spaces and all). Only files directly in a folder of `attachments/`; `400 bad_path`, `404 no_attachment`, `415 not_an_image` (videos and other files aren't served). |
 | `GET /v1/screenshots/{id}` | The image itself (`image/png`, `image/jpeg`, `image/webp` or `image/gif`). `400 bad_id`, `404 no_screenshot`. |
-| `GET /v1/sessions/{address}/screen?lines=60` | `{"address","screen"}`: what that terminal shows (to see what a blocked agent asks). Up to 400 lines. |
+| `GET /v1/sessions/{address}/screen?lines=60` | `{"address","screen"}`: what that terminal shows (to see what a blocked agent asks), and up to 400 lines from above it; only what it shows while it works, and where those lines take longer than five seconds. |
 
 A history entry: `{"at", "kind", "session"?, "name"?, "space"?, "job"?,
 "account"?, "status"?, "text", "attachments"?, "held"?, "source"?, "id"?,
@@ -560,12 +560,12 @@ each have their own call and their own event (`GET /v1/decisions`,
 | `GET /v1/mute` | | `{"muted": bool}`: the tower-wide mute (`tower mute`). The state has it too (`muted`). |
 | `POST /v1/mute` | `{"muted": true}` | Mutes the tower (or unmutes it with `false`): it stops talking now (the phones get `hush`), the clips waiting to be fetched are dropped, and it says nothing on the Mac or any phone until unmuted. Text, chat and questions go on. Kept across restarts. |
 | `POST /v1/mode` | `{"mode": "ptt"\|"handsfree"\|"off"}` | The Mac microphone's mode. |
-| `POST /v1/questions/{id}/answer` | `{"answers":[{"tab":0,"choice":1},{"tab":1,"choice":{"options":[0,2],"other":"…"}}],"submit":true}`; or multipart: that JSON as a part named `json`, files for tab N's typed answer as parts named `tab<N>` | Types the answers into the session's dialog, checking the screen after each step, then submits after checking the review. `200 {"ok":true,"id","submitted"}`; `409 {"error":{"code":"stopped"\|"changed"\|"answered"\|"cannot_answer","message":"where and why"}}` (`answered`: the dialog was answered in the session meanwhile, and the set is closed; `changed`: the dialog asks something else now, and the set under its new id is in the questions, with `replaces` naming the old one when it is the same dialog read again); `400 bad_tab` (an answer for a tab the set doesn't have; nothing is typed or saved); `404`. Every tab's files are checked before any is saved. What was answered in the session's terminal stands: answers for those tabs are left out, and the keys start where the dialog is. When every answer sent was for such a tab, nothing is typed: `409 cannot_answer` ("Nothing was typed: … answered in its terminal already; still open: …", or "…; only Submit is left"); the set stays open. `{"answers": [], "submit": true}` submits a dialog whose questions are all answered; with one still open it is `409 cannot_answer` ("Not every question is answered yet: … still open"). |
+| `POST /v1/questions/{id}/answer` | `{"answers":[{"tab":0,"choice":1},{"tab":1,"choice":{"options":[0,2],"other":"…"}}],"submit":true}`; or multipart: that JSON as a part named `json`, files for tab N's typed answer as parts named `tab<N>` | Types the answers into the session's dialog, checking the screen after each step, then submits after checking the review. `200 {"ok":true,"id","submitted"}`; `409 {"error":{"code":"stopped"\|"changed"\|"answered"\|"cannot_answer","message":"where and why"}}` (`answered`: the dialog was answered in the session meanwhile, and the set is closed; `changed`: the dialog asks something else now, and the set under its new id is in the questions, with `replaces` naming the old one when it is the same dialog read again; or the first answer to a card that came back is in its session after all, `POST /v1/decisions/{id}/answer` below); `400 bad_tab` (an answer for a tab the set doesn't have; nothing is typed or saved); `404`. Every tab's files are checked before any is saved. What was answered in the session's terminal stands: answers for those tabs are left out, and the keys start where the dialog is. When every answer sent was for such a tab, nothing is typed: `409 cannot_answer` ("Nothing was typed: … answered in its terminal already; still open: …", or "…; only Submit is left"); the set stays open. `{"answers": [], "submit": true}` submits a dialog whose questions are all answered; with one still open it is `409 cannot_answer` ("Not every question is answered yet: … still open"). |
 | `DELETE /v1/questions/{id}` | | Dismisses it (a text question that isn't one, or one the user answers in the terminal). |
 | `PUT /v1/questions-policy` | `{"policy": "normal"\|"keep-moving"\|"ask-everything"}` | Saved in the Mac's config. |
 | `POST /v1/prs/{owner}/{repo}/{number}/confirm` | `{}` | Step one of a merge: GitHub is asked again, and the answer says what merging would do: `{"token","expires_ms","pr":{…},"method":"merge"\|"squash"\|"rebase","can":bool,"blocked":null\|"why","needs_override":null\|"what fails","warnings":["…"]}`. Show it to the user; the token is for this phone, this PR and its head commit as shown, for two minutes, once. `404 no_pr`, `503 github`. |
 | `POST /v1/prs/{owner}/{repo}/{number}/merge` | `{"token":"…"}` or `{"token":"…","override":true}` | Step two: merges with the repo's default method, pinned to the commit and the base confirmed, never forced. `override: true` only after the user said a second time that the failing checks are unrelated. `200 {"merged":true,"pr":{…}}`; `403 bad_token` (missing, used, another PR or device, expired: confirm again); `409 {"error":{"code":"blocked"\|"needs_override"\|"changed"\|"merge_failed","message":"…"}}` (`changed`: new commits, or another base, since the confirmation; `merge_failed`: GitHub refused, e.g. a required review). The token is used up either way. |
-| `POST /v1/prs/{owner}/{repo}/{number}/resolve` | `{}` | "Resolve conflicts" on the merge sheet of a PR that conflicts with its base (or is behind it, when the repo wants branches up to date), or "Have it repaired" for a check that really ran and failed on a branch that isn't `dev` or `main` itself (then the session is told the check and the lines that failed, and `line` reads "Being repaired by <session>: its failed check CI / lint."): its own session (else another of its space in its repo that is free and neither a reviewer nor a planner; else one started in the space's worktree of the repo) is asked through the queue to merge the latest base into its branch, resolve the conflicts, re-run its checks and push. It never merges: once GitHub says the PR merges cleanly, it is the user's to merge again, on its merge card as before. A fresh try even after one came back to the user (`fix.back`). `200 {"asked":true\|false,"line":"Being fixed by <session>: resolving its conflicts with dev.","fix":{…},"pr":{…}}` (`asked: false`: a session is on it already, or one is being asked, nothing sent twice); `409 not_resolvable` (no conflicts GitHub knows of, not open, a "Merge all" chain is merging it, or nobody could be asked: `message` says which). Show the button when the PR's `mergeable` is `conflicting` (or `merge_state` is `behind`: "Bring up to date") and no session is on it (`fix` absent, or `fix.back` set); while `fix` is set without `back`, show its `line` instead. While somebody is being asked (starting a session takes up to three minutes) `fix` is there with an empty `to` and `asking`, and the line reads "A session is being asked to resolve its conflicts with dev."; if nobody could be asked, `fix.back` says so and the button is back. Its session not there just now: `fix` has an empty `to` and `gone_ms`, and the line says that it is looked for again, for three minutes at most. Its session too busy to read the message for an hour: `fix.back` is "its session is busy and hasn't read it yet" with `fix.queued` still set; a press takes the message back and asks another one (`asked: false`: it is reading it that moment), and `back` goes by itself once it is read. Until then the line reads "<session> is asked to resolve its conflicts with dev once its turn is over."; is `fix.beside` set (a decision's id), that decision says it in its `too`, and the PR is on no merge card. Towers with it list `resolve` in `features`. |
+| `POST /v1/prs/{owner}/{repo}/{number}/resolve` | `{"sends": "…"}` (optional: the text its card showed) | "Resolve conflicts" on the merge sheet of a PR that conflicts with its base (or is behind it, when the repo wants branches up to date), or "Have it repaired" for a check that really ran and failed on a branch that isn't `dev` or `main` itself (then the session is told the check and the lines that failed, and `line` reads "Being repaired by <session>: its failed check CI / lint."): its own session (else another of its space in its repo that is free and neither a reviewer nor a planner; else one started in the space's worktree of the repo) is asked through the queue to merge the latest base into its branch, resolve the conflicts, re-run its checks and push. It never merges: once GitHub says the PR merges cleanly, it is the user's to merge again, on its merge card as before. A fresh try even after one came back to the user (`fix.back`). `200 {"asked":true\|false,"line":"Being fixed by <session>: resolving its conflicts with dev.","fix":{…},"pr":{…}}` (`asked: false`: a session is on it already, or one is being asked, nothing sent twice); `409 not_resolvable` (no conflicts GitHub knows of, not open, a "Merge all" chain is merging it, or nobody could be asked: `message` says which). Show the button when the PR's `mergeable` is `conflicting` (or `merge_state` is `behind`: "Bring up to date") and no session is on it (`fix` absent, or `fix.back` set); while `fix` is set without `back`, show its `line` instead. While somebody is being asked (starting a session takes up to three minutes) `fix` is there with an empty `to` and `asking`, and the line reads "A session is being asked to resolve its conflicts with dev."; if nobody could be asked, `fix.back` says so and the button is back. Its session not there just now: `fix` has an empty `to` and `gone_ms`, and the line says that it is looked for again, for three minutes at most. Its session too busy to read the message for an hour: `fix.back` is "its session is busy and hasn't read it yet" with `fix.queued` still set; a press takes the message back and asks another one (`asked: false`: it is reading it that moment), and `back` goes by itself once it is read. Until then the line reads "<session> is asked to resolve its conflicts with dev once its turn is over."; is `fix.beside` set (a decision's id), that decision says it in its `too`, and the PR is on no merge card. Towers with it list `resolve` in `features`. |
 | `POST /v1/questions/{id}/interpret` | `{"tab":0,"text":"the second one"}` | `{"tab","choice":{"options":[1],"other":null}}`: a spoken answer as a choice, to show before sending. |
 | `POST /v1/questions/{id}/voice?tab=N` | a WAV take | `{"tab","heard","choice"}`: transcribed by the Mac's Whisper, then as `interpret`. |
 | `PATCH /v1/device` (or `PUT`) | `{"name": "Work phone"}` | Renames this phone (as Settings > Phone and `tower phone rename` do). `200 {"device": {"id", "name"}}`; `400 bad_name` (empty). |
@@ -790,6 +790,10 @@ space's sessions that names it ("#786" or its link). A PR:
   "waiting": true,                   // its session ended its turn on it, or asked the user to merge
   "found_ms": 1794238300000, "checked_ms": 1794238390000,
   "closed_ms": null,
+  "stopped_ms": 1794238400000,       // the user stopped a "Merge all" that still had it to merge: the tower doesn't merge it
+                                     // by itself until they press for it again; absent otherwise. Its Merge button works as ever.
+  "stopped_behind": "#12",           // with `stopped_ms`: not stopped by the user, #12 came back to them and this one was after it
+                                     // in the same "Merge all"; absent otherwise
   "merged_by": null,                 // mac | phone:<device> | tower (auto-merge) | github, once merged
   "merge": {                         // whether the Merge button works now
     "can": true,
@@ -971,7 +975,8 @@ it, as `tower progress` does. Body (optional): `{"question": "is the
 migration nearly done?"}` (none: what is done, what it does now, what is
 left). A working Claude Code session answers it as its `/btw` side question
 while its turn goes on; any other is answered from its transcript. It can
-take up to ~90 s:
+take up to ~90 s. An answer that comes later than that goes into the record,
+as this one does:
 
 ```
 200 { "session": "t7", "name": "api", "status": "working",
@@ -1113,6 +1118,15 @@ was. The answer's `reopen` says how each one went (`reopened`: `name`,
 `space`, `address`, `how`: `typed`, `tab`, `space` or `failed` with
 `why`). Dismissing it is "not now". It never offers a rule.
 
+**A file of the tower's that can't be read.** When the file with the
+spaces' goals, the PRs or the reviews can't be read for a minute, one
+decision per file says which, why, and what waits: kind `choice`, `why`
+`unread`, no `space`, no `sessions`. Its options ("Wait for it", "Go on
+without it") are answered like any choice, and none is the tower's pick.
+Going on without it puts the file aside under another name, never deletes
+it. The decision ends by itself (`stopped`) once the file reads again.
+What depends on the file waits meanwhile: `prs` may be empty until then.
+
 Example:
 
 ```
@@ -1196,6 +1210,7 @@ of one repo waiting for a merge in one space are one decision.
   "summary": "",                     // what it is about in a sentence or two: show it whole, under the title
   "full": "",                        // all there is to read, when the card shows less of it: offer it ("Full message")
   "detail": "",                      // more to read before deciding: the command, the plan; "" when none
+  "sends": [],                       // what a button sends beyond what it says: {"question", "tab", "choice", "label", "text", "note"}
   "why": "design",
   "does": ["unsure"],                // what an answer does that can't be taken back: "merge", "deploy", "delete", "spend", "secrets"; "unsure" when none was found
   "options": [
@@ -1227,6 +1242,13 @@ way gets an answer nobody chose. So send with every tapped answer
 
 - `label` with `choice`: the words of that answer as the card showed them
   (`shown`, the question set's id, with `answers`).
+- `sends` with `choice`: the `text` of that answer's entry in the card's
+  `sends`, as it was shown, and `""` when it had none (with several
+  questions, a list with each question's, in the order of the questions).
+  `409 changed` when another text would go in by now. The press on a PR's own
+  button takes it too (`/v1/prs/{owner}/{repo}/{number}/resolve`), from the PR's
+  entry on its `merge` card. Leave it out where no card showed that entry, as in
+  the list of PRs: `""` is refused there. Left out, only `label` is compared.
 - `shown_ms`: how long the card, with these answers in these places, had
   stood still in view when the finger went **down**, by a clock that only
   goes forward. From 0 again when another card or question takes its place,
@@ -1241,6 +1263,23 @@ Show `message` on the card, where it moves no answer. A merge's token is
 still good. The same answer again, 700 ms or more after the refusal (and
 within a minute), always goes in. `409 changed`: the answer at that number is another one now; look
 again.
+
+A card that came back since its answer didn't reach the session
+(`again`), answered once more, and the first answer is there after all: the
+same answer is a plain `200`, state `answered`. Another one is `409 changed`
+with a `message` that begins with "Not sent: your first answer reached" (or
+"Not sent: the tower's own answer reached", when the first was one of the
+tower's): show it as it is, and keep the user's words. The card is still `open`, `again` is a
+new line with a new `at_ms`, and the new words are its last choice. Sent
+again two seconds after that or later, the new answer goes in.
+
+An answer to a card whose first answer is still on its way into the session is
+the same: a plain `200` for the same words, `409 changed` for others, with a
+`message` that begins with "Not sent: your first answer is still on its way".
+Nothing new was typed. A moment later the card has a new `again`, or is open
+with it, and the new words are among its choices (both in the same state). If
+its question is over by then, no card comes: a note says that neither went in,
+with both.
 
 An answer without `shown_ms` is taken as it comes, so an app that leaves it
 out protects nobody from an answer meant for another card. A merge without
@@ -1324,6 +1363,51 @@ On a `merge` card, offer a text field under its PRs ("Ask for a change to this P
   another decision); `""` for a `merge` (its `prs` say it) and
   whenever there is nothing more. A tower from before this has no `detail`:
   read a missing one as `""`.
+- `sends`: what a button sends, for each one that sends more than it says:
+  a list of `{"question","tab","choice","label","text","note"}`, in the order of the
+  buttons. Offer it on the card (never only in a notification), before the
+  button is pressed.
+  - `text` is what goes in, to the letter and never cut: plain text, with its
+    line breaks. Draw it as it is and not as markdown, which would leave out
+    marks, tags and addresses. It can be long (a repair's request has about
+    1500 characters): let it scroll.
+  - `choice` is the button's number, the one a press sends: its place in
+    `options`; on a question's card its place among the recommendations of
+    its question, whose number in the set is `tab` (from 0). A PR's own
+    button has neither: it has one entry at most, found by the PR's key.
+  - `label` is the button's: an option's `label`, or that of a button the
+    apps draw themselves (`Resolve conflicts`, `Bring up to date`, `Have it
+    repaired`). `Try again` and `Look into it` are options.
+  - `question` says what the button answers where a card has several: one of
+    a question set's questions in its own words, or the PR (`owner/repo#n`)
+    of a `merge` card. `""` on any other card. With several questions, all
+    the answers go in as one text, each `text` on a line behind its number
+    (`1. …`).
+  - `note` says in a sentence or two of the tower's what the button does
+    besides, or what only its press can know: the lines of a failed check's
+    log, for which `text` has a place in brackets, or that a PR's session is
+    gone and another one gets the text, worded for one that doesn't own the
+    PR. `""`: nothing. Show it under the text, as the tower's words and apart
+    from it.
+
+  In a session's own dialog, a question's or a prompt's, nothing is typed when
+  an option is picked: `text` is what is picked there, in the dialog's words,
+  where the button calls it something else. Three things can go in around a
+  text, and no entry says so: an answer that waits until its session's turn is
+  over has its question in front (`About "…": `); the user's own words
+  (`other`) on a card for a whole account take the same sentence along as its
+  options; and a word the tower has for that session, such as its rule on
+  reporting bugs, can follow the text once. A button without an entry sends its label, word
+  for word (from a raised card with what it is about in front: `About "…":
+  the user decided: Blue.`), or nothing: "Drop it", and the tower's own cards
+  whose options say what they do. On a card for a whole account (`key` starts
+  with `account:`) every option has one, because a sentence goes in with each.
+  An entry changes only when what its button sends does: another session or a
+  detail added to the card is no change of it. So compare `label` and `text`
+  with what was shown when a button is pressed, not `detail`, and send the
+  text along (`sends` of an answer, under "An answer that was meant"). `[]` when every
+  button says all it sends, and once the card is over. A tower from before
+  this has no `sends`: show nothing, as before.
 - `why`: the reason a question went to the user (the tower's words), the
   category a raise gave (`merge`, `deploy`, `delete`, `data`, `secrets`,
   `money`, `design`, `failed`, `waiting`, …), `merge`, or `failed`.
@@ -1505,6 +1589,11 @@ saying so to a tower in chat (the tower holds it with their words).
   when the user lets it go (`/unhold`, the Mac's "Back to waiting", `tower
   unhold`). Its `back` says why: `{"why": "PR #829 merged, which it waited
   for", "at_ms"}`; it stays on the card until it is answered or held again.
+- A card whose answer didn't reach its session has `back` too, with the very
+  same `why` and `at_ms` as its `again` ("Your answer didn't reach the session:
+  …"): the user can't know of it, so notify it once like any card that is
+  back. It means nothing else. The card is open and not on hold, also when it
+  was answered from there. An app that shows both lines shows this one once.
 - It can still be answered, merged or dismissed while held, as any other.
 
 **What the app needs for it:** an "On hold" section (from `on_hold`, per
@@ -1512,7 +1601,8 @@ space and in the main queue, muted spaces' left out of the main one as
 their decisions are) showing each card's title, `hold.reason` in quotes,
 who held it and since when, and a "Back to waiting" button (`/unhold`); a
 Hold action on every card that asks for an optional reason (`/hold`);
-"Back from hold: `back.why`" on a card that has `back`; the badge from
+"Back from hold: `back.why`" on a card that has `back` (only `back.why`,
+without those words, when `again` is the very same line); the badge from
 `count` as before (held ones are already out of it); and notification
 rule 5. Without these, an app built before this treats a held decision as
 gone from the queue (rule 4) and doesn't show it, which is safe: it is not
@@ -1527,6 +1617,10 @@ when a phone is the voice). The app needs neither to notify.
 An answer to a session that is still working waits until its turn ends. That
 can take an hour. Until then it can be taken back, not only in the first four
 seconds.
+One to a session at rest waits the same way while a side question's panel is
+open there: what is typed under it would be lost. It goes in once that is
+closed, within half an hour; after that it isn't sent any more, and the user
+has their words back in a note.
 
 `answers_waiting` lists those answers, oldest first, in `GET /v1/decisions`
 (for a space: that space's) and in the state and its `state` event (all of
@@ -1600,8 +1694,11 @@ is to show `asked_back` as a short exchange above the choices. When `answer`
 appears, notify it once: the user asked for it. The question going out isn't
 news. Don't say "answered" for a reply with `"reading": true`; it isn't known
 yet. Undo (`take-back`) works while it is read. `POST
-/v1/questions/{id}/answer` does the same for its card; its own reply is
-unchanged.
+/v1/questions/{id}/answer` is the same way in: the answer goes to the
+question's card, its words are read first when they may ask something, and it
+has the place of what was typed on the card before. Its own reply and its codes
+are unchanged: `200` with the set's `id` also for words that are read first, and
+what becomes of them is on the card.
 
 ### A mission
 

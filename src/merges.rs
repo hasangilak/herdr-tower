@@ -353,6 +353,12 @@ impl Chain {
         Chain { id: id.into(), card: card.into(), space, by: by.into(), links, started_ms: now, stopped: false }
     }
 
+    /// The PR that came back to the user, and what was to be merged after it.
+    pub fn behind(&self) -> Option<(&Link, Vec<String>)> {
+        let i = self.links.iter().position(|l| matches!(l.step, Step::Back(_)))?;
+        Some((&self.links[i], self.links[i + 1..].iter().map(|l| l.key.clone()).collect()))
+    }
+
     /// Nothing more to do: all merged (or passed over), one back to the user, or stopped.
     pub fn over(&self) -> bool {
         self.stopped || self.links.iter().all(|l| l.step.done()) || self.links.iter().any(|l| matches!(l.step, Step::Back(_)))
@@ -506,11 +512,18 @@ pub trait World {
     fn merge(&self, pr: &Pr, sha: &str) -> Result<Pr, Refusal>;
     /// Brings its branch up to date on GitHub (`gh pr update-branch`).
     fn update_branch(&self, pr: &Pr) -> anyhow::Result<()>;
-    /// Hands its session the request to fix it (Err: it has none to ask):
+    /// Hands its session the request to fix `what` (Err: it has none to ask):
     /// the message's id while it waits for the session.
-    fn ask(&self, pr: &Pr, text: &str) -> anyhow::Result<Option<u64>>;
+    fn ask(&self, pr: &Pr, what: &str, text: &str) -> anyhow::Result<Option<u64>>;
+    /// A request of before the press, for something else than `what`, is being typed into its session
+    /// right now: it can't be taken back, so nothing is asked until it shows who has it.
+    fn asked_otherwise_now(&self, _pr: &Pr, _what: &str) -> bool {
+        false
+    }
     /// Whether that message was still waiting when its session ended.
     fn left_over(&self, id: u64) -> bool;
+    /// ... If another session is at `address` now, that one is never asked about `pr`: noted.
+    fn another_there(&self, pr: &Pr, address: &str, id: u64);
     /// The request `id` still waits in its session's queue, unread.
     fn waits(&self, id: u64) -> bool;
     /// It is being typed in right now: read or not shows in a moment, and it can't be taken back until then.
@@ -555,6 +568,7 @@ fn follow(link: &mut Link, pr: &Pr, w: &dyn World, now: u64) {
         }
     } else if w.left_over(id) {
         // Its session ended before it read it: taken back, and asked anew once it is there again.
+        w.another_there(pr, &link.to, id);
         take_back(link, w);
         (link.fix, link.gone_ms) = (None, Some(now));
     } else {
@@ -691,9 +705,11 @@ pub fn tick(chain: &mut Chain, w: &dyn World, now: u64) -> Tick {
             }
             Tick::Later
         }
+        // (As it is: the next look asks.)
+        Do::Fix(what) if w.asked_otherwise_now(&pr, &what) => Tick::Later,
         Do::Fix(what) => {
             let text = fix_request(&pr, &what, before);
-            let asked = match w.ask(&pr, &text) {
+            let asked = match w.ask(&pr, &what, &text) {
                 Ok(queued) => {
                     (link.to, link.queued, link.gone_ms) = (pr.session.clone(), queued, None);
                     Ok(format!("its session is {}", doing_words(&what, &pr.base)))
@@ -738,6 +754,7 @@ pub fn tick(chain: &mut Chain, w: &dyn World, now: u64) -> Tick {
             Tick::Over
         }
         Do::Merge(sha) => {
+            let was = link.step.clone();
             set(link, Step::Merging, now);
             match w.merge(&pr, &sha) {
                 Ok(after) if after.state == "merged" => {
@@ -748,6 +765,12 @@ pub fn tick(chain: &mut Chain, w: &dyn World, now: u64) -> Tick {
                 }
                 // Merged, and GitHub doesn't say so yet: the next look tells.
                 Ok(_) => Tick::Later,
+                // Stopped while GitHub was asked: it wasn't merged, and nothing more is.
+                Err(Refusal::Changed(_)) if w.stopped(&snapshot) => {
+                    set(link, was, now);
+                    chain.stopped = true;
+                    Tick::Over
+                }
                 // It changed meanwhile: whatever becomes of it now isn't this merge.
                 Err(Refusal::Changed(_) | Refusal::Blocked(_) | Refusal::NeedsOverride(_)) => {
                     set(link, Step::Waiting("it changed just now: looking again".into()), now);
@@ -792,6 +815,10 @@ mod tests {
         /// Whether it is being typed in, look by look (then: it isn't).
         typed: RefCell<VecDeque<bool>>,
         gone: RefCell<VecDeque<bool>>,
+        /// Whose address was looked at for another session, once a request was left over.
+        others: RefCell<Vec<String>>,
+        /// Whether an older request is being typed in, look by look.
+        otherwise: RefCell<VecDeque<bool>>,
         /// What a newer head commit brings, and how often that was asked.
         brings: RefCell<BTreeMap<String, Brings>>,
         weighed: std::cell::Cell<u32>,
@@ -803,6 +830,8 @@ mod tests {
         landed: BTreeMap<&'static str, &'static str>,
         /// Stopped while this PR is looked at.
         stop_at: u64,
+        /// Stopped while GitHub is asked to merge this PR: it wasn't.
+        stop_in: u64,
         looked: std::cell::Cell<u64>,
     }
 
@@ -855,7 +884,7 @@ mod tests {
             Ok(self.landed.get(pr.base.as_str()).filter(|_| !below).map(|to| to.to_string()))
         }
         fn stopped(&self, _: &Chain) -> bool {
-            self.stop_at != 0 && self.looked.get() == self.stop_at
+            self.stop_at != 0 && self.looked.get() == self.stop_at || self.stop_in != 0 && self.did.borrow().iter().any(|d| *d == format!("merge #{} stopped", self.stop_in))
         }
         fn brings(&self, _: &Chain, _: &Link, pr: &Pr) -> anyhow::Result<Brings> {
             self.weighed.set(self.weighed.get() + 1);
@@ -865,6 +894,10 @@ mod tests {
             self.brings.borrow().get(&pr.head_sha).cloned().ok_or_else(|| anyhow::anyhow!("no answer"))
         }
         fn merge(&self, pr: &Pr, sha: &str) -> Result<Pr, Refusal> {
+            if pr.number == self.stop_in {
+                self.did.borrow_mut().push(format!("merge #{} stopped", pr.number));
+                return Err(Refusal::Changed("you stopped the merging".into()));
+            }
             self.did.borrow_mut().push(format!("merge #{} at {sha}", pr.number));
             // After it, GitHub says merged.
             let merged = Pr { state: "merged".into(), merge_commit: format!("m{}", pr.number), ..pr.clone() };
@@ -878,6 +911,12 @@ mod tests {
         fn left_over(&self, id: u64) -> bool {
             // (Only the first: it is there again for the next.)
             self.unread && id == 7 && !self.did.borrow().iter().any(|d| d == "withdraw 7")
+        }
+        fn asked_otherwise_now(&self, _: &Pr, _: &str) -> bool {
+            self.otherwise.borrow_mut().pop_front().unwrap_or(false)
+        }
+        fn another_there(&self, pr: &Pr, address: &str, id: u64) {
+            self.others.borrow_mut().push(format!("#{} {address} {id}", pr.number));
         }
         fn waits(&self, _: u64) -> bool {
             let n = self.reads.get();
@@ -896,7 +935,7 @@ mod tests {
         fn ended(&self, _: &Pr) -> bool {
             self.gone.borrow_mut().pop_front().unwrap_or(false)
         }
-        fn ask(&self, pr: &Pr, text: &str) -> anyhow::Result<Option<u64>> {
+        fn ask(&self, pr: &Pr, _: &str, text: &str) -> anyhow::Result<Option<u64>> {
             let away = self.away.get().min(if self.did.borrow().is_empty() { 0 } else { u32::MAX });
             if self.no_session.contains(&pr.number) || away > 0 {
                 self.away.set(away.saturating_sub(1));
@@ -960,6 +999,21 @@ mod tests {
         assert!(end >= 4 * POLL_MS, "it waited for GitHub and for the session");
         assert_eq!(chain.links[2].fix.as_deref(), Some("behind"));
         assert!(chain.over());
+    }
+
+    /// While an older request for something else is typed into its session, nothing is asked: a look or two later it is.
+    #[test]
+    fn nothing_is_asked_while_an_older_request_goes_in() {
+        let w = Fake::default();
+        w.otherwise.borrow_mut().extend([true, true]);
+        w.script(1, vec![pr(1, "open", "conflicting", "dirty", "passing", "a1")]);
+        let mut chain = Chain::new("m1", "d1", None, "mac", &[pr(1, "open", "mergeable", "clean", "passing", "x")], 0);
+        for n in 1..=2 {
+            assert_eq!(tick(&mut chain, &w, n * POLL_MS), Tick::Later);
+            assert_eq!((w.did.borrow().len(), chain.links[0].fix.clone(), chain.links[0].gone_ms), (0, None, None), "look {n}");
+        }
+        assert_eq!(tick(&mut chain, &w, 3 * POLL_MS), Tick::Later);
+        assert_eq!((w.did.borrow().len(), chain.links[0].fix.as_deref()), (1, Some("conflicts")));
     }
 
     #[test]
@@ -1067,6 +1121,7 @@ mod tests {
         let w = Fake { queued: Some(7), unread: true, away: std::cell::Cell::new(looks as u32 - 1), ..Default::default() };
         let (did, _) = run(&w, vec![conflicts("a1"); looks + 4].into_iter().chain([clean.clone()]).collect());
         assert!(did[0] == "withdraw 7" && did[1].starts_with("ask t1 to fix #1"), "{did:?}");
+        assert_eq!(*w.others.borrow(), ["#1 t1 7"], "whether another session is there now is looked at before it is taken back");
         // Not within three minutes: back.
         let w = Fake { queued: Some(7), unread: true, away: std::cell::Cell::new(u32::MAX), ..Default::default() };
         let (did, end) = run(&w, vec![conflicts("a1")]);
@@ -1347,6 +1402,23 @@ mod tests {
             assert_eq!(did, ["merge #1 at a1", "landed #1 by mac"], "{merge_state}");
             assert!(chain.stopped && chain.over());
         }
+    }
+
+    /// Stopped while GitHub was asked right before the merge: the chain is over in that same look,
+    /// and says of that PR what it said before, not that it merges.
+    #[test]
+    fn a_stop_right_before_the_merge_ends_the_chain_there() {
+        let w = Fake { stop_in: 1, ..Default::default() };
+        w.script(1, vec![into(1, "dev", "a1")]);
+        w.script(2, vec![into(2, "dev", "b1")]);
+        let mut chain = Chain::new("m6", "d1", None, "mac", &[into(1, "dev", "a1"), into(2, "dev", "b1")], 0);
+        for l in &mut chain.links {
+            (l.seen, l.agreed) = (if l.number == 1 { "a1" } else { "b1" }.into(), true);
+        }
+        let before = chain.links[0].step.clone();
+        assert_eq!(tick(&mut chain, &w, 0), Tick::Over);
+        assert_eq!((chain.stopped, &chain.links[0].step), (true, &before));
+        assert_eq!(*w.did.borrow(), ["merge #1 stopped"]);
     }
 
     /// PR 1 as its card showed it (head `a1`, agreed there or not), and what comes after the press.

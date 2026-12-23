@@ -196,6 +196,11 @@ pub struct QuestionSet {
     /// late: what stands on it again when that answer doesn't go in.
     #[serde(skip)]
     pub seen: Option<Box<Seen>>,
+    /// The user's answer went in, and it is open again all the same (it never arrived, or they
+    /// gave another one): theirs alone. No tower answers it any more, and no restart closes it
+    /// because its session works. (Not for one they took back.)
+    #[serde(skip)]
+    pub answered_once: bool,
     /// When the session's terminal was made: the set is for that terminal
     /// (an address can come back for another one).
     #[serde(skip)]
@@ -226,6 +231,15 @@ pub fn redrawn(old: &QuestionSet, new: &QuestionSet) -> bool {
         && old.kind == new.kind
         && old.tabs.iter().map(|t| &t.title).eq(new.tabs.iter().map(|t| &t.title))
         && (old.kind == "claude-ask" || old.detail.trim() == new.detail.trim())
+}
+
+/// `new` is `old`'s dialog read again and asks nothing else: what could be
+/// read of a question both times is the same. (`redrawn` goes by the tabs'
+/// titles, and the session's next dialog can have the same ones.)
+pub fn same_dialog(old: &QuestionSet, new: &QuestionSet) -> bool {
+    let unread = |a: &Tab, b: &Tab| a.question.trim().is_empty() || b.question.trim().is_empty();
+    let no_options = |a: &Tab, b: &Tab| (a.options.is_empty() || b.options.is_empty()) && same_question(&a.question, &b.question);
+    redrawn(old, new) && (old.kind != "claude-ask" || old.tabs.iter().zip(&new.tabs).all(|(a, b)| unread(a, b) || no_options(a, b) || same_tab(a, b)))
 }
 
 /// Answers given to `old` are good for `new`: it is the same dialog and every
@@ -503,6 +517,11 @@ fn own_side(screen: &str) -> std::borrow::Cow<'_, str> {
     rows.iter().zip(edge).map(|(l, e)| e.map_or(*l, |e| l[..e].trim_end())).collect::<Vec<_>>().join("\n").into()
 }
 
+/// A side column (a mod's panel) stands beside the chat on `screen`.
+pub fn has_side(screen: &str) -> bool {
+    matches!(own_side(screen), std::borrow::Cow::Owned(_))
+}
+
 /// What dialog the screen shows, if any it knows.
 pub fn parse_screen(screen: &str) -> Option<Screen> {
     let screen = own_side(screen);
@@ -708,6 +727,14 @@ pub fn transcript_of(pid: u32) -> Option<String> {
     let start = bytes.len().saturating_sub(2 * 1024 * 1024);
     let tail = String::from_utf8_lossy(&bytes[start..]).into_owned();
     Some(tail.split_once('\n').map(|(_, rest)| rest.to_string()).filter(|_| start > 0).unwrap_or(tail))
+}
+
+/// What the `claude` running as `pid` writes down of its session
+/// (`sessions/<pid>.json` in its config folder): `sessionId`, `name`,
+/// `version`, `status`.
+pub fn session_file_of(pid: u32) -> Option<Value> {
+    let roots = config_dir_of(pid).into_iter().chain([dirs::home_dir()?.join(".claude")]);
+    roots.filter_map(|r| std::fs::read_to_string(r.join("sessions").join(format!("{pid}.json"))).ok()).find_map(|t| serde_json::from_str(&t).ok())
 }
 
 /// A process's command and its environment, as `ps` shows them.
@@ -1218,6 +1245,10 @@ pub trait Term {
     fn paste(&mut self, text: &str) -> Result<()>;
     /// Time for the dialog to redraw.
     fn settle(&mut self) {}
+    /// Waits until a key goes in at once (`hc::free`): what was on the screen before is looked at anew.
+    fn free(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// The real terminal, through `hc`.
@@ -1256,6 +1287,9 @@ impl Term for Hc {
     }
     fn settle(&mut self) {
         std::thread::sleep(Duration::from_millis(350));
+    }
+    fn free(&mut self) -> Result<()> {
+        crate::hc::free(&self.address)
     }
 }
 
@@ -1463,6 +1497,12 @@ pub fn drive(term: &mut dyn Term, set: &QuestionSet, answers: &[Answer], submit:
         picks.push((a.tab, pick_of(a, tab).map_err(|e| bad(e.to_string()))?));
     }
     picks.sort_by_key(|(t, _)| *t);
+    // A prompt shows: the keys are for the one that does once they go in at once. (Not at Codex's: `takes_f12`. Its
+    // screen says so, not the set's kind: "Do you want to …?" is one kind for both.)
+    let shown = term.read();
+    if parse_screen(&shown).is_some() && crate::hc::takes_f12(&shown) {
+        term.free().map_err(|e| Stopped { step: "the prompt".into(), message: format!("{e:#}; nothing pressed") })?;
+    }
     if set.kind != "claude-ask" {
         // A menu: one choice, Enter confirms.
         let Some((_, p)) = picks.first() else { return Err(bad("no answer".into())) };
@@ -1588,11 +1628,33 @@ pub fn brain_note(set: &QuestionSet) -> String {
 
 // ---- questions asked in plain text, at the end of a turn ----
 
+/// A transcript row that is no part of the conversation: a command of a
+/// restart on an update (`/effort`, `/restart`) with what it printed, or the
+/// "No response requested." Claude Code writes for a conversation it resumed.
+/// It starts no turn, and says nothing. (Any other command may be a prompt, a
+/// skill or a `/goal`: those start a turn.)
+pub fn own_command(row: &Value) -> bool {
+    let c = &row["message"]["content"];
+    let text = || c.as_str().or_else(|| c.as_array()?.iter().find_map(|b| b["text"].as_str())).unwrap_or("").trim_start().to_string();
+    match row["type"].as_str() {
+        Some("user") => {
+            let t = text();
+            let name = t.strip_prefix("<command-name>/").and_then(|t| t.split('<').next());
+            t.starts_with("<local-command-") || (row["rowSource"] == "local" && matches!(name, Some("effort" | "restart" | "update")))
+        }
+        Some("assistant") => row["message"]["model"] == "<synthetic>" && text().trim_end() == "No response requested.",
+        _ => false,
+    }
+}
+
 /// The last thing the assistant wrote in a Claude Code transcript (JSONL).
 pub fn last_assistant_text(jsonl: &str) -> Option<String> {
     let mut last: Option<String> = None;
     for line in jsonl.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if own_command(&v) {
+            continue;
+        }
         match v["type"].as_str() {
             Some("assistant") => {
                 for b in v["message"]["content"].as_array().into_iter().flatten() {
@@ -1615,6 +1677,28 @@ pub fn last_assistant_text(jsonl: &str) -> Option<String> {
     last
 }
 
+/// What the user did at Claude Code's prompt without a turn of its own
+/// (`/model`, a `!` command), as its transcript has it.
+const AT_ITS_PROMPT: [&str; 3] = ["<local-command", "<command-", "<bash-"];
+
+/// The words of a transcript's user entry.
+fn user_words(v: &Value) -> &str {
+    let c = &v["message"]["content"];
+    c.as_str().or_else(|| c.as_array().into_iter().flatten().find_map(|b| b["text"].as_str())).unwrap_or("").trim_start()
+}
+
+/// The last thing the assistant wrote, also with something done at its
+/// prompt since, if its end is on the `screen`: then the rest of it is what
+/// is above that. (Letters and digits only: the screen shows it set and wrapped.)
+pub fn text_shown(jsonl: &str, screen: &str) -> Option<String> {
+    let at_prompt = |l: &&str| serde_json::from_str::<Value>(l).is_ok_and(|v| v["type"] == "user" && AT_ITS_PROMPT.iter().any(|t| user_words(&v).starts_with(t)));
+    let text = last_assistant_text(&jsonl.lines().filter(|l| !at_prompt(l)).collect::<Vec<_>>().join("\n"))?;
+    let letters = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<Vec<char>>();
+    let all = letters(&text);
+    let end: String = all[all.len().checked_sub(40)?..].iter().collect();
+    letters(screen).into_iter().collect::<String>().contains(&end).then_some(text)
+}
+
 /// Whether the user stopped this turn themselves (Esc): Claude Code writes
 /// "[Request interrupted by user]" as the turn's last entry, and only what
 /// they typed at its prompt since (`/model`, a `!` command) after it.
@@ -1628,11 +1712,10 @@ pub fn stopped_by_user(jsonl: &str) -> bool {
         match v["type"].as_str() {
             Some("assistant") => stopped = false,
             Some("user") => {
-                let c = &v["message"]["content"];
-                let text = c.as_str().or_else(|| c.as_array().into_iter().flatten().find_map(|b| b["text"].as_str())).unwrap_or("").trim_start();
+                let text = user_words(&v);
                 if text.starts_with("[Request interrupted by user") {
                     stopped = true;
-                } else if !["<local-command", "<command-", "<bash-"].iter().any(|t| text.starts_with(t)) {
+                } else if !AT_ITS_PROMPT.iter().any(|t| text.starts_with(t)) {
                     stopped = false;
                 }
             }
@@ -1649,15 +1732,25 @@ fn says_stopped(line: &str) -> bool {
     l.starts_with("interrupted") && l.contains("what should claude do instead")
 }
 
+/// Where the input box begins on a screen: the last rule, or Codex's prompt line.
+fn input_at(lines: &[&str]) -> usize {
+    lines.iter().rposition(|l| is_rule(l) || l.trim_start().starts_with("› ")).unwrap_or(lines.len())
+}
+
+/// Whether the turn a screen ends with was stopped by the user.
+pub fn stopped_on_screen(screen: &str) -> bool {
+    let lines: Vec<&str> = screen.lines().map(|l| l.trim_end()).collect();
+    // Right above the box: only the prompt (empty), rules and empty lines between.
+    lines[..input_at(&lines)].iter().rev().find(|l| !matches!(l.trim(), "" | "❯") && !is_rule(l)).is_some_and(|l| says_stopped(l))
+}
+
 /// The last message on a Claude Code or Codex screen, without the
 /// interface around it (the prompt box, the status lines, tool calls).
 /// None on a turn the user stopped.
 pub fn message_from_screen(screen: &str) -> Option<String> {
     let lines: Vec<&str> = screen.lines().map(|l| l.trim_end()).collect();
-    // Where the input box begins: the last rule, or Codex's prompt line.
-    let end = lines.iter().rposition(|l| is_rule(l) || l.trim_start().starts_with("› ")).unwrap_or(lines.len());
-    // Right above it: only the prompt (empty), rules and empty lines between.
-    if lines[..end].iter().rev().find(|l| !matches!(l.trim(), "" | "❯") && !is_rule(l)).is_some_and(|l| says_stopped(l)) {
+    let end = input_at(&lines);
+    if stopped_on_screen(screen) {
         return None;
     }
     // The last message bullet above it (Claude ⏺, Codex •), skipping tool calls.
@@ -1675,6 +1768,20 @@ pub fn message_from_screen(screen: &str) -> Option<String> {
         .collect();
     let t = text.join("\n").trim().to_string();
     (!t.is_empty()).then_some(t)
+}
+
+/// The end of a message that is longer than the screen: a turn ended there
+/// ("✻ Worked for 2m 3s"), and nothing above that begins on this screen.
+pub fn end_of_message(screen: &str) -> Option<String> {
+    let lines: Vec<&str> = screen.lines().map(|l| l.trim_end()).collect();
+    let box_at = lines.iter().rposition(|l| is_rule(l))?;
+    let done = lines[..box_at].iter().rposition(|l| !matches!(l.trim(), "" | "❯") && !is_rule(l))?;
+    let above = &lines[..done];
+    if !lines[done].starts_with('✻') || above.iter().any(|l| l.trim_start().starts_with(['⏺', '•', '⎿', '✻', '❯', '›'])) {
+        return None;
+    }
+    let text = above.iter().map(|l| l.trim()).collect::<Vec<_>>().join("\n").trim().to_string();
+    (!text.is_empty()).then_some(text)
 }
 
 /// What the user chose in a dialog they answered in the session's own
@@ -2201,12 +2308,13 @@ const OUTRIGHT: [&str; 14] = [
 ];
 
 /// `sentence` in lower case, without what it says is not asked of the user:
-/// "Nothing is waiting for you here", "you don't need to merge it", "it was
+/// "Nothing is waiting for you here", "you don't need to merge it", "nothing
+/// that you have to check", "it was
 /// waiting for your yes", "it isn't waiting for you", and a quoted "Waiting
 /// for you:". Only that part goes, so "Nothing has changed: it still needs
 /// your merge" and "You don't need to merge it, but I need your yes" ask as
 /// before. In doubt it stays: a card too many costs a look, one too few a wait.
-fn without_what_is_not_asked(sentence: &str) -> String {
+fn without_what_is_not_asked(sentence: &str, needless_too: bool) -> String {
     let mut s = format!(" {} ", sentence.to_lowercase().replace(['\u{2019}', '\u{2018}'], "'").split_whitespace().collect::<Vec<_>>().join(" "));
     let asks_outright = |t: &str| OUTRIGHT.iter().any(|o| t.contains(o));
     // In quotes: what a card or another session says.
@@ -2259,14 +2367,19 @@ fn without_what_is_not_asked(sentence: &str) -> String {
             at.is_some_and(|i| !after[..i].contains(" to "))
         });
         let spared = [" you don't need ", " you don't have to ", " you needn't ", " you do not need ", " you do not have to "].iter().any(|n| p.contains(n));
-        !(none || (spared && !p.contains(" if ")))
+        // "Nothing else that you have to check", "nothing you must sign".
+        let needless = needless_too && p.split_once(" nothing ").is_some_and(|(_, after)| {
+            let mut w = after.split(' ').skip_while(|w| ["else", "more", "left", "that"].contains(w));
+            w.next() == Some("you") && matches!((w.next(), w.next()), (Some("must"), _) | (Some("need" | "have"), Some("to")))
+        });
+        !(none || ((spared || needless) && !p.contains(" if ")))
     });
     format!(" {} ", parts.concat().trim())
 }
 
 /// One sentence hands something to the user.
 pub(crate) fn asks_the_user(sentence: &str) -> bool {
-    hands_over(&without_what_is_not_asked(sentence))
+    hands_over(&without_what_is_not_asked(sentence, true))
 }
 
 /// The words of `sentence`, taken as they stand, hand something to the user
@@ -2306,7 +2419,9 @@ pub(crate) fn hands_over(sentence: &str) -> bool {
 /// The same, or it has the session merge once the user did or said something:
 /// it may wait for that.
 fn may_hand_over(sentence: &str) -> bool {
-    hands_over(sentence) || crate::decisions::merges_after_them(sentence)
+    // (As it stands, or without all but "nothing you have to …": beside that an older "no need" would keep the whole
+    // sentence from being read, also what it leaves open: "…, and nothing you have to test but the merge of #12".)
+    hands_over(sentence) || hands_over(&without_what_is_not_asked(sentence, false)) || crate::decisions::merges_after_them(sentence)
 }
 
 /// A text set for a turn that waits on the user (`waits_for_user`): its
@@ -4532,10 +4647,19 @@ const WITH_WORDS: &str = "tell claude what to change";
 /// What a prompt's option says, without the key behind it ("(y)", "(esc)")
 /// and without what a panel beside the prompt shows on its line.
 fn option_words(o: &Opt) -> String {
+    norm(without_key(&o.label))
+}
+
+fn without_key(label: &str) -> &str {
     let is_key = |k: &str| k.chars().count() == 1 || ["esc", "tab", "enter"].contains(&k) || k.contains('+') && !k.contains(' ');
-    let l = o.label.split('│').next().unwrap_or("").trim();
+    let l = label.split('│').next().unwrap_or("").trim();
     let key = l.strip_suffix(')').and_then(|l| l.rsplit_once('(')).filter(|(_, k)| is_key(k));
-    norm(key.map_or(l, |(l, _)| l))
+    key.map_or(l, |(l, _)| l.trim_end())
+}
+
+/// What `label`, a button's or an option's of `tab`, says: a prompt's without the key behind it.
+pub fn says_there<'a>(set: &QuestionSet, tab: &Tab, label: &'a str) -> &'a str {
+    if asks_leave(set, tab) { without_key(label) } else { label.trim() }
 }
 
 /// A plain one-time yes of a prompt: "Yes", "Yes, proceed (y)", "Yes, manually approve edits".
@@ -4544,7 +4668,7 @@ pub(crate) fn plain_yes(o: &Opt) -> bool {
 }
 
 /// A plain no: "No", "No, keep planning", "No, and tell Codex what to do differently".
-fn plain_no(o: &Opt) -> bool {
+pub(crate) fn plain_no(o: &Opt) -> bool {
     PLAIN_NO.contains(&option_words(o).as_str()) && !widens(o)
 }
 
@@ -4834,9 +4958,32 @@ pub fn picked_line(set: &QuestionSet) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use unicode_width::UnicodeWidthStr;
+
+    /// The same dialog, or the session's next one with the same titles: by what could be read of both.
+    #[test]
+    fn a_dialog_read_again_asks_the_same() {
+        let tab = |q: &str, options: &[&str]| Tab { title: "Shed".into(), question: q.into(), options: options.iter().map(|o| Opt { label: o.to_string(), ..Default::default() }).collect(), ..Default::default() };
+        let set = |kind: &str, tabs: &[Tab]| QuestionSet { session: "t5".into(), kind: kind.into(), detail: "touch boats.txt".into(), tabs: tabs.to_vec(), ..Default::default() };
+        let whole = tab("Which boat?", &["The red one", "The blue one"]);
+        for (kind, other, same) in [
+            ("claude-ask", whole.clone(), true),
+            ("claude-ask", tab("", &[]), true),
+            ("claude-ask", tab("Which boat?", &[]), true),
+            ("claude-ask", tab("Which oars?", &[]), false),
+            ("claude-ask", tab("Which oars?", &["The red one", "The blue one"]), false),
+            ("claude-ask", tab("Which boat?", &["The red one", "None"]), false),
+            // (A menu is about the one thing it shows, whatever its question reads like.)
+            ("claude-permission", tab("Make the file?", &["Yes", "No"]), true),
+        ] {
+            let (a, b) = (set(kind, &[whole.clone(), whole.clone()]), set(kind, &[whole.clone(), other.clone()]));
+            assert_eq!((same_dialog(&a, &b), same_dialog(&b, &a)), (same, same), "{kind} {other:?}");
+        }
+        let there = QuestionSet { session: "t6".into(), ..set("claude-ask", std::slice::from_ref(&whole)) };
+        assert!(!same_dialog(&set("claude-ask", std::slice::from_ref(&whole)), &there), "another session's");
+    }
 
     /// A turn end that asks the user outright is theirs, never "asks nothing"
     /// (the eight of 14 Nov's audit, and the Android session's "Want me to do both?").
@@ -6014,6 +6161,49 @@ mod tests {
         }
     }
 
+    /// What Claude Code writes when the tower restarts a session on an update
+    /// (`crate::restart`): `/effort status`, `/restart`, and the answer to
+    /// nothing a resumed conversation gets. Nobody asked anything.
+    pub(crate) fn rows_of_a_restart() -> Vec<String> {
+        let typed = |t: &str| json!({"type": "user", "rowSource": "local", "message": {"role": "user", "content": t}}).to_string();
+        let caveat = json!({"type": "user", "isMeta": true, "rowSource": "harness", "message": {"role": "user", "content": "<local-command-caveat>The command below was run directly.</local-command-caveat>"}}).to_string();
+        let name = |c: &str, args: &str| format!("<command-name>/{c}</command-name>\n            <command-message>{c}</command-message>\n            <command-args>{args}</command-args>");
+        let system = |t: &str| json!({"type": "system", "subtype": "local_command", "content": t}).to_string();
+        vec![
+            caveat.clone(),
+            typed(&name("effort", "status")),
+            typed("<local-command-stdout>Current effort level: high (Thorough) · Ultracode on</local-command-stdout>"),
+            system(&name("restart", "")),
+            system("<local-command-stdout>Successfully updated from 9.0.1 to version 9.0.2</local-command-stdout>"),
+            json!({"type": "assistant", "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "No response requested."}]}}).to_string(),
+            caveat,
+            typed(&name("effort", "ultracode")),
+            typed("<local-command-stdout>Ultracode on (this session only): dynamic workflows on every task. Effort stays high.</local-command-stdout>"),
+        ]
+    }
+
+    /// `/goal …` typed at the prompt, whose turn begins with it.
+    pub(crate) fn rows_of_a_goal() -> Vec<String> {
+        let typed = |t: &str| json!({"type": "user", "rowSource": "local", "timestamp": "2026-01-05T10:05:00.000Z", "message": {"role": "user", "content": t}}).to_string();
+        vec![
+            typed("<command-name>/goal</command-name>\n            <command-message>goal</command-message>\n            <command-args>all tests pass</command-args>"),
+            typed("<local-command-stdout>Goal set: all tests pass</local-command-stdout>"),
+        ]
+    }
+
+    #[test]
+    fn a_restart_on_an_update_is_no_turn_and_says_nothing() {
+        let said = json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Done. Shall I push it?"}]}}).to_string();
+        let mut rows = vec![json!({"type": "user", "message": {"content": "fix it"}}).to_string(), said];
+        rows.extend(rows_of_a_restart());
+        assert_eq!(last_assistant_text(&rows.join("\n")).as_deref(), Some("Done. Shall I push it?"));
+        // One that begins a turn is written the same way, and does.
+        assert_eq!(last_assistant_text(&[rows.clone(), rows_of_a_goal()].concat().join("\n")), None);
+        // A command that is a prompt (a skill) still starts a turn.
+        rows.push(json!({"type": "user", "message": {"content": "<command-message>commit</command-message>\n<command-name>/commit</command-name>"}}).to_string());
+        assert_eq!(last_assistant_text(&rows.join("\n")), None);
+    }
+
     #[test]
     fn a_turn_the_user_stopped_is_known_from_its_transcript() {
         let user = |t: &str| json!({"type": "user", "message": {"content": [{"type": "text", "text": t}]}}).to_string();
@@ -6030,6 +6220,25 @@ mod tests {
         assert!(!t(&[typed("go"), user(esc), typed("continue"), said("Done. Shall I push it?")]));
         assert!(!t(&[typed("go"), said("Shall I push it?")]));
         assert!(!t(&[]));
+    }
+
+    /// The end of a long message is on the screen: the transcript has all of it, also with a `/model` after
+    /// it. Not of one whose end isn't there, nor of an earlier turn's.
+    #[test]
+    fn a_text_is_told_by_its_end_on_the_screen() {
+        let wrote = |t: &str| json!({"type": "assistant", "message": {"content": [{"type": "text", "text": t}]}}).to_string();
+        let user = |t: &str| json!({"type": "user", "message": {"content": t}}).to_string();
+        let long = "The list:\n\n- **Row 1** is sorted.\n- `Row 2` is sorted.\n\nWhich colour does the fence get, **blue** or green?";
+        let screen = "  - Row 2 is sorted.\n\n  Which colour does the fence\n  get, blue or green?\n\n✻ Worked for 2m 3s\n";
+        let t = |lines: &[String], screen: &str| text_shown(&lines.join("\n"), screen);
+        let model = user("<command-name>/model</command-name>");
+        assert_eq!(t(&[user("Sort."), wrote(long)], screen).as_deref(), Some(long));
+        assert_eq!(t(&[user("Sort."), wrote(long), model.clone(), user("<local-command-stdout>Set</local-command-stdout>")], screen).as_deref(), Some(long));
+        assert_eq!(last_assistant_text(&[wrote(long), model].join("\n")), None, "why it is asked for this way");
+        assert_eq!(t(&[user("Sort."), wrote("I sort the rows now, one after the other, and tell you when they are done.")], screen), None, "its last words aren't in yet");
+        assert_eq!(t(&[wrote(long), user("Blue."), wrote("Done.")], screen), None);
+        assert_eq!(t(&[wrote(long), user("Blue.")], screen), None, "a turn that said nothing");
+        assert_eq!(t(&[], screen), None);
     }
 
     #[test]
@@ -6978,6 +7187,9 @@ mod tests {
             "The menu session was waiting for your word to print the labels, so I told it that they are printed.",
             "Its review isn't over, so it isn't waiting for you yet.",
             "The nightly isn't what I'm waiting for any more: the switch stays off until the tower writes that the user confirmed it.",
+            "Until the reviewer of the boat list is back, I've nothing left to sort, and nothing you need to check either.",
+            "There's nothing else that you have to check: the reviewer has the boat list.",
+            "Nothing you must decide today, as the review comes first.",
             "I'll also move the \"Waiting for you:\" line into the new row, so it isn't lost.",
             "I'll also move the \u{201c}Waiting for you:\u{201d} line into the new row, so it isn't lost.",
         ] {
@@ -7006,8 +7218,16 @@ mod tests {
             "The card says \"Waiting for you:\", and please check that it does on your phone.",
             "Please confirm \"Delete the test orders\".",
             "None of the labels is printed yet, and that needs your OK.",
+            "There's nothing you need to test for PR #12, but the price list needs your yes.",
+            "Nothing you have to install, and please check the price list on your phone.",
+            "With nothing left to sort you need to check the price list.",
+            "Nothing there must change before you approve the price list.",
         ] {
             assert!(waits_for_user(m).is_some(), "{m}");
+        }
+        // Whether something is left, no rule of words tells: the tower reads it.
+        for m in ["You do not need to deploy, and there is nothing you have to test but the merge of PR #12.", "There's nothing for you in the queue and nothing you need to check but the price list.", "Nothing you have to test but the merge of PR #12.", "There's nothing you need to test for PR #12, but PR #14 waits for your merge."] {
+            assert!(waits_for_user(m).is_none() && in_doubt(&turn_question("t1", "web", m, "").unwrap()), "{m}");
         }
     }
 
@@ -7732,6 +7952,87 @@ mod countdown {
         fn paste(&mut self, _: &str) -> Result<()> {
             bail!("nothing to paste")
         }
+    }
+
+    /// A key had to wait, and by the time it would go in that prompt had run out: what shows then is looked at,
+    /// and nothing goes into another prompt, nor where it can't be told that the terminal is free, nor where none shows.
+    #[test]
+    fn a_key_that_had_to_wait_is_for_what_shows_then() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Then {
+            Same,
+            Another,
+            NotFree,
+            NoPrompt,
+        }
+        struct Waits(Ticking, Then, bool);
+        impl Term for Waits {
+            fn read(&mut self) -> String {
+                match self.1 {
+                    Then::Another if self.2 => screen(119).replace("count.js", "other.js"),
+                    Then::NoPrompt => "$ ".into(),
+                    _ => self.0.read(),
+                }
+            }
+            fn keys(&mut self, keys: &[&str]) -> Result<()> {
+                assert!(self.2, "{keys:?} before the terminal was free");
+                self.0.keys(keys)
+            }
+            fn paste(&mut self, _: &str) -> Result<()> {
+                bail!("nothing to paste")
+            }
+            fn free(&mut self) -> Result<()> {
+                self.2 = true;
+                if self.1 == Then::NotFree { bail!("hc keys took longer than 60s") } else { Ok(()) }
+            }
+        }
+        let set = set_at(120);
+        let isnt_this = "the prompt on screen isn't this one; nothing pressed";
+        for (then, said, pressed, waited) in [
+            (Then::Same, None, vec!["1"], true),
+            (Then::Another, Some(isnt_this), vec![], true),
+            (Then::NotFree, Some("hc keys took longer than 60s; nothing pressed"), vec![], true),
+            (Then::NoPrompt, Some(isnt_this), vec![], false),
+        ] {
+            let mut term = Waits(Ticking { secs: 119, gone: false, keys: vec![] }, then, false);
+            let end = drive(&mut term, &set, &[Answer { tab: 0, choice: json!(0), attachments: vec![] }], true).err().map(|e| e.message);
+            assert_eq!((end.as_deref(), term.0.keys, term.2), (said, pressed.into_iter().map(String::from).collect(), waited));
+        }
+        // At Codex's prompts that key isn't pressed, nobody tried it there: its cursor tells them. They are answered
+        // all the same, also one that is put as Claude Code puts its own.
+        for (cursor, tried) in [("❯", 1), ("›", 0)] {
+            struct Counts(Ticking, u32, &'static str);
+            impl Term for Counts {
+                fn read(&mut self) -> String {
+                    self.0.read().replace('❯', self.2)
+                }
+                fn keys(&mut self, keys: &[&str]) -> Result<()> {
+                    self.0.keys(keys)
+                }
+                fn paste(&mut self, _: &str) -> Result<()> {
+                    bail!("nothing to paste")
+                }
+                fn free(&mut self) -> Result<()> {
+                    self.1 += 1;
+                    Ok(())
+                }
+            }
+            let mut term = Counts(Ticking { secs: 119, gone: false, keys: vec![] }, 0, cursor);
+            let codex = tried == 0;
+            let set = build("t1p9", "app", codex, &parse_screen(&screen(120).replace('❯', cursor)).unwrap(), None, "", "");
+            assert_eq!(set.kind, "claude-permission", "one kind for both");
+            drive(&mut term, &set, &[Answer { tab: 0, choice: json!(0), attachments: vec![] }], true).expect(cursor);
+            assert_eq!((term.1, term.0.keys), (tried, vec!["1".to_string()]), "{cursor}");
+        }
+        // Every prompt on file is told apart so.
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/questions");
+        let mut told = (0, 0);
+        for f in std::fs::read_dir(dir).unwrap().flatten().filter(|f| f.path().extension().is_some_and(|e| e == "txt")) {
+            let (name, text) = (f.file_name().to_string_lossy().into_owned(), std::fs::read_to_string(f.path()).unwrap());
+            assert_eq!(crate::hc::takes_f12(&text), name.starts_with("claude-"), "{name}");
+            if name.starts_with("claude-") { told.0 += 1 } else { told.1 += 1 }
+        }
+        assert!(told.0 > 20 && told.1 > 0, "{told:?}");
     }
 
     #[test]

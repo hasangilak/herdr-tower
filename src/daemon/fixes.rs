@@ -65,6 +65,10 @@ pub trait Hands: Send + Sync {
     fn left_over(&self, _id: u64) -> bool {
         false
     }
+    /// ... and another session is at its address now.
+    fn another_there(&self, _id: u64) -> bool {
+        false
+    }
     /// Takes the queued notice `id` back. False: it couldn't, its session is reading it.
     fn withdraw(&self, id: u64) -> bool;
     /// The cards the session itself has open with the user: neither on hold, nor a merge's.
@@ -138,6 +142,7 @@ pub fn tick(prs: &Prs, hands: &dyn Hands, begun: u64) {
         }
         let queued = pr.fix.as_ref().and_then(|f| f.queued);
         let chain = hands.in_chain(&k);
+        let left = if chain { None } else { left_alone(prs, hands, &mut pr, now) };
         let mut act = fixes::step(&pr, now, queued.is_some());
         if let Some(id) = queued.filter(|_| !chain && matches!(act, Act::Nothing | Act::Follow)) {
             if hands.left_over(id) {
@@ -152,13 +157,13 @@ pub fn tick(prs: &Prs, hands: &dyn Hands, begun: u64) {
             }
         }
         // (What a chain merges is the chain's. What is fixed or asked anew has its own end.)
-        let orphan = if chain || !matches!(act, Act::Nothing | Act::Follow) { None } else { orphaned(prs, hands, &mut pr, now) };
+        let orphan = if left.is_some() || chain || !matches!(act, Act::Nothing | Act::Follow) { left } else { orphaned(prs, hands, &mut pr, now) };
         let alone = orphan.is_some();
         if let Some(why) = orphan {
             act = Act::Back(why);
         }
         // An earlier run of the tower ended while it asked about it, or nobody was there: still to be done.
-        let undone = pr.fix.as_ref().is_some_and(|f| f.asking.is_some() || f.unasked());
+        let undone = pr.fix.as_ref().is_some_and(|f| f.asking.is_some() || f.unasked() && (pr.waiting || !f.looked_for()));
         // Only those handed to the user (another is still its session's work), and none a chain
         // merges: of the others, only a notice no longer true is taken back.
         let skip = !undone && !pr.waiting || chain;
@@ -232,9 +237,29 @@ fn never_read(prs: &Prs, hands: &dyn Hands, pr: &Pr, id: u64, now: u64) {
     let k = pr.key();
     let Some(f) = &pr.fix else { return };
     let next = if f.back.is_none() { Fix::nobody(pr, &f.what, f.tries, now, now) } else { Fix { queued: None, back: f.back.clone().map(|b| if b == BUSY { NOBODY.into() } else { b }), ..f.clone() } };
-    if prs.swap_fix(&k, &pr.fix, Some(next)) {
-        eprintln!("[fixes] {k}: {} ended before it read notice #{id}, taken back", f.to);
+    let another = hands.another_there(id);
+    if prs.swap(&k, |p| p.fix == pr.fix, |p| {
+        p.fix = Some(next);
+        if another {
+            stranger(p, &f.to);
+        }
+    }) {
+        eprintln!("[fixes] {k}: {} ended before it read notice #{id}, taken back{}", f.to, if another { "; another session is there now, and isn't asked" } else { "" });
         hands.withdraw(id);
+    }
+}
+
+/// The session at `address` isn't the one that was asked about `p` there.
+fn stranger(p: &mut Pr, address: &str) {
+    if !p.strangers.iter().any(|a| a == address) {
+        p.strangers.push(address.into());
+    }
+}
+
+/// The same for the request a chain had asked `address` about `key` with.
+pub(super) fn asked_there(prs: &Prs, key: &str, address: &str) {
+    if prs.swap(key, |p| !p.strangers.iter().any(|a| a == address), |p| stranger(p, address)) {
+        eprintln!("[merges] {key}: another session is at {address} now, and isn't asked");
     }
 }
 
@@ -292,12 +317,42 @@ fn orphaned(prs: &Prs, hands: &dyn Hands, pr: &mut Pr, now: u64) -> Option<Strin
     gone_ms.is_some_and(|t| now.saturating_sub(t) >= GRACE_MS).then(|| ENDED.into())
 }
 
-/// `pr` is the user's now: `why`, on its merge card. False: its fix changed meanwhile.
+/// Whether nobody has `pr` that its session never handed to the user, and why
+/// it is theirs: it is in conflict (or behind), and that session ended. Nobody
+/// is asked, neither now nor when it is there again: then it has it as before.
+/// It may go on in another terminal, as in `orphaned`: only once it has been
+/// gone for `GRACE_MS`. One that is being fixed has its own end.
+fn left_alone(prs: &Prs, hands: &dyn Hands, pr: &mut Pr, now: u64) -> Option<String> {
+    let nobodys = pr.fix.as_ref().is_none_or(|f| f.looked_for() || f.back.is_some() && f.queued.is_none());
+    if pr.waiting || !nobodys || pr.session.is_empty() {
+        return None;
+    }
+    let what = fixes::trouble(pr).filter(|t| *t != CHECKS)?;
+    let gone = hands.ended(&pr.session) || pr.strangers.contains(&pr.session);
+    let next = match pr.fix.clone() {
+        None => gone.then(|| Fix::nobody(pr, what, 0, now, now)),
+        Some(f) if !gone && f.looked_for() => None,
+        Some(f) => Some(Fix { gone_ms: gone.then(|| f.gone_ms.unwrap_or(now)), ..f }),
+    };
+    if next != pr.fix {
+        if !prs.swap_fix(&pr.key(), &pr.fix, next.clone()) {
+            return None;
+        }
+        pr.fix = next;
+    }
+    let f = pr.fix.as_ref()?;
+    // (What was said of it before stays: that its session can't, say.)
+    (now.saturating_sub(f.gone_ms?) >= GRACE_MS).then(|| f.back.clone().unwrap_or(NOBODY.into()))
+}
+
+/// `pr` is the user's now: `why`, on its merge card. (Also when its session never handed it
+/// to them: a card is all that says so.) False: its fix changed meanwhile.
 fn give_back(prs: &Prs, pr: &Pr, why: String) -> bool {
     let k = pr.key();
     eprintln!("[fixes] {k} is the user's: {why}");
     let f = pr.fix.clone().unwrap_or_else(|| Fix { what: fixes::trouble(pr).unwrap_or(CHECKS).into(), head_asked: pr.head_sha.clone(), ..Default::default() });
-    prs.swap_fix(&k, &pr.fix, Some(Fix { back: Some(why), queued: None, gone_ms: None, beside: None, ..f }))
+    let back = Fix { back: Some(why), queued: None, gone_ms: None, beside: None, ..f };
+    prs.swap(&k, |p| p.fix == pr.fix, |p| (p.fix, p.waiting) = (Some(back), true))
 }
 
 /// `ask`, with the PR claimed first (`Fix::claim`), so nobody else asks
@@ -310,7 +365,7 @@ fn claim_and_ask(prs: &Prs, was: &Option<Fix>, pr: &Pr, what: &str, tries: u32, 
     let k = pr.key();
     let checks = what == CHECKS;
     // The logs first: it can take a while, and what it is asked about has to be true when it is.
-    let quotes: Vec<(Run, Option<String>)> = pr.failed.iter().filter(|_| checks).flat_map(|f| f.runs.iter().flatten()).filter(|r| r.came == failed::Came::Failed).map(|r| (r.clone(), hands.lines(&pr.repo, r))).collect();
+    let quotes: Vec<(Run, Option<String>)> = failed::to_repair(pr).filter(|_| checks).map(|r| (r.clone(), hands.lines(&pr.repo, r))).collect();
     let claim = Fix::claim(pr, what, tries, now);
     let still = |p: &Pr| p.fix == *was && (!checks || p.head_sha == pr.head_sha && failed::real(p));
     let claimed = prs.swap(&k, still, |p| {
@@ -330,7 +385,9 @@ fn claim_and_ask(prs: &Prs, was: &Option<Fix>, pr: &Pr, what: &str, tries: u32, 
     // (A bug on the way must not leave it claimed by nobody.)
     let fix = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask(pr, what, tries, &quotes, hands, now, pressed)))
         .unwrap_or_else(|_| Fix { asking: None, back: Some("the tower broke off while it asked for a fix".into()), ..claim.clone() });
-    if !prs.swap_fix(&k, &Some(claim), Some(fix.clone())) {
+    // (By itself, and nobody was there to ask: the user's, as in `give_back`. One who pressed is told at once.)
+    let theirs = !pressed && fix.back.is_some();
+    if !prs.swap(&k, |p| p.fix.as_ref() == Some(&claim), |p| (p.fix, p.waiting) = (Some(fix.clone()), p.waiting || theirs)) {
         eprintln!("[fixes] {k}: its fix changed while {} was asked: left as it is", if fix.to.is_empty() { "somebody" } else { &fix.to });
     }
     Some(fix)
@@ -343,7 +400,8 @@ fn space_of(pr: &Pr) -> &str {
 /// Who is there to fix `pr`. By itself: the one that has it
 /// already, else its own session; None: nobody is asked. When the user
 /// `pressed`: its own, else one that is free (`Hands::idle`); None: one is
-/// started. Never the one that was too busy to read the notice (`Fix::busy`).
+/// started. Never the one that was too busy to read the notice (`Fix::busy`),
+/// nor whoever is at the address of one that ended (`Pr::strangers`).
 fn whom(pr: &Pr, hands: &dyn Hands, pressed: bool) -> Option<(String, String)> {
     let has_it = pr.fix.as_ref().filter(|_| !pressed).map(|f| (f.to.clone(), f.to_name.clone()));
     let own = (pr.session.clone(), pr.name.clone());
@@ -352,7 +410,7 @@ fn whom(pr: &Pr, hands: &dyn Hands, pressed: bool) -> Option<(String, String)> {
     has_it
         .into_iter()
         .chain([own])
-        .find(|(a, _)| !a.is_empty() && busy != Some(a) && hands.alive(a))
+        .find(|(a, _)| !a.is_empty() && busy != Some(a) && !pr.strangers.contains(a) && hands.alive(a))
         .or_else(|| if pressed && !space.is_empty() { hands.idle(space, &pr.repo, busy) } else { None })
 }
 
@@ -376,12 +434,14 @@ fn free(t: &serde_json::Value, seen: &crate::missions::Seen, waiting: bool) -> b
 /// `quotes`: what the logs of its failed checks say; `pressed`: the user asked for it.
 fn ask(pr: &Pr, what: &str, tries: u32, quotes: &[(Run, Option<String>)], hands: &dyn Hands, now: u64, pressed: bool) -> Fix {
     let k = pr.key();
-    // (Whoever isn't its own session is told its branch, and to leave the one it is on alone.)
+    // (Whoever isn't its own session is told its branch, and to leave the one it is on alone. So is one that is
+    // free at the address of its own, which ended.)
+    let own = |a: &str| a == pr.session && !pr.strangers.iter().any(|s| s == a);
     let text = |own: bool| if what == CHECKS { failed::ask_text(pr, tries, own, quotes) } else { fixes::ask_text(pr, what, tries, &k, own) };
-    let mut fix = Fix { what: what.into(), head_asked: pr.head_sha.clone(), asked_ms: now, tries, ..Default::default() };
+    let mut fix = Fix { what: what.into(), head_asked: pr.head_sha.clone(), base: pr.base.clone(), asked_ms: now, tries, ..Default::default() };
     let space = space_of(pr);
     let told = match whom(pr, hands, pressed) {
-        Some((address, name)) => if pressed { hands.tell_again(&address, &text(address == pr.session)) } else { hands.tell(&address, &text(address == pr.session)) }.map(|q| (address, name, q)),
+        Some((address, name)) => if pressed { hands.tell_again(&address, &text(own(&address))) } else { hands.tell(&address, &text(own(&address))) }.map(|q| (address, name, q)),
         // (It ended since it was looked for.)
         None if !pressed => Err(anyhow::anyhow!("its session can't be reached")),
         None if space.is_empty() => Err(anyhow::anyhow!("it has no space to start a session in")),
@@ -416,11 +476,13 @@ fn ask(pr: &Pr, what: &str, tries: u32, quotes: &[(Run, Option<String>)], hands:
 /// to it (nothing sent twice). Is it theirs since its session is too busy
 /// to read the notice, that is taken back, and another one is asked. Its merge card comes back once GitHub says it
 /// merges cleanly. The PR as it is now, and whether someone was asked now.
-pub fn resolve(prs: &Prs, hands: &dyn Hands, key: &str, by: &str, now: u64) -> Result<(Pr, bool)> {
+/// `shown`: what the card showed the button to send, when the press says so. Only that goes in
+/// (`fixes::still`), also when the PR changes while its log is read.
+pub fn resolve(prs: &Prs, hands: &dyn Hands, key: &str, shown: Option<&str>, by: &str, now: u64) -> Result<(Pr, bool)> {
     // The fix whose session was too busy to read its notice, once that is taken back.
     let mut busy: Option<Fix> = None;
     loop {
-        let Some(pr) = prs.get(key) else { bail!("the tower doesn't know {key}") };
+        let pr = prs.known(key)?;
         if !pr.open() {
             bail!("{key} is {}: nothing to resolve", pr.state);
         }
@@ -439,6 +501,7 @@ pub fn resolve(prs: &Prs, hands: &dyn Hands, key: &str, by: &str, now: u64) -> R
             eprintln!("[fixes] {key}: {by} asks to resolve it; {} already", if f.to.is_empty() { "somebody is being asked".into() } else { format!("{} is on it", f.to) });
             return Ok((pr.clone(), false));
         }
+        fixes::still(&pr, shown)?;
         let mut was = pr.fix.clone();
         let unread = pr.fix.as_ref().filter(|f| f.busy()).and_then(|f| Some((f, f.queued?)));
         if let Some((f, id)) = unread {
@@ -475,7 +538,7 @@ pub fn resolve(prs: &Prs, hands: &dyn Hands, key: &str, by: &str, now: u64) -> R
 /// The session said it can't resolve it (`tower pr cant-fix`): the user's, once, with its words.
 pub fn cant_fix(prs: &Prs, key: &str, why: &str, by: &str) -> Result<Pr> {
     loop {
-        let Some(pr) = prs.get(key) else { bail!("the tower doesn't know {key}") };
+        let pr = prs.known(key)?;
         // (A repair of its checks can be given up while they run again, too.)
         let repair = pr.fix.as_ref().is_some_and(|f| f.what == CHECKS);
         if fixes::for_press(&pr).is_none() && !repair {
@@ -543,6 +606,16 @@ pub(super) fn waiting(added: super::sendq::Added) -> Option<u64> {
 /// Herdr doesn't answer or the session moves to another account.)
 pub(super) fn left_over(sendq: &SendQueue, id: u64) -> bool {
     left(&sendq.items(), id, &ended)
+}
+
+/// Whether another session is at the address message `id` waits for. (Its own ended.)
+pub(super) fn another_there(sendq: &SendQueue, id: u64) -> bool {
+    sendq.items().iter().any(|i| i.id == id && matches!(i.state(), ItemState::Parked(ParkWhy::Replaced)))
+}
+
+/// Whether message `id` is parked: nobody types it by itself any more.
+pub(super) fn parked(sendq: &SendQueue, id: u64) -> bool {
+    sendq.items().iter().any(|i| i.id == id && matches!(i.state(), ItemState::Parked(_)))
 }
 
 /// No hand-over takes this long (`hc send` has a minute, and may wait for the one before it).
@@ -619,6 +692,10 @@ impl Hands for Real {
         left_over(&self.sendq, id)
     }
 
+    fn another_there(&self, id: u64) -> bool {
+        another_there(&self.sendq, id)
+    }
+
     fn withdraw(&self, id: u64) -> bool {
         let gone = self.sendq.cancel(id);
         if let Err(e) = &gone {
@@ -685,12 +762,19 @@ mod tests {
     use crate::fixes::FIX_MS;
     use std::sync::Mutex;
 
+    /// A press that says nothing of what its card showed.
+    fn resolve(prs: &Prs, hands: &dyn Hands, key: &str, by: &str, now: u64) -> Result<(Pr, bool)> {
+        super::resolve(prs, hands, key, None, by, now)
+    }
+
     /// Sessions that are there or not, and what each was told.
     #[derive(Default)]
     struct Fake {
         alive: Vec<String>,
         /// Herdr doesn't answer: of one that isn't `alive` nothing is known.
         silent: bool,
+        /// Those `alive` ended a moment ago, as Herdr said then.
+        back: bool,
         /// Another one that is free.
         idle: Option<(String, String)>,
         can_start: bool,
@@ -724,7 +808,7 @@ mod tests {
             self.alive.iter().any(|x| x == a)
         }
         fn ended(&self, a: &str) -> bool {
-            !self.alive(a) && !self.silent
+            (!self.alive(a) || self.back) && !self.silent
         }
         fn idle(&self, _: &str, _: &str, but: Option<&str>) -> Option<(String, String)> {
             self.idle.clone().filter(|(a, _)| but != Some(a))
@@ -761,6 +845,9 @@ mod tests {
         }
         fn left_over(&self, id: u64) -> bool {
             self.real.lock().unwrap().as_ref().map_or_else(|| self.left_over.lock().unwrap().contains(&id), |r| left(&r.sendq.items(), id, &|a| self.ended(a)))
+        }
+        fn another_there(&self, id: u64) -> bool {
+            self.real.lock().unwrap().as_ref().is_some_and(|r| r.another_there(id))
         }
         fn withdraw(&self, id: u64) -> bool {
             if let Some(r) = &*self.real.lock().unwrap() {
@@ -958,6 +1045,8 @@ mod tests {
         works: bool,
         /// The PR's own session is there: that is asked, and takes as long.
         own: bool,
+        /// A look takes the time it takes. (Else none: a test says when it is, to the millisecond.)
+        clock: bool,
     }
 
     impl Slow {
@@ -978,6 +1067,9 @@ mod tests {
     }
 
     impl Hands for Slow {
+        fn took(&self, since: std::time::Instant) -> u64 {
+            if self.clock { since.elapsed().as_millis() as u64 } else { 0 }
+        }
         fn tell_again(&self, a: &str, t: &str) -> Result<Option<u64>> {
             self.tell(a, t)
         }
@@ -1013,7 +1105,7 @@ mod tests {
     fn slow(name: &str, works: bool, meanwhile: impl Fn(&Slow) + Send + Sync + 'static) -> Slow {
         let prs = store(name);
         prs.put(shop_pr(12, "a1"), "found");
-        Slow { prs, started: Mutex::default(), meanwhile: Box::new(meanwhile), works, own: false }
+        Slow { prs, started: Mutex::default(), meanwhile: Box::new(meanwhile), works, own: false, clock: false }
     }
 
     /// Read in the code: the PR's own session gone and none free in
@@ -1059,7 +1151,7 @@ mod tests {
     /// own time, or its wait after a restart would be over too early.
     #[test]
     fn a_claim_has_its_own_time_not_the_looks() {
-        let s = Slow { own: true, ..slow("own-time", true, |_| std::thread::sleep(Duration::from_millis(120))) };
+        let s = Slow { own: true, clock: true, ..slow("own-time", true, |_| std::thread::sleep(Duration::from_millis(120))) };
         s.prs.put(shop_pr(13, "b1"), "found");
         tick(&s.prs, &s, 1_000);
         let at = |k: &str| s.prs.get(k).unwrap().fix.unwrap().asked_ms;
@@ -1278,6 +1370,17 @@ mod tests {
             assert_eq!(resolve(&s.prs, &s, SHOP, "mac", over + 200_000).unwrap().1, !own, "their press then opens one");
             assert_eq!(s.started.lock().unwrap().len(), 1);
         }
+        // Its session is there and can't be told: the user's too, also when it never handed the PR to them.
+        for handed in [true, false] {
+            let s = Slow { own: true, ..slow("earlier-untold", false, |_| {}) };
+            s.prs.put(Pr { waiting: handed, ..shop_pr(12, "a1") }, "update");
+            s.prs.set_fix(SHOP, earlier("a1"));
+            for after in [0, 10_000, GRACE_MS] {
+                tick(&s.prs, &s, over + after);
+            }
+            let p = s.prs.get(SHOP).unwrap();
+            assert_eq!((back(&p), p.waiting, fixes::with_user(&p)), (Some("nobody could be asked to fix it (the folder is gone)"), true, true), "{handed}");
+        }
         // By then it merges cleanly: nothing to ask, and nothing kept.
         let s = slow("earlier-clean", true, |_| {});
         s.prs.set_fix(SHOP, earlier("a1"));
@@ -1416,8 +1519,9 @@ mod tests {
         hands.queue.lock().unwrap().clear();
         tick(&prs, &hands, 5 * 60_000);
         let f = prs.get("eyzhub/eyzflow#841").unwrap().fix.unwrap();
-        assert_eq!((f.queued, f.asked_ms), (None, 5 * 60_000));
-        tick(&prs, &hands, 5 * 60_000 + FIX_MS - 1);
+        // (A look counts what it takes itself, so on a busy Mac that is some milliseconds later.)
+        assert!(f.queued.is_none() && (5 * 60_000..6 * 60_000).contains(&f.asked_ms), "{f:?}");
+        tick(&prs, &hands, f.asked_ms + FIX_MS - 10_000);
         assert_eq!(hands.told.lock().unwrap().len(), 1);
         // Its push still conflicts: asked once for that head, however often it is looked at.
         prs.put(pr("conflicting", "dirty", "a2"), "update");
@@ -1492,6 +1596,9 @@ mod tests {
         }
         fn left_over(&self, id: u64) -> bool {
             self.hands.left_over(id)
+        }
+        fn another_there(&self, id: u64) -> bool {
+            self.hands.another_there(id)
         }
         fn withdraw(&self, id: u64) -> bool {
             self.hands.withdraw(id)
@@ -1764,6 +1871,104 @@ mod tests {
         }
         let p = s.at("a1", "failing", 7);
         assert!(p.ready_for_user() && back(&p).unwrap().starts_with("the tower stopped before it had asked anybody"));
+    }
+
+    /// A PR's button on its merge card says what it sends: its session gets that, to the letter,
+    /// with the log's lines where they were left out.
+    #[test]
+    fn a_repairs_button_says_what_it_sends() {
+        let said = |p: &Pr| crate::decisions::PrRef::of(p).repair;
+        let prs = store("says-what-it-sends");
+        let p = Pr { session: "t5".into(), ..shop_pr(12, "a1") };
+        prs.put(p.clone(), "found");
+        let hands = Fake { alive: vec!["t5".into()], ..Default::default() };
+        let entry = said(&p).unwrap();
+        assert_eq!((entry.question.as_str(), entry.label.as_str()), (SHOP, "Resolve conflicts"));
+        assert!(entry.note.starts_with("If another session gets this") && !entry.note.contains("log"), "{}", entry.note);
+        // Only while that is what it would send; from one that doesn't say what was shown, as it is.
+        assert!(fixes::still(&p, Some(&entry.text)).is_ok() && fixes::still(&p, None).is_ok());
+        assert!(fixes::still(&Pr { head: "menu-pictures".into(), ..p.clone() }, Some(&entry.text)).is_err());
+        assert!(resolve(&prs, &hands, SHOP, "mac", 1_000).unwrap().1);
+        assert!(fixes::still(&prs.get(SHOP).unwrap(), Some(&entry.text)).is_ok(), "somebody is on it: the press itself says so");
+        assert_eq!(hands.told.lock().unwrap().iter().map(|(_, t)| t.clone()).collect::<Vec<_>>(), [entry.text]);
+        assert_eq!(said(&prs.get(SHOP).unwrap()), None, "its session is on it: no button");
+        // With no session of its own it is worded for another one from the start.
+        let entry = said(&Pr { session: String::new(), ..p }).unwrap();
+        assert!(entry.text.contains("It isn't your PR") && entry.note.is_empty());
+
+        let s = Shop::new("says-what-a-repair-sends", false);
+        s.at("a1", "failing", 0);
+        let p = s.at("a1", "failing", 5);
+        let entry = said(&p).unwrap();
+        assert_eq!(entry.label, "Have it repaired");
+        assert!(entry.note.starts_with("The log is read when you press.") && entry.text.contains("[the lines of its log"), "{entry:?}");
+        assert!(resolve(&s.prs, &s, SHOP, "mac", 60_000).unwrap().1);
+        let told = s.hands.told.lock().unwrap().iter().map(|(_, t)| t.clone()).collect::<Vec<_>>();
+        let (before, after) = entry.text.split_once("[the lines of its log that say what failed]").unwrap();
+        assert!(told.len() == 1 && told[0].starts_with(before) && told[0].ends_with(after) && !told[0].contains("[the lines"), "{told:?}");
+    }
+
+    /// Its session ended and another one is at its address: that is told as any other one that has to
+    /// leave its own branch alone, and the button says so. What it said before is another text.
+    #[test]
+    fn a_repairs_button_says_what_a_stranger_at_the_address_hears() {
+        let said = |p: &Pr| crate::decisions::PrRef::of(p).repair.unwrap();
+        for free in [true, false] {
+            let prs = store(&format!("says-to-a-stranger-{free}"));
+            let its = Pr { session: "t5".into(), ..shop_pr(12, "a1") };
+            let p = Pr { strangers: vec!["t5".into()], ..its.clone() };
+            prs.put(p.clone(), "found");
+            let hands = Fake { alive: vec!["t5".into()], idle: free.then(|| ("t5".into(), "shop-two".into())), can_start: true, ..Default::default() };
+            let (before, now) = (said(&its), said(&p));
+            assert!(before.text != now.text && now.text.contains("It isn't your PR") && now.note.is_empty(), "{now:?}");
+            let no = super::resolve(&prs, &hands, SHOP, Some(&before.text), "mac", 1_000).unwrap_err();
+            assert!(no.is::<fixes::Other>() && prs.get(SHOP).unwrap().fix.is_none(), "{no:#}");
+            assert!(super::resolve(&prs, &hands, SHOP, Some(&now.text), "mac", 2_000).unwrap().1);
+            let told: Vec<(String, String)> = hands.told.lock().unwrap().clone();
+            let started: Vec<String> = hands.started.lock().unwrap().iter().map(|(_, _, t)| t.clone()).collect();
+            assert_eq!((told, started), if free { (vec![("t5".into(), now.text)], vec![]) } else { (vec![], vec![now.text]) });
+        }
+    }
+
+    /// Only what the card showed goes in, also when the PR gets a new commit while the log is read: then
+    /// nobody is asked, and the button is there again with what it sends now.
+    #[test]
+    fn a_repair_worded_anew_while_its_log_is_read_isnt_sent() {
+        for says in [true, false] {
+            let s = Shop::new(&format!("moves-while-read-{says}"), false);
+            s.at("a1", "failing", 0);
+            let entry = crate::decisions::PrRef::of(&s.at("a1", "failing", 5)).repair.unwrap();
+            *s.meanwhile.lock().unwrap() = Some(Box::new(|prs: &Prs| {
+                prs.put(Pr { fix: None, ..cart("b2", "failing") }, "update");
+                let of = prs.get(SHOP).unwrap().checks.which.clone();
+                let runs = Some(vec![run("CI / print the menu", Came::Failed, "Print")]);
+                assert!(prs.swap(SHOP, |_| true, |p| p.failed = Some(failed::Failed { sha: "b2".into(), of: of.clone(), total: 1, runs: runs.clone(), ..Default::default() })));
+            }));
+            let press = |shown: Option<&str>| super::resolve(&s.prs, &s, SHOP, shown, "mac", 60_000).map(|(_, asked)| asked);
+            let told = || s.hands.told.lock().unwrap().iter().map(|(_, t)| t.clone()).collect::<Vec<_>>();
+            if !says {
+                assert!(press(None).unwrap() && told()[0].contains("CI / print the menu"));
+                continue;
+            }
+            let no = press(Some(&entry.text)).unwrap_err();
+            assert!(no.downcast_ref::<fixes::Other>().is_some(), "{no:#}");
+            let p = s.prs.get(SHOP).unwrap();
+            assert!(told().is_empty() && p.fix.is_none(), "{:?} {:?}", told(), p.fix);
+            let now = crate::decisions::PrRef::of(&p).repair.unwrap();
+            assert!(now.text != entry.text && press(Some(&now.text)).unwrap() && told().len() == 1);
+        }
+    }
+
+    /// Nor is a notice its session hasn't read taken back for a press that isn't carried out.
+    #[test]
+    fn a_press_that_isnt_carried_out_takes_no_notice_back() {
+        let s = Shop::new("not-carried-out", false);
+        s.at("a1", "failing", 0);
+        let busy = Fix { queued: Some(7), back: Some(fixes::BUSY.into()), ..Fix::claim(&s.at("a1", "failing", 5), CHECKS, 1, 0) };
+        let busy = Fix { asking: None, to: "t5".into(), ..busy };
+        assert!(busy.busy() && s.prs.swap_fix(SHOP, &s.prs.get(SHOP).unwrap().fix, Some(busy.clone())));
+        assert!(super::resolve(&s.prs, &s, SHOP, Some("another text"), "mac", 60_000).is_err());
+        assert!(s.prs.get(SHOP).unwrap().fix == Some(busy) && s.hands.withdrawn.lock().unwrap().is_empty());
     }
 
     /// At a press: its own session, else one that is free, else a new one; never whoever happens to be there.
@@ -2099,6 +2304,86 @@ mod tests {
         assert_eq!(back(&at(&mut s, id, 60, serde_json::json!({ "sending_ms": 5 }))), Some(BUSY));
     }
 
+    /// Its session ended before it read the notice, and another one is at that address by now: that
+    /// one is never asked, by itself or at a press. A few minutes later it is the user's; is it its
+    /// session's again elsewhere, or the one that is there now has it by its own `gh pr create`, that is asked.
+    #[test]
+    fn a_notice_isnt_asked_again_where_another_session_is() {
+        let gone = |name: &str| {
+            let (s, id) = Shop::busy(name, 1);
+            *s.hands.real.lock().unwrap() = Some(queue_with(name, &[(id, parked("replaced"))]));
+            assert!(!s.conflicts("a1", 2).ready_for_user());
+            *s.hands.real.lock().unwrap() = None;
+            assert_eq!((s.told(), s.hands.alive.clone()), (1, vec!["t5".to_string()]), "somebody is there");
+            s
+        };
+        let s = gone("another-there");
+        for min in [3, 4] {
+            assert!(!s.conflicts("a1", min).ready_for_user());
+        }
+        assert_eq!((back(&s.conflicts("a1", 5)), s.told()), (Some(NOBODY), 1));
+        // Pressed, it goes to one that is free, not to that address.
+        let mut s = s;
+        (s.hands.alive, s.hands.idle) = (vec!["t5".into(), "t9".into()], Some(("t9".into(), "other".into())));
+        assert_eq!(resolve(&s.prs, &s, SHOP, "mac", 6 * 60_000).unwrap().0.fix.unwrap().to, "t9");
+        // Is just that one the free one, it takes the PR over as any other: it isn't told that it is its own.
+        let mut s = gone("another-there-free");
+        s.hands.idle = Some(("t5".into(), "shop-two".into()));
+        assert_eq!(resolve(&s.prs, &s, SHOP, "mac", 3 * 60_000).unwrap().0.fix.unwrap().to, "t5");
+        let said = s.hands.told.lock().unwrap().last().unwrap().1.clone();
+        assert!(said.starts_with("PR #") && said.contains("It isn't your PR"), "{said}");
+        // Its own goes on in another terminal within these minutes: that one is asked.
+        let mut s = gone("another-there-moved");
+        s.hands.alive = vec!["t5".into(), "t7".into()];
+        s.prs.carry_over("t5", "t7", "shop", None);
+        tick(&s.prs, &s, 3 * 60_000);
+        let p = s.prs.get(SHOP).unwrap();
+        let f = p.fix.unwrap();
+        assert_eq!((f.to.as_str(), s.told()), ("t7", 2));
+        assert!(!p.base.is_empty() && f.base == p.base, "the branch its request names");
+        // The one that is there now has it itself: a command says so, its transcript has the `gh pr create`
+        // (looked at once as the tower starts), or its turn ends on it.
+        let two = || crate::prs::Claimant { address: "t5".into(), name: "shop-two".into(), space: Some("menu".into()), created: Some(vec![("acme/shop".into(), 12)]), ..Default::default() };
+        let track = |s: &Shop, space: Option<&str>| s.prs.track("acme/shop", 12, "t5", "shop-two", space).unwrap().1;
+        type Way<'a> = &'a dyn Fn(&Shop);
+        let ways: [(&str, Way); 5] = [
+            ("nobody", &|_| ()),
+            ("said", &|s| assert_eq!((track(s, None), track(s, None)), ("moved", "already"))),
+            ("said-space", &|s| assert_eq!(track(s, Some("menu")), "moved")),
+            ("created", &|s| assert_eq!((s.prs.reown(&[two()]), s.prs.reown(&[two()])), (vec![SHOP.to_string()], vec![]))),
+            ("turn", &|s| {
+                s.prs.on_owner(Box::new(move |_, _, _| Some(two())));
+                s.prs.mentioned(&[("acme/shop".into(), 12)], "t5", "shop-two", Some("menu"), true);
+            }),
+        ];
+        for (way, has_it) in ways {
+            let s = gone(&format!("another-there-its-{way}"));
+            // (Taken back: the queue knows those words no more, and the same may go in.)
+            s.hands.told.lock().unwrap().clear();
+            has_it(&s);
+            for min in 3..7 {
+                s.conflicts("a1", min);
+            }
+            let (p, its) = (s.prs.get(SHOP).unwrap(), way != "nobody");
+            assert_eq!((p.strangers.is_empty(), back(&p), s.told()), (its, (!its).then_some(NOBODY), usize::from(its)), "{way}");
+            assert!(s.hands.told.lock().unwrap().iter().all(|(to, text)| to == "t5" && text.starts_with("Your PR")), "{way}");
+        }
+        // A later conflict of a PR that was never handed over: whoever is there, its own session is gone.
+        let s = Shop::new("another-there-later", false);
+        s.prs.put(Pr { waiting: false, strangers: vec!["t5".into()], ..menu("a1", false) }, "found");
+        for (min, theirs) in [(1, false), (3, false), (4, true)] {
+            tick(&s.prs, &s, min * 60_000);
+            let p = s.prs.get(SHOP).unwrap();
+            assert_eq!((p.waiting, back(&p), s.told()), (theirs, theirs.then_some(NOBODY), 0), "{min} min");
+        }
+        // It only ended, and is there again: asked again, as before.
+        let (s, id) = Shop::busy("only-ended", 1);
+        *s.hands.real.lock().unwrap() = Some(queue_with("only-ended", &[(id, parked("gone"))]));
+        s.conflicts("a1", 2);
+        *s.hands.real.lock().unwrap() = None;
+        assert_eq!(s.conflicts("a1", 3).fix.unwrap().to, "t5");
+    }
+
     /// What the queue says of a notice, by where that stands there.
     #[test]
     fn r27_what_the_queue_says_of_a_notice() {
@@ -2303,6 +2588,120 @@ mod tests {
             tick(&s.prs, &s, min * 60_000);
         }
         assert_eq!(back(&s.prs.get(SHOP).unwrap()), Some(ENDED));
+    }
+
+    /// Its session never handed it to the user, and ended with it in conflict:
+    /// nobody has it, so it comes to them, once and without anybody asked.
+    #[test]
+    fn a_conflict_its_session_left_behind_comes_to_the_user() {
+        let cards = |s: &Shop| crate::decisions::Book::default().sync_merges(&s.prs.list(), 90 * 60_000).fresh.len();
+        let not_handed = |s: &Shop, p: Pr| s.prs.put(Pr { waiting: false, ..p }, "found");
+        let looks = |s: &Shop, mins: &[u64]| {
+            for min in mins {
+                tick(&s.prs, s, min * 60_000);
+            }
+            s.prs.get(SHOP).unwrap()
+        };
+        let behind = Pr { mergeable: "mergeable".into(), merge_state: "behind".into(), ..menu("a1", false) };
+        for (name, p) in [("conflict", menu("a1", false)), ("behind", behind)] {
+            let mut s = Shop::new(&format!("left-{name}"), false);
+            not_handed(&s, p);
+            // Its session is at work on it: whatever GitHub says, that is its own.
+            assert!(looks(&s, &[0, 1, 500]).fix.is_none(), "{name}");
+            s.hands.alive = vec![];
+            let p = looks(&s, &[501, 503]);
+            assert_eq!((cards(&s), p.waiting, p.fix.unwrap().gone_ms), (0, false, Some(501 * 60_000)), "{name}: it may go on in another terminal");
+            let p = looks(&s, &[504]);
+            assert_eq!((cards(&s), p.waiting, back(&p), s.told()), (1, true, Some(NOBODY), 0), "{name}");
+            assert_eq!(fixes::line(&p).as_deref(), Some("Not fixed: its session can't be reached, and nobody else was asked. Yours to look at."), "{name}");
+            // Once: later looks leave it so, each of them.
+            for min in [505, 506, 900] {
+                assert_eq!(looks(&s, &[min]), p, "{name}, {min} min");
+            }
+        }
+        // The user pressed for its repair, and the session on that ended; or it said that it can't, and ended.
+        let mut s = Shop::new("left-pressed", false);
+        not_handed(&s, menu("a1", false));
+        resolve(&s.prs, &s, SHOP, "phone", 60_000).unwrap();
+        s.hands.alive = vec![];
+        assert_eq!((cards(&s), looks(&s, &[2, 4]).waiting), (0, false));
+        assert_eq!((back(&looks(&s, &[5])), cards(&s), s.told()), (Some(ENDED), 1, 1));
+        let mut s = Shop::new("left-cant", false);
+        not_handed(&s, menu("a1", false));
+        cant_fix(&s.prs, SHOP, "the column is gone", "t5").unwrap();
+        assert!(!looks(&s, &[1, 60]).waiting, "its session is there still, and hands it over itself");
+        s.hands.alive = vec![];
+        looks(&s, &[61, 63]);
+        assert_eq!((back(&looks(&s, &[64])), cards(&s), s.told()), (Some("its session can't resolve it: the column is gone"), 1, 0));
+    }
+
+    /// The same, and it isn't left behind: no card, and nobody is told anything.
+    #[test]
+    fn a_conflict_not_left_behind_stays_where_it_is() {
+        type Then = fn(&mut Shop);
+        let cases: [(&str, Then); 8] = [
+            ("its session is there again", |s| s.hands.alive = vec!["t5".into()]),
+            ("it goes on in another terminal", |s| {
+                s.hands.alive = vec!["t12".into()];
+                s.prs.carry_over("t5", "t12", "menu 2", Some("menu"));
+            }),
+            ("Herdr doesn't answer", |s| s.hands.silent = true),
+            ("a chain merges it", |s| s.hands.chain = vec![SHOP.into()]),
+            ("a draft", |s| drop(s.prs.swap(SHOP, |_| true, |p| p.draft = true))),
+            ("closed", |s| drop(s.prs.swap(SHOP, |_| true, |p| p.state = "closed".into()))),
+            ("GitHub works it out again", |s| drop(s.prs.swap(SHOP, |_| true, |p| (p.mergeable, p.merge_state) = ("unknown".into(), "unknown".into())))),
+            ("it merges cleanly by now", |s| drop(s.prs.swap(SHOP, |_| true, |p| (p.mergeable, p.merge_state) = ("mergeable".into(), "clean".into())))),
+        ];
+        for (n, (name, then)) in cases.into_iter().enumerate() {
+            let mut s = Shop::new(&format!("not-left-{n}"), false);
+            s.prs.put(Pr { waiting: false, ..menu("a1", false) }, "found");
+            s.hands.alive = vec![];
+            tick(&s.prs, &s, 60_000);
+            assert!(s.prs.get(SHOP).unwrap().fix.is_some_and(|f| f.looked_for()), "{name}");
+            then(&mut s);
+            for min in [2, 4, 5, 30] {
+                tick(&s.prs, &s, min * 60_000);
+            }
+            let p = s.prs.get(SHOP).unwrap();
+            assert_eq!((p.waiting, back(&p), s.told()), (false, None, 0), "{name}: {:?}", p.fix);
+            // Gone once more, its time counts from then.
+            if n == 0 {
+                assert!(p.fix.is_none());
+                s.hands.alive = vec![];
+                for (min, theirs) in [(31, false), (33, false), (34, true)] {
+                    tick(&s.prs, &s, min * 60_000);
+                    assert_eq!(s.prs.get(SHOP).unwrap().waiting, theirs, "{min} min");
+                }
+            }
+        }
+        // Handed to the user while it was looked for: its session is asked as for any other, once it is there.
+        let mut s = Shop::new("not-left-handed", false);
+        s.prs.put(Pr { waiting: false, ..menu("a1", false) }, "found");
+        s.hands.alive = vec![];
+        tick(&s.prs, &s, 60_000);
+        s.prs.swap(SHOP, |_| true, |p| p.waiting = true);
+        s.hands.alive = vec!["t5".into()];
+        tick(&s.prs, &s, 2 * 60_000);
+        let p = s.prs.get(SHOP).unwrap();
+        assert_eq!((s.told(), p.fix.as_ref().unwrap().tries, back(&p)), (1, 1, None));
+        // There again in the very moment it is looked at: nobody asks it, as it has it.
+        let mut s = Shop::new("not-left-back", false);
+        s.prs.put(Pr { waiting: false, ..menu("a1", false) }, "found");
+        s.hands.alive = vec![];
+        tick(&s.prs, &s, 60_000);
+        (s.hands.alive, s.hands.back) = (vec!["t5".into()], true);
+        tick(&s.prs, &s, 2 * 60_000);
+        assert_eq!((s.told(), s.prs.get(SHOP).unwrap().waiting), (0, false));
+        // Only its checks fail, and that was read while the user had it: that is no conflict.
+        let s = Shop::new("not-left-checks", true);
+        let read = crate::failed::Failed { sha: "a1".into(), runs: Some(vec![run("CI / test", Came::Failed, "")]), by_itself: true, ..Default::default() };
+        s.prs.put(Pr { waiting: false, session: "gone".into(), failed: Some(read), ..cart("a1", "failing") }, "found");
+        for min in [1, 5, 30] {
+            tick(&s.prs, &s, min * 60_000);
+        }
+        let p = s.prs.get(SHOP).unwrap();
+        assert_eq!(fixes::trouble(&p), Some(CHECKS), "this shows nothing");
+        assert_eq!((p.waiting, p.fix.is_none(), s.told()), (false, true, 0));
     }
 
     /// At a press: its own session, else one that is free, else a new one; never whoever happens to be there.

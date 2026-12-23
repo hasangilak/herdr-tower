@@ -92,6 +92,14 @@ pub const HERDR_WHY: &str = "herdr";
 /// The card saying the Mac's disk is almost full (`Book::disk_full`): its key, and its `why`.
 pub const DISK_KEY: &str = "disk-full";
 pub const DISK_WHY: &str = "disk";
+/// A file the user's word is kept in can't be read (`daemon::unread`): a card
+/// per file (`unread:<file>`), and its `why`.
+pub const UNREAD_KEY: &str = "unread:";
+pub const UNREAD_WHY: &str = "unread";
+/// A session that isn't as it was after its restart on a Claude Code update
+/// (`crate::restart`): a card per conversation (`restart:<id>`), and its `why`.
+pub const RESTART_KEY: &str = "restart:";
+pub const RESTART_WHY: &str = "restart";
 /// "Always do this?" (`crate::standing`): a card per kind of question
 /// (`always:<kind>`), and its `why`.
 pub const ALWAYS_KEY: &str = "always:";
@@ -271,6 +279,38 @@ pub struct PrRef {
     /// It had no description and its session was asked to write one.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub asked_body: bool,
+    /// What its button for a conflict or a failed check sends (`fixes::sends`): on the card with what its other buttons send.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repair: Option<Sends>,
+}
+
+/// What a button of a card sends, where it says less than that itself
+/// (`docs/mobile-api.md`, `sends`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sends {
+    /// What it answers, where the card has several questions or PRs.
+    pub question: String,
+    /// The number of that question, on a question's card.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab: Option<usize>,
+    /// The button's number, as a press sends it. A PR's own button has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub choice: Option<usize>,
+    /// The button's.
+    pub label: String,
+    /// What goes in, to the letter.
+    pub text: String,
+    /// What it does besides, or what only its press can know.
+    pub note: String,
+}
+
+impl Sends {
+    /// None: the button says all of it, word for word.
+    pub fn more(question: &str, label: &str, text: String, note: &str) -> Option<Sends> {
+        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches('.').to_string();
+        (!text.trim().is_empty() && flat(&text) != flat(label)).then(|| Sends { question: question.trim().into(), label: label.trim().into(), text, note: note.into(), ..Default::default() })
+    }
 }
 
 impl PrRef {
@@ -301,6 +341,7 @@ impl PrRef {
             body: p.body.clone(),
             summary: p.described.as_ref().filter(|d| p.body.as_deref().is_some_and(|b| crate::describe::hash(b) == d.of)).map(|d| d.summary.clone()).unwrap_or_default(),
             asked_body: p.asked_body,
+            repair: crate::fixes::sends(p),
         }
     }
 
@@ -450,6 +491,9 @@ pub struct AskedBack {
     pub words: String,
     /// When they were typed; among a card's own it names this one.
     pub at_ms: u64,
+    /// The files that came with them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
     /// Still being read: whether they settle the card isn't known yet.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub reading: bool,
@@ -478,6 +522,11 @@ pub struct AskedBack {
 }
 
 impl AskedBack {
+    /// No tower has it yet, and it has no answer.
+    fn with_nobody(&self) -> bool {
+        self.reading || !self.told && self.answer.is_empty()
+    }
+
     /// As the phone gets it: `unreached` only while nobody has it.
     fn view(&self) -> Value {
         let mut v = json!({ "n": self.n, "words": self.words, "at_ms": self.at_ms, "answer": self.answer, "by": self.by, "answered_ms": self.answered_ms });
@@ -486,6 +535,82 @@ impl AskedBack {
         }
         v
     }
+}
+
+/// Words the user typed on a card as an answer that nobody has: they go in at
+/// this moment, or they couldn't. (A question no tower has is in `asked_back`.)
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Nobodys {
+    pub words: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    /// When they were typed; among a card's own it names these.
+    pub at_ms: u64,
+    /// They go in now: whoever carries them out says what becomes of them.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub going: bool,
+    /// The tower stopped as they went in: nobody can tell whether they did.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cut_off: bool,
+    /// They were being read as something newer of the user's came: nobody reads
+    /// them on, and no line of the card has them.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
+}
+
+/// Why words typed on a card went nowhere: it closed by itself meanwhile.
+pub const OVER: &str = "the card was over by then";
+
+impl Nobodys {
+    /// A card's line about them says them all.
+    pub fn on_a_line(&self) -> bool {
+        self.files.is_empty() && !crate::asked_back::cut(&self.words)
+    }
+
+    /// `said`, an answer as it went in, has them (one line for each question of a set).
+    fn are_in(&self, said: &str) -> bool {
+        let said = crate::daemon::typed::words(said);
+        self.words.lines().all(|l| said.contains(&crate::daemon::typed::words(l)))
+    }
+}
+
+/// How the user's answer to a failed task's card goes to its session: their words, or a plain "Try again".
+pub const THEY_SAY: &str = "The user says: ";
+pub const ONCE_MORE: &str = "The user says: try it once more.";
+
+/// Words of the user's that nobody got and somebody is still to hear of: kept
+/// until that is said, so a stop in between loses none (`Decisions::change`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Owed {
+    pub card: String,
+    pub of: Nobodys,
+    /// Why they went nowhere, as the user reads it.
+    pub why: String,
+    /// They answer a card that names no session: a tower is to act on them.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub to_a_tower: bool,
+    /// A button they pressed, not words they typed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pressed: bool,
+    /// This run is saying it.
+    #[serde(skip)]
+    pub saying: bool,
+    /// Somebody began to say it: when it is said at a start, for the second time perhaps.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub begun: bool,
+}
+
+/// How a card was before the answer of the user's that is being carried out
+/// took the place of what they typed on it before. (With the card in the file:
+/// a stop right there is as if that answer was refused.)
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Before {
+    else_ms: Option<u64>,
+    /// How many are being carried out (a double click).
+    answers: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -533,6 +658,9 @@ pub struct Decision {
     /// them, `merge`, the category `tower raise` gave, how a task failed.
     pub why: String,
     pub options: Vec<Opt>,
+    /// What a question's answers send beyond their labels (`Asked::sends`); every other card's are read off its press (`sends_now`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sends: Vec<Sends>,
     /// A question's risk and confidence, and what they decided (`crate::scoring`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scores: Option<crate::scoring::Scores>,
@@ -582,6 +710,15 @@ pub struct Decision {
     /// What the user asked back on it, oldest first. The card stays open for it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub asked_back: Vec<AskedBack>,
+    /// What they typed on it as an answer and nobody has.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nobodys: Vec<Nobodys>,
+    /// Since when the user answers it otherwise: what they typed on it before that is over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub else_ms: Option<u64>,
+    /// An answer of theirs is being carried out: how it was before that.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before: Option<Before>,
     /// A merge card: what the user asked to have added to its PRs, as sent
     /// to their sessions (`Act::PrNote`), oldest first. The card stays open.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -633,7 +770,7 @@ pub struct PrNote {
 impl Decision {
     /// `tower raise`d by a brain: not a question's card, nor one of the tower's own.
     pub fn raised_by_a_brain(&self) -> bool {
-        matches!(self.kind, Kind::Raised | Kind::Choice) && ![REOPEN_WHY, ACCOUNTS_WHY, HERDR_WHY, DISK_WHY, PLAN_WHY, ALWAYS_WHY, CLAUDE_CODE_WHY, "review"].contains(&self.why.as_str())
+        matches!(self.kind, Kind::Raised | Kind::Choice) && !towers_own(&self.why) && self.why != "review"
     }
 
     /// Whether the session at `address` asks it, or asked it.
@@ -687,10 +824,55 @@ impl Decision {
         Some((at, read.iter().map(|a| a.words.as_str()).collect::<Vec<_>>().join(" / ")))
     }
 
+    /// An answer of the user's is being carried out: it takes the place of
+    /// what they typed on it up to `until`.
+    fn takes_place(&mut self, until: u64) {
+        let was = self.else_ms;
+        let before = self.before.get_or_insert_with(|| Before { else_ms: was, ..Default::default() });
+        before.answers += 1;
+        self.else_ms = Some(was.map_or(until, |t| t.max(until)));
+    }
+
+    /// Something newer of the user's is there: what is being read is nobody's
+    /// from now on (`Nobodys::unread`). Whether there was any.
+    fn reads_no_more(&mut self) -> bool {
+        let (read, asked): (Vec<AskedBack>, Vec<AskedBack>) = std::mem::take(&mut self.asked_back).into_iter().partition(|a| a.reading);
+        self.asked_back = asked;
+        let any = !read.is_empty();
+        self.nobodys.extend(read.into_iter().map(|a| Nobodys { words: a.words, files: a.files, at_ms: a.at_ms, unread: true, ..Default::default() }));
+        any
+    }
+
+    /// The user types `words` once more: the same ones from before, that nobody
+    /// has, are over with it, unless a file came with them that doesn't come now.
+    fn says_again(&mut self, words: &str, files: &[String]) {
+        let said = crate::daemon::typed::words(words);
+        let same = |w: &str, f: &[String]| !said.is_empty() && crate::daemon::typed::words(w) == said && f.iter().all(|f| files.contains(f));
+        self.asked_back.retain(|a| !(a.with_nobody() && same(&a.words, &a.files)));
+        self.nobodys.retain(|n| n.going || !same(&n.words, &n.files));
+    }
+
+    /// What the user typed on it that nobody has: theirs again, when the card
+    /// is over by itself. Not what goes in at this moment (whoever carries it
+    /// out says so), nor what they answered otherwise since.
+    pub fn unheard(&self) -> Vec<Nobodys> {
+        let asked = self.asked_back.iter().filter(|a| a.with_nobody()).map(|a| Nobodys { words: a.words.clone(), files: a.files.clone(), at_ms: a.at_ms, ..Default::default() });
+        let mut all: Vec<Nobodys> = asked.chain(self.nobodys.iter().filter(|n| !n.going).cloned()).filter(|n| self.else_ms.is_none_or(|t| n.at_ms > t)).collect();
+        all.sort_by_key(|n| n.at_ms);
+        all
+    }
+
+    /// Something of theirs is behind an answer they gave since, which can still wait for its
+    /// session (`other_not_in`): for a day, longer than any does.
+    fn hides(&self, now: u64) -> bool {
+        let words = !self.nobodys.is_empty() || self.asked_back.iter().any(|a| a.with_nobody());
+        words && self.else_ms.is_some() && self.closed_ms.is_some_and(|t| now.saturating_sub(t) < 24 * 3_600_000)
+    }
+
     /// The user did something with it, short of answering: it is on hold or
     /// was, or they typed on it. A tower takes nothing of that back.
     pub fn touched(&self) -> bool {
-        self.state != State::Open || self.hold.is_some() || self.back.is_some() || !self.asked_back.is_empty() || !self.notes.is_empty()
+        self.state != State::Open || self.hold.is_some() || self.back.is_some() || !self.asked_back.is_empty() || !self.nobodys.is_empty() || !self.notes.is_empty()
     }
 
     /// On hold: out of the count and never told (see `Hold`).
@@ -712,6 +894,48 @@ impl Decision {
     /// What it is about is `text` now (`end`: as `detail_cut` takes it).
     pub fn set_detail(&mut self, text: &str, end: bool) {
         (self.detail, self.full) = (detail_cut(text, end), full_cut(text, end));
+    }
+
+    /// The words the raised choice `o` sends in place of a sentence made from
+    /// its label (`act`). None: that sentence. (The tower's own cards keep a
+    /// code there and send nothing. What a button of an account-wide card
+    /// would send was written for one session, so its label goes out.)
+    fn own_words<'a>(&self, o: &'a Opt) -> Option<&'a str> {
+        let raised = matches!(self.kind, Kind::Choice | Kind::Raised) && !towers_own(&self.why) && !self.key.starts_with("account:");
+        Some(o.text.as_str()).filter(|t| raised && !t.is_empty())
+    }
+
+    /// What each button of the open card sends that it doesn't say itself, in
+    /// their order. Read off what the press does (`act`), so nothing goes out
+    /// that the card can't show, whoever gave the answers.
+    pub fn sends_now(&self) -> Vec<Sends> {
+        if !matches!(self.state, State::Open | State::Answering) {
+            return vec![];
+        }
+        let own = matches!(self.kind, Kind::Choice | Kind::Raised | Kind::Failed);
+        let account = self.key.starts_with("account:");
+        let of = |(n, o): (usize, &Opt)| {
+            let (text, note) = match act(self, &json!({ "choice": n }), true).ok()? {
+                // (Else the sentence made from its label, which says no more.)
+                Act::Send { text, .. } if account || self.own_words(o).is_some() => (text, ""),
+                Act::Requeue { text, .. } => (again(&text), ""),
+                // (A revision's two buttons say what they do.)
+                Act::Plan { question, answer, .. } if !question.starts_with("rev:") => (answer, ""),
+                Act::ClaudeCode { version, look: true, .. } => (crate::claude_code::finding_of(&version, self.read(), "").what, crate::claude_code::LOOK_DOES),
+                _ => return None,
+            };
+            Some(Sends { choice: Some(n), ..Sends::more("", &o.label, text, note)? })
+        };
+        let options = self.options.iter().enumerate().filter(|_| own).filter_map(of);
+        self.sends.iter().cloned().chain(options).chain(self.prs.iter().filter_map(|p| p.repair.clone())).collect()
+    }
+
+    /// Whether answer `n` still sends what its card showed: `shown`, the text
+    /// of its entry there (`""`: it had none), or a list with each question's.
+    pub fn sends_still(&self, n: usize, shown: &Value) -> bool {
+        let shown = shown.as_array().cloned().unwrap_or_else(|| vec![shown.clone()]);
+        let now: Vec<Value> = self.sends_now().into_iter().filter(|s| s.choice == Some(n)).map(|s| json!(s.text)).collect();
+        shown.into_iter().filter(|t| t != "").eq(now)
     }
 
     /// How it stands now, as far as a hold minds (`Hold::seen`).
@@ -763,6 +987,11 @@ impl Decision {
         self.sessions.iter().filter(|w| w.waiting).count()
     }
 
+    /// When it asked last: as it came, or as it came back.
+    pub fn asked_ms(&self) -> u64 {
+        self.first_ms.max(self.again.as_ref().map_or(0, |a| a.at_ms))
+    }
+
     /// Sessions waiting x how long they have (in ms, so a minute is not a step).
     pub fn weight(&self, now: u64) -> u64 {
         self.waiting() as u64 * now.saturating_sub(self.first_ms)
@@ -810,6 +1039,8 @@ impl Decision {
             (false, true) => rest,
             (false, false) => format!("{rest}\n\n{}", self.detail),
         };
+        // (What a PR's own button sends stands with what the others do.)
+        let prs: Vec<PrRef> = self.prs.iter().map(|p| PrRef { repair: None, ..p.clone() }).collect();
         json!({
             "id": self.id,
             "key": self.key,
@@ -822,12 +1053,13 @@ impl Decision {
             "detail": detail,
             "summary": crate::gist::summary(self),
             "full": crate::gist::more(self),
+            "sends": self.sends_now(),
             "why": self.why,
             "does": crate::stakes::does(self),
             "options": options,
             "scores": self.scores,
             "pick": self.pick().map(|o| o.label.clone()),
-            "prs": self.prs,
+            "prs": prs,
             "question_id": self.question_id,
             "task": self.task,
             "first_ms": self.first_ms,
@@ -871,6 +1103,19 @@ impl Decision {
             pick
         )
     }
+}
+
+/// The tower's own cards, by their `why`: an answer there is something the
+/// tower does itself (or the user), and no session is sent words.
+fn towers_own(why: &str) -> bool {
+    [REOPEN_WHY, ACCOUNTS_WHY, PLAN_WHY, HERDR_WHY, DISK_WHY, UNREAD_WHY, RESTART_WHY, ALWAYS_WHY, CLAUDE_CODE_WHY].contains(&why)
+}
+
+/// What the session of a failed task hears when it is to try again (`text`:
+/// more words for it), in the user's words: the queue takes the same
+/// instruction again for a retry of its own.
+pub fn again(text: &str) -> String {
+    if text.is_empty() { ONCE_MORE.into() } else { format!("{THEY_SAY}{text}") }
 }
 
 /// What the user always decides, whatever rule there is: deploys and
@@ -922,7 +1167,7 @@ pub fn rule_for(kind: Kind, why: &str, title: &str, space: Option<&str>, answer:
         return None;
     }
     // What to put back after a restart, and waiting for an account's reset, are asked each time.
-    if why == REOPEN_WHY || why == ACCOUNTS_WHY || why == PLAN_WHY || why == HERDR_WHY || why == DISK_WHY || why == ALWAYS_WHY || why == CLAUDE_CODE_WHY {
+    if towers_own(why) {
         return None;
     }
     if always_yours(title) || always_yours(why) || always_yours(answer) {
@@ -1131,6 +1376,8 @@ pub struct Asked {
     pub reading: bool,
     pub why: String,
     pub options: Vec<Opt>,
+    /// What they send beyond their labels (`sends_of`). A permission's has none.
+    pub sends: Vec<Sends>,
     pub tabs: usize,
     /// Its answer is going in.
     pub answering: bool,
@@ -1163,8 +1410,8 @@ pub fn options_of(set: &QuestionSet) -> Vec<Opt> {
         let n = (0..tabs).map(|t| of(t).len()).min().unwrap_or(0);
         // The dialog's own words for what a recommendation picks there (one number, or several to tick).
         let picks = |t: usize, r: &crate::questions::Rec| -> Vec<String> {
-            let picked = r.choice.as_array().cloned().unwrap_or_else(|| vec![r.choice.clone()]);
-            picked.iter().filter_map(|c| set.tabs[t].options.get(c.as_u64()? as usize)).map(|o| o.label.trim().to_string()).filter(|l| l != r.label.trim()).collect()
+            let picked = picked(set, t, r).map(|(there, _)| there).unwrap_or_default();
+            picked.into_iter().filter(|l| l != r.label.trim()).collect()
         };
         if n > 0 {
             return (0..n)
@@ -1191,6 +1438,38 @@ pub fn options_of(set: &QuestionSet) -> Vec<Opt> {
             .collect(),
         _ => vec![],
     }
+}
+
+/// What the recommendation `r` picks in the dialog's question `t`, in the
+/// dialog's words, and what it types there: read as its press reads it
+/// (`questions::pick_of`), whatever form it was written in.
+fn picked(set: &QuestionSet, t: usize, r: &crate::questions::Rec) -> Option<(Vec<String>, Option<String>)> {
+    let tab = set.tabs.get(t)?;
+    let answer = crate::questions::Answer { tab: t, choice: r.choice.clone(), attachments: vec![] };
+    let p = crate::questions::pick_of(&answer, tab).ok()?;
+    Some((p.options.iter().map(|i| tab.options[*i].label.trim().to_string()).collect(), p.other))
+}
+
+/// What the tower's answers to a question or a prompt send where that isn't
+/// their label (`Sends::more`): the words they type, or what they pick in its
+/// dialog, as a button with its own words says it (`questions::own_button`).
+/// In the order of the questions, whatever order the tower answered them in. Of
+/// each question's every answer, as the card shows them (`options_of` keeps
+/// only those all its questions have).
+fn sends_of(set: &QuestionSet) -> Vec<Sends> {
+    let of = |t: usize, n: usize, r: &crate::questions::Rec| {
+        let tab = set.tabs.get(t)?;
+        let answer = crate::questions::Answer { tab: t, choice: r.choice.clone(), attachments: vec![] };
+        let p = crate::questions::pick_of(&answer, tab).ok()?;
+        let says = |l: &str| crate::questions::says_there(set, tab, l).to_string();
+        let picks = p.options.iter().map(|i| says(&crate::questions::own_button(set, tab, *i).0));
+        let sent = picks.chain(p.other).collect::<Vec<_>>().join(" · ");
+        let more = Sends::more(if set.tabs.len() > 1 { &tab.question } else { "" }, &says(&r.label), sent, "")?;
+        Some(Sends { tab: Some(t), choice: Some(n), label: r.label.trim().into(), ..more })
+    };
+    let recs = set.recommendations.as_deref().unwrap_or_default();
+    let by_question = (0..set.tabs.len()).filter_map(|t| recs.iter().find(|r| r.tab == t));
+    by_question.flat_map(|r| r.options.iter().enumerate().filter_map(move |(n, o)| of(r.tab, n, o))).collect()
 }
 
 /// A question decision's title: what its dialog asks now. With several
@@ -1267,6 +1546,7 @@ pub fn asked(set: &QuestionSet) -> Option<Asked> {
         reading: set.reading,
         why: set.reason.clone(),
         options: options_of(set),
+        sends: sends_of(set),
         tabs: set.tabs.len(),
         answering: matches!(set.state.phase, Phase::Answering { .. } | Phase::Answered | Phase::Queued),
         at_ms: set.at_ms,
@@ -1964,6 +2244,9 @@ pub struct Book {
     /// daemon to tell once (`Decisions::change` takes them).
     #[serde(skip)]
     pub came_back: Vec<(String, String)>,
+    /// What is still to be said of words nobody got (`Decisions::change` does).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub owed: Vec<Owed>,
     /// The open PRs whose review is at work, as the PRs last stood (`sync_merges`).
     #[serde(skip)]
     pub at_review: Vec<AtReview>,
@@ -1974,6 +2257,23 @@ pub struct Book {
     /// work (id, `owner/name#n`), for the daemon to write down (`Decisions::change`).
     #[serde(skip)]
     pub review_held: Vec<(String, String)>,
+}
+
+/// What became of the answer of a card that is open again (`Book::answer_back`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Reopened {
+    /// It never went in: the card is as it was, on hold when it was.
+    AsItWas,
+    /// As `AsItWas`, but it was a tower's own: it had the place of nothing they typed, so
+    /// what they typed before an answer of theirs stays answered by that one.
+    Own,
+    /// It went in and never arrived. The user can't know: their phone rings (it does for
+    /// `back`), and the card is on hold no longer.
+    Lost,
+    /// The tower stopped as it went in, and nobody can tell whether it did. As `Lost`, but nothing says that it isn't there.
+    Untold,
+    /// It is there, and the user gave another one, which the card offers: on hold no longer either.
+    Another,
 }
 
 impl Book {
@@ -1990,6 +2290,15 @@ impl Book {
         };
         if !std::mem::take(&mut book.labels) {
             book.open.iter_mut().chain(&mut book.closed).for_each(Decision::labelled);
+        }
+        // (Whoever carried them out stopped with the last run. A card that was over by then gives its own back now.)
+        for d in book.open.iter_mut().chain(&mut book.closed) {
+            for n in d.nobodys.iter_mut().filter(|n| n.going) {
+                (n.going, n.cut_off) = (false, true);
+                if d.closed_ms.is_some() && d.state != State::Dismissed && !n.are_in(&d.answer) {
+                    book.owed.push(Owed { card: d.id.clone(), of: n.clone(), why: OVER.into(), ..Default::default() });
+                }
+            }
         }
         book
     }
@@ -2098,7 +2407,8 @@ impl Book {
     fn left_at(&self, a: &Asked, now: u64) -> Option<usize> {
         let i = self.closed.iter().rposition(|c| a.turn_end && c.turn_end && c.kind == a.kind && c.space == a.space && c.is_of(&a.who.address) && c.keyed(&a.key))?;
         let c = &self.closed[i];
-        let lately = c.closed_ms.is_some_and(|t| now.saturating_sub(t) < AGAIN_UNANSWERED_MS);
+        // (Not one that gave words of theirs back: they answered it, as far as they knew, so it is a new card, and said.)
+        let lately = c.closed_ms.is_some_and(|t| now.saturating_sub(t) < AGAIN_UNANSWERED_MS) && c.unheard().is_empty();
         (lately && (c.unanswered() || c.state == State::Stopped) && !self.open.iter().any(|o| o.id == c.id)).then_some(i)
     }
 
@@ -2118,14 +2428,25 @@ impl Book {
     /// The answer of `id` was taken back before it went in to `who`: it
     /// waits for the user again, asked by those, and says so (`why`). They
     /// answered it, so it isn't said again. False: no decision has that id,
-    /// or it is asked anew under another by now.
-    pub fn answer_back(&mut self, id: &str, who: &[Who], why: &str, now: u64) -> bool {
+    /// or it is asked anew under another by now. `how`: what
+    /// became of the answer.
+    pub fn answer_back(&mut self, id: &str, who: &[Who], why: &str, now: u64, how: Reopened) -> bool {
         if let Some(i) = self.closed.iter().rposition(|d| d.id == id) {
             if self.open.iter().any(|o| o.id == id || o.key == self.closed[i].key) {
                 return false;
             }
             let mut d = self.closed.remove(i);
             (d.closed_ms, d.left) = (None, None);
+            // (What nobody had was given back as it closed, but for what this answer took the place
+            // of: it is back with it, as this one isn't in. No tower was asked those meanwhile.)
+            d.before = None;
+            let since = d.else_ms;
+            let given = |at_ms: u64| since.is_none_or(|t| at_ms > t);
+            d.asked_back.retain(|a| !(a.with_nobody() && given(a.at_ms)));
+            d.nobodys.retain(|n| !n.going && !given(n.at_ms));
+            for a in d.asked_back.iter_mut().filter(|a| a.with_nobody() && a.unreached.is_empty()) {
+                (a.unreached, a.unreached_ms) = ("you answered it meanwhile".into(), Some(a.at_ms + 1));
+            }
             d.sessions = who.to_vec();
             d.told = true;
             self.open.push(d);
@@ -2134,9 +2455,37 @@ impl Book {
         d.state = State::Open;
         d.answer.clear();
         d.via.retain(|v| !who.iter().any(|w| w.address == v.session));
-        // (Its own line, with the time. Not `back`: that is "Back from hold", and rings the phone.)
-        (d.back, d.again) = (None, Some(Back { why: why.into(), at_ms: now }));
+        // (Its own line, with the time. `back` is "Back from hold", and rings the phone.)
+        let line = Back { why: why.into(), at_ms: now };
+        let unasked = matches!(how, Reopened::Lost | Reopened::Untold);
+        (d.back, d.again) = (unasked.then(|| line.clone()), Some(line));
+        if !matches!(how, Reopened::AsItWas | Reopened::Own) {
+            d.hold = None;
+        }
+        // (That answer isn't in, so it has no place of theirs. While another one is carried out, that one has.)
+        if !matches!(how, Reopened::Another | Reopened::Own) {
+            if let Some(b) = &mut d.before {
+                b.else_ms = None;
+                return true;
+            }
+            d.else_ms = None;
+            // (Taken back by themselves, nothing is said: they are at the card. It gives them back when it is over by itself.)
+            if unasked {
+                let that = if how == Reopened::Lost { "that one isn't in either" } else { "nobody can tell whether that one went in" };
+                self.unread_back(id, &format!("you gave another answer meanwhile, and {that} (its card is open again)"));
+            }
+        }
         true
+    }
+
+    /// The open card `id` has the answers of `set` as it is now, with what they send, when
+    /// it is the question that stands on it: its first session's (`sync_questions`).
+    pub fn offers(&mut self, id: &str, set: &QuestionSet) {
+        if let Some(d) = self.open.iter_mut().find(|d| d.id == id)
+            && d.sessions.first().is_some_and(|w| w.question_id.as_deref() == Some(&set.id))
+        {
+            (d.options, d.sends) = (options_of(set), sends_of(set));
+        }
     }
 
     /// The decision answered with the reply to the question set `set`, or
@@ -2194,11 +2543,17 @@ impl Book {
         for w in d.sessions.iter_mut() {
             w.waiting = false;
         }
-        self.closed.push(d.clone());
-        if self.closed.len() > KEEP_CLOSED {
-            let n = self.closed.len() - KEEP_CLOSED;
-            self.closed.drain(..n);
+        if state != State::Dismissed {
+            self.owed.extend(d.unheard().into_iter().map(|of| Owed { card: d.id.clone(), of, why: OVER.into(), ..Default::default() }));
         }
+        self.closed.push(d.clone());
+        // (Not one that has words of theirs behind an answer that may still come to nothing.)
+        let mut over = self.closed.len().saturating_sub(KEEP_CLOSED);
+        self.closed.retain(|d| {
+            let goes = over > 0 && !d.hides(now);
+            over -= usize::from(goes);
+            !goes
+        });
         Some(d)
     }
 
@@ -2236,15 +2591,20 @@ impl Book {
     /// The user typed `words` on `id`, and they are being read: until it is
     /// known whether they settle it, it is shown as one whose answer goes in
     /// (a merge card stays as it is: words never close it). When they were
-    /// typed, which names this reading; words typed before and still being
-    /// read are over (not on a merge card: each says something of its own there).
-    pub fn read_words(&mut self, id: &str, words: &str, now: u64) -> Option<u64> {
+    /// typed, which names this reading; words typed before are read no longer
+    /// (not on a merge card: each says something of its own there): these take
+    /// their place when they are an answer, else the user has those back. The
+    /// very same words that nobody has yet are these: said once more, not twice.
+    pub fn read_words(&mut self, id: &str, words: &str, files: &[String], now: u64) -> Option<u64> {
         let d = self.open.iter_mut().find(|d| d.id == id)?;
+        // (Before any goes: whoever still reads one of those names it by its time, and never means these.)
+        let last = d.asked_back.iter().map(|a| a.at_ms).chain(d.nobodys.iter().map(|n| n.at_ms)).max();
         if d.kind != Kind::Merge {
-            d.asked_back.retain(|a| !a.reading);
+            d.says_again(words, files);
+            d.reads_no_more();
         }
-        let at_ms = d.asked_back.last().map_or(now, |a| now.max(a.at_ms + 1));
-        d.asked_back.push(AskedBack { words: words.trim().to_string(), at_ms, reading: true, ..Default::default() });
+        let at_ms = last.map_or(now, |t| now.max(t + 1));
+        d.asked_back.push(AskedBack { words: words.trim().to_string(), files: files.to_vec(), at_ms, reading: true, ..Default::default() });
         if d.kind != Kind::Merge {
             d.state = State::Answering;
         }
@@ -2255,7 +2615,8 @@ impl Book {
     /// they are carried out now), or ask something back and the card waits for
     /// that. None: the card is over, or the user did something else with it
     /// meanwhile. Put on hold since they typed them, nothing is carried out,
-    /// and the card says so; what they asked is still asked.
+    /// and the card says so; what they asked is still asked. Until an answer is
+    /// in (`went_in`), or known not to be (`not_in`), it is one of the card's `nobodys`.
     pub fn words_read(&mut self, id: &str, at: u64, settle: bool) -> Option<Decision> {
         let d = self.open.iter_mut().find(|d| d.id == id)?;
         let i = d.asked_back.iter().position(|a| a.reading && a.at_ms == at)?;
@@ -2264,17 +2625,235 @@ impl Book {
         }
         if settle {
             let a = d.asked_back.remove(i);
+            d.nobodys.push(Nobodys { words: a.words.clone(), files: a.files.clone(), at_ms: at, going: !a.stopped, ..Default::default() });
             if a.stopped {
                 (d.back, d.again) = (None, Some(Back { why: crate::asked_back::held_line(&a.words), at_ms: at }));
+                if d.nobodys.last().is_some_and(|n| !n.on_a_line()) {
+                    self.give_back(id, at, "it was put on hold meanwhile");
+                }
+                self.unread_back(id, "it was put on hold meanwhile");
                 return None;
+            }
+            // (What they typed before that is over with it. On a merge card each says something of its own.)
+            if d.kind != Kind::Merge {
+                d.takes_place(at - 1);
             }
         } else {
             let n = d.asked_back.iter().map(|a| a.n).max().unwrap_or(0) + 1;
             let a = &mut d.asked_back[i];
             (a.reading, a.n) = (false, n);
             d.say_asked();
+            self.unread_back(id, "you typed something else on it meanwhile (its card is still open)");
         }
-        Some(d.clone())
+        self.open.iter().find(|d| d.id == id).cloned()
+    }
+
+    /// What was no longer read on the open card `id` as something newer came,
+    /// and nothing of the user's has the place of: they have it back (`why`).
+    fn unread_back(&mut self, id: &str, why: &str) {
+        let Some(d) = self.open.iter().find(|d| d.id == id) else { return };
+        let back: Vec<u64> = d.unheard().iter().filter(|n| n.unread).map(|n| n.at_ms).collect();
+        back.into_iter().for_each(|at| self.give_back(id, at, why));
+    }
+
+    /// The answer typed on `id` at `at` is not the card's any more: it went
+    /// in, or it was said already what became of it. (What it does to the words
+    /// before it is said by `answers_in` or `answers_not_else`.)
+    pub fn went_in(&mut self, id: &str, at: u64) {
+        if let Some(d) = self.open.iter_mut().chain(self.closed.iter_mut().rev()).find(|d| d.id == id) {
+            d.nobodys.retain(|n| n.at_ms != at);
+        }
+    }
+
+    /// The answer typed on `id` at `at` goes nowhere: the user has it back
+    /// (`why`), unless they dismissed the card, or typed the same in the
+    /// terminal since. (A card that is over keeps it: asked again it is a new one, `left_at`.)
+    pub fn give_back(&mut self, id: &str, at: u64, why: &str) {
+        let Some(d) = self.open.iter_mut().chain(self.closed.iter_mut().rev()).find(|d| d.id == id) else { return };
+        let Some(n) = d.nobodys.iter_mut().find(|n| n.at_ms == at) else { return };
+        n.going = false;
+        if d.state != State::Dismissed {
+            self.owed.push(Owed { card: id.to_string(), of: n.clone(), why: why.to_string(), ..Default::default() });
+        }
+        if d.closed_ms.is_none() {
+            d.nobodys.retain(|n| n.at_ms != at);
+        }
+    }
+
+    /// The answer typed on `id` at `at` couldn't go in (`why`): the card says
+    /// so, and keeps the words until somebody has them. The user has them back
+    /// at once when the card is over by now, or its line cuts them.
+    pub fn not_in(&mut self, id: &str, at: u64, why: &str, now: u64) {
+        self.answers_not_else(id);
+        let Some(d) = self.open.iter_mut().find(|d| d.id == id) else { return self.give_back(id, at, OVER) };
+        let Some(n) = d.nobodys.iter_mut().find(|n| n.at_ms == at) else { return };
+        n.going = false;
+        let (line, whole) = (crate::asked_back::not_in_line(&n.words, why), n.on_a_line());
+        self.say_on(id, &line, now);
+        if !whole {
+            self.give_back(id, at, &format!("{} (its card is still open)", why.trim_end_matches('.')));
+        }
+    }
+
+    /// The user answers `id` otherwise now: what they typed on it before is
+    /// over, and what of it is still being read is read no longer (not on a
+    /// merge card). Until it is in (`answers_in`) or refused (`answers_not_else`).
+    pub fn answers_else(&mut self, id: &str, now: u64) {
+        let Some(d) = self.open.iter_mut().find(|d| d.id == id && d.kind != Kind::Merge) else { return };
+        let last = d.asked_back.iter().map(|a| a.at_ms).chain(d.nobodys.iter().map(|n| n.at_ms)).max().unwrap_or(0);
+        d.takes_place(now.max(last));
+        if d.reads_no_more() {
+            d.state = State::Open;
+        }
+    }
+
+    /// That answer is in: what they typed before is over.
+    pub fn answers_in(&mut self, id: &str) {
+        if let Some(d) = self.open.iter_mut().chain(self.closed.iter_mut().rev()).find(|d| d.id == id) {
+            d.before = None;
+        }
+    }
+
+    /// That answer was refused: what they typed before counts again. Nobody
+    /// reads on what was being read, so the user has it back; all of it, when
+    /// the card is over by now.
+    pub fn answers_not_else(&mut self, id: &str) {
+        self.as_before(id, "that one couldn't go in either");
+    }
+
+    /// The answer that had the place of what the user typed on `id` before
+    /// isn't in after all (`how`: "that one didn't reach shop app either"),
+    /// and nothing brings its card back: what they typed before is theirs
+    /// again. (With the card back, `answer_back` does it.) Once: with several
+    /// sessions, for the first of them that didn't get it.
+    pub fn other_not_in(&mut self, id: &str, how: &str) {
+        let Some(d) = self.open.iter_mut().chain(self.closed.iter_mut().rev()).find(|d| d.id == id) else { return };
+        // (While another one is carried out, that one has the place.)
+        if let Some(b) = &mut d.before {
+            b.else_ms = None;
+            return;
+        }
+        let Some(until) = d.else_ms.take() else { return };
+        let why = format!("you gave another answer meanwhile, and {how}");
+        if d.closed_ms.is_none() {
+            self.unread_back(id, &format!("{why} (its card is still open)"));
+        } else if d.state != State::Dismissed {
+            self.hidden_back(id, until, &why);
+        }
+    }
+
+    /// What was typed on the card `id`, over by now, up to `until`: an answer
+    /// had its place as the card closed, so nobody gave it back then. (What
+    /// they typed later was given back as it closed.)
+    fn hidden_back(&mut self, id: &str, until: u64, why: &str) {
+        let Some(d) = self.closed.iter().rev().find(|d| d.id == id) else { return };
+        let hidden = d.unheard().into_iter().filter(|n| n.at_ms <= until);
+        self.owed.extend(hidden.map(|of| Owed { card: id.to_string(), of, why: why.into(), ..Default::default() }));
+    }
+
+    /// Nobody carries out any more what the last run did as it stopped, but
+    /// for what is noted elsewhere (`noted_there`, called before this): as refused.
+    pub fn nobody_carries_on(&mut self) {
+        let left: Vec<String> = self.open.iter().chain(&self.closed).filter(|d| d.before.is_some()).map(|d| d.id.clone()).collect();
+        for id in left {
+            if let Some(d) = self.open.iter_mut().chain(&mut self.closed).find(|d| d.id == id) {
+                // (Answered: it was in, and only that wasn't written down yet.)
+                d.before = d.before.take().filter(|_| d.state != State::Answered).map(|b| Before { answers: 1, ..b });
+            }
+            self.as_before(&id, "the tower stopped just then");
+        }
+    }
+
+    fn as_before(&mut self, id: &str, why: &str) {
+        let Some(d) = self.open.iter_mut().chain(self.closed.iter_mut().rev()).find(|d| d.id == id) else { return };
+        let Some(mut before) = d.before.take() else { return };
+        before.answers -= 1;
+        if before.answers > 0 {
+            d.before = Some(before);
+            return;
+        }
+        let until = std::mem::replace(&mut d.else_ms, before.else_ms);
+        if d.closed_ms.is_none() {
+            self.unread_back(id, &format!("you gave another answer meanwhile, and {why} (its card is still open)"));
+        } else if let Some(until) = until.filter(|_| d.state != State::Dismissed) {
+            self.hidden_back(id, until, OVER);
+        }
+    }
+
+    /// The user said `words` in the session's terminal: the same words, typed
+    /// on `id` and with nobody yet, are where they belong.
+    pub fn said_there(&mut self, id: &str, words: &str) {
+        let Some(d) = self.open.iter_mut().find(|d| d.id == id) else { return };
+        let same = |w: &str| crate::daemon::typed::words(w) == crate::daemon::typed::words(words);
+        let read = d.asked_back.iter().filter(|a| a.reading).count();
+        d.asked_back.retain(|a| !(a.with_nobody() && same(&a.words)));
+        d.nobodys.retain(|n| !same(&n.words));
+        if read > 0 && !d.asked_back.iter().any(|a| a.reading) && d.kind != Kind::Merge {
+            d.state = State::Open;
+        }
+    }
+
+    /// The answers the last run was carrying out as it stopped (`noted_there`
+    /// has those that are looked for elsewhere): the card says so, and the
+    /// user has the words back. (A card that is over by now gave them back as it closed.)
+    pub fn cut_off(&mut self) {
+        let mut cut: Vec<(String, u64)> = vec![];
+        for d in &mut self.open {
+            for n in d.nobodys.iter().filter(|n| n.cut_off) {
+                (d.back, d.again) = (None, Some(Back { why: crate::asked_back::cut_off_line(&n.words), at_ms: n.at_ms }));
+                cut.push((d.id.clone(), n.at_ms));
+            }
+        }
+        for (id, at) in cut {
+            self.give_back(&id, at, "its card is open again. Look there before you answer again");
+        }
+    }
+
+    /// No session is there for the answer `said` to `id`: a tower is to act on it.
+    pub fn reached_nobody(&mut self, id: &str, said: &str, now: u64) {
+        self.owed.push(Owed { card: id.to_string(), of: Nobodys { words: said.trim().to_string(), at_ms: now, ..Default::default() }, to_a_tower: true, ..Default::default() });
+    }
+
+    /// The user's answer to `id` waited in the queue as `sent`, and its task was dropped: they hear that it isn't sent.
+    pub fn dropped(&mut self, id: &str, sent: &str, now: u64) {
+        let pressed = sent == ONCE_MORE;
+        let words = if pressed { "Try again" } else { sent.strip_prefix(THEY_SAY).unwrap_or(sent) };
+        self.owed.push(Owed { card: id.to_string(), of: Nobodys { words: words.into(), at_ms: now, ..Default::default() }, why: "its task was dropped before it was sent".into(), pressed, ..Default::default() });
+    }
+
+    /// What is to be said now of words nobody got, each with its card. (To a
+    /// tower only when one can be told, `towers`.) It is owed until `said`.
+    pub fn to_say(&mut self, towers: bool) -> Vec<(Decision, Owed)> {
+        let mut all = vec![];
+        for i in 0..self.owed.len() {
+            let o = &self.owed[i];
+            if o.saying || o.to_a_tower && !towers {
+                continue;
+            }
+            let card = self.find(&o.card).cloned().unwrap_or_else(|| Decision { id: o.card.clone(), title: o.card.clone(), ..Default::default() });
+            all.push((card, o.clone()));
+            (self.owed[i].saying, self.owed[i].begun) = (true, true);
+        }
+        all
+    }
+
+    /// `o` was said.
+    pub fn said(&mut self, o: &Owed) {
+        self.owed.retain(|x| !(x.saying && x.card == o.card && x.of == o.of && x.to_a_tower == o.to_a_tower));
+    }
+
+    /// The question `set` has an answer that is noted as going in, or waits
+    /// (`said`): what becomes of it is told there. The same words of a run
+    /// that stopped are no longer the card's.
+    pub fn noted_there(&mut self, set: &str, said: &str) {
+        let has = |n: &Nobodys| n.cut_off && n.are_in(said);
+        let of = |d: &Decision| d.question_id.as_deref() == Some(set) || d.sessions.iter().any(|w| w.question_id.as_deref() == Some(set)) || d.via.iter().any(|v| v.question.as_deref() == Some(set));
+        for d in self.open.iter_mut().chain(&mut self.closed).filter(|d| of(d)) {
+            d.nobodys.retain(|n| !has(n));
+            // (It has the place of what they typed before.)
+            d.before = None;
+            self.owed.retain(|o| o.card != d.id || !has(&o.of));
+        }
     }
 
     /// A tower has the question that was typed on `id` at `at`.
@@ -2313,6 +2892,7 @@ impl Book {
     pub fn stop_reading(&mut self, id: &str) -> bool {
         let Some(d) = self.open.iter_mut().find(|d| d.id == id && d.asked_back.iter().any(|a| a.reading)) else { return false };
         d.asked_back.retain(|a| !a.reading);
+        d.nobodys.retain(|n| !n.unread);
         if d.kind != Kind::Merge {
             d.state = State::Open;
         }
@@ -2490,7 +3070,8 @@ impl Book {
         let mut over = vec![];
         for d in self.open.iter_mut().filter(|d| d.kind.asks()) {
             let mine: Vec<&Asked> = seats.iter().filter(|(_, id)| *id == d.id).map(|(a, _)| *a).collect();
-            let answering = d.state == State::Answering;
+            // (Words that are only being read are no answer that goes in.)
+            let answering = d.state == State::Answering && !d.asked_back.iter().any(|a| a.reading);
             let mut left = d.left;
             d.sessions.retain(|w| {
                 let stays = mine.iter().any(|a| a.who.address == w.address);
@@ -2519,6 +3100,7 @@ impl Book {
                 }
                 d.why = lead.why.clone();
                 d.options = lead.options.clone();
+                d.sends = lead.sends.clone();
                 d.scores = lead.scores.clone();
                 d.tabs = lead.tabs;
                 d.question_id = lead.who.question_id.clone();
@@ -2826,6 +3408,18 @@ impl Book {
         self.own_card(DISK_KEY, DISK_WHY, card, now)
     }
 
+    /// The card saying the tower's file `file` can't be read (`daemon::unread`),
+    /// as it should stand now (None: it reads, an open one stops).
+    pub fn unread(&mut self, file: &str, card: Option<crate::failover::Card>, now: u64) -> Option<Raised> {
+        self.own_card(&format!("{UNREAD_KEY}{file}"), UNREAD_WHY, card, now)
+    }
+
+    /// The card for a session that isn't as it was after its restart on a
+    /// Claude Code update (`crate::restart::card`).
+    pub fn restarted_wrong(&mut self, conversation: &str, card: Option<crate::failover::Card>, now: u64) -> Option<Raised> {
+        self.own_card(&format!("{RESTART_KEY}{conversation}"), RESTART_WHY, card, now)
+    }
+
     /// "Always do this?" for the kind of question `kind`.
     pub fn always(&mut self, kind: &str, card: crate::failover::Card, now: u64) -> Option<Raised> {
         self.own_card(&format!("{ALWAYS_KEY}{kind}"), ALWAYS_WHY, Some(card), now)
@@ -2988,7 +3582,7 @@ impl Book {
             ),
             why: "failed".into(),
             options: vec![
-                Opt { label: "Try again".into(), why: "its instruction goes to its session once more".into(), ..Default::default() },
+                Opt { label: "Try again".into(), why: "its session is told to try it once more".into(), ..Default::default() },
                 Opt { label: "Drop it".into(), why: "the task is abandoned".into(), ..Default::default() },
             ],
             task: Some(f.task),
@@ -3209,6 +3803,7 @@ impl Book {
         d.sessions.retain(|w| w.address != address);
         let over = !d.sessions.iter().any(|w| w.waiting);
         if over {
+            self.said_there(id, words);
             self.answered(id, &format!("{place}: {}", words.trim()), now);
         }
         Some(over)
@@ -3333,9 +3928,9 @@ impl Book {
         if joined && d.raised_by.is_empty() {
             d.raised_by.push("somebody else".into());
         }
-        if !d.raised_by.iter().any(|r| r == who) {
-            d.raised_by.push(who.to_string());
-        }
+        // (Whoever raised it last stands last: what comes of it is theirs.)
+        d.raised_by.retain(|r| r != who);
+        d.raised_by.push(who.to_string());
     }
 
     /// The tower `who` takes back what it raised itself, because `why` (it is
@@ -3474,6 +4069,8 @@ pub enum Act {
     Plan { plan: String, question: String, answer: String, label: String },
     /// More for a merge card's PRs: each session gets its PRs' message (address, text); the card stays open for the merge.
     PrNote { to: Vec<(String, String)>, prs: Vec<String>, text: String },
+    /// A file of the tower's can't be read: it goes on without it (`daemon::unread`), or waits.
+    Unread { file: String, without: bool, label: String },
     /// A Claude Code update's changes: looked into (a finding in the tower's own repo), or dismissed.
     ClaudeCode { version: String, look: bool, label: String },
 }
@@ -3614,7 +4211,12 @@ pub fn act(d: &Decision, body: &Value, submit: bool) -> Result<Act> {
                 }
                 (None, Some(text)) => {
                     let l = text.to_lowercase();
-                    let stop = ["stop", "leave", "no", "don't", "forget"].iter().any(|w| l.split(|c: char| !c.is_alphanumeric() && c != '\'').any(|x| x == *w));
+                    let has = |all: &[&str]| l.split(|c: char| !c.is_alphanumeric() && c != '\'').any(|x| all.contains(&x));
+                    let stop = has(&["stop", "leave", "no", "don't", "forget"]);
+                    // (Both or neither: they mean more than one of the two, and nobody else reads it.)
+                    if stop == has(&["wait", "reset", "continue", "resume", "go", "yes", "ok", "okay"]) {
+                        bail!("{}: say \"wait\" or \"leave them stopped\" (tell the tower anything else)", d.id);
+                    }
                     (!stop, text.to_string())
                 }
                 (None, None) => bail!("give {{\"choice\": n}} or {{\"other\": \"wait\" or \"leave them stopped\"}}"),
@@ -3642,6 +4244,26 @@ pub fn act(d: &Decision, body: &Value, submit: bool) -> Result<Act> {
             };
             Ok(Act::Always { kind, yes, label })
         }
+        // A file of the tower's that can't be read: put aside only on a plain word for that.
+        Kind::Choice if d.why == UNREAD_WHY => {
+            let file = d.key.strip_prefix(UNREAD_KEY).unwrap_or("").to_string();
+            let (without, label) = match (choice, other) {
+                (Some(n), _) => {
+                    let o = option(n)?;
+                    (o.text == crate::daemon::unread::WITHOUT, o.label.trim().to_string())
+                }
+                (None, Some(text)) => {
+                    let said = text.trim().trim_end_matches(['.', '!']).to_lowercase();
+                    let without = matches!(said.as_str(), "go on without it" | "go on without" | "without it" | "yes, go on without it");
+                    if !without && !matches!(said.as_str(), "wait for it" | "wait" | "keep waiting" | "no" | "no, wait") {
+                        bail!("{}: say \"wait for it\" or \"go on without it\"", d.id);
+                    }
+                    (without, text.to_string())
+                }
+                (None, None) => bail!("give {{\"choice\": 0}} (wait for it) or {{\"choice\": 1}} (go on without it)"),
+            };
+            Ok(Act::Unread { file, without, label })
+        }
         // A Claude Code update's changes: a finding for the tower's own repo, or nothing.
         Kind::Choice if d.why == CLAUDE_CODE_WHY => {
             let version = d.key.strip_prefix(CLAUDE_CODE_KEY).unwrap_or("").to_string();
@@ -3664,8 +4286,8 @@ pub fn act(d: &Decision, body: &Value, submit: bool) -> Result<Act> {
             };
             Ok(Act::ClaudeCode { version, look, label })
         }
-        // Herdr not answering, a disk almost full: the user sees to it; nothing is sent, nothing done.
-        Kind::Choice if d.why == HERDR_WHY || d.why == DISK_WHY => {
+        // Herdr not answering, a disk almost full, a session not as it was after its update: the user sees to it; nothing is sent, nothing done.
+        Kind::Choice if d.why == HERDR_WHY || d.why == DISK_WHY || d.why == RESTART_WHY => {
             let label = match (choice, other) {
                 (Some(n), _) => option(n)?.label.trim().to_string(),
                 (None, Some(text)) => text.to_string(),
@@ -3695,9 +4317,7 @@ pub fn act(d: &Decision, body: &Value, submit: bool) -> Result<Act> {
                 (Some(n), _) => {
                     let o = option(n)?;
                     let label = o.label.trim().trim_end_matches('.').to_string();
-                    // (What a button of an account-wide card would send was written for one session, and the user didn't read it.)
-                    let own = (!o.text.is_empty() && !account).then(|| o.text.clone());
-                    (own.unwrap_or_else(|| format!("About \"{about}\": the user decided: {label}.{then}")), label)
+                    (d.own_words(o).map_or_else(|| format!("About \"{about}\": the user decided: {label}.{then}"), String::from), label)
                 }
                 (None, Some(text)) => (format!("About \"{about}\": the user says: {text}{}{then}", if account && !text.ends_with(['.', '!', '?']) { "." } else { "" }), text.to_string()),
                 (None, None) => {
@@ -3865,6 +4485,206 @@ mod tests {
         // A book from before has neither, and reads the same.
         let old: Decision = serde_json::from_value(json!({ "id": "d1", "kind": "question", "title": "Ship it?", "detail": "The flag is in." })).unwrap();
         assert_eq!((old.read(), old.view(false)["summary"].as_str().unwrap(), old.view(false)["full"].as_str().unwrap()), ("The flag is in.", "The flag is in.", ""));
+    }
+
+    /// Whatever a raised card's answer sends, the card has it to read, whole
+    /// and to the letter; and only to read: the card is about what it was.
+    #[test]
+    fn a_raised_card_says_what_each_answer_sends() {
+        let long = format!("Put the summer menu online.\n\n{}Then tell the kitchen.", "- One more dish, with its picture.\n".repeat(300));
+        let marks = "See [the plan](https://example.com/plan).\n<!-- close the old page -->\nDelete src/*.tmp and __init__.py.";
+        // What stands behind "Yes", and whether that is more than "Yes".
+        let texts = [("", false), ("Yes", false), (" Yes. ", false), ("Put it online, and open it to guests as well.", true), (marks, true), (&long, true)];
+        let raise = |why: &str, text: &str, detail: &str, sends: &str| Raise {
+            by_tower: true,
+            space: Some("Shop".into()),
+            who: who("t1"),
+            why: why.into(),
+            text: text.into(),
+            detail: detail.into(),
+            options: options_from(&json!([{ "label": "Yes", "text": sends }, "Not yet"])).unwrap(),
+        };
+        for detail in ["", "The menu has 40 dishes.", &"The menu has many dishes. ".repeat(60)] {
+            let view = |sends: &str| {
+                let mut b = Book::default();
+                let id = b.raise(raise("deploy", "Put the summer menu online?", detail, sends), MIN).id;
+                (b.find(&id).unwrap().clone(), b.find(&id).unwrap().view(false))
+            };
+            let (_, plain) = view("");
+            for (sends, more) in texts {
+                let (d, v) = view(sends);
+                let Act::Send { text, .. } = act(&d, &json!({ "choice": 0 }), true).unwrap() else { panic!() };
+                let entry = json!([{ "question": "", "choice": 0, "label": "Yes", "text": text, "note": "" }]);
+                assert_eq!(v["sends"], if more { entry } else { json!([]) });
+                assert!(d.sends_still(1, &json!("")) && d.sends_still(0, &json!("")) != more && (!more || d.sends_still(0, &json!(text))));
+                assert_eq!((&v["detail"], &v["full"], &v["summary"]), (&plain["detail"], &plain["full"], &plain["summary"]));
+            }
+        }
+        // Over, it sends nothing any more.
+        let mut b = Book::default();
+        let id = b.raise(raise("deploy", "Put the summer menu online?", "", "Put it online."), MIN).id;
+        b.answered(&id, "Yes", 2 * MIN);
+        assert_eq!(b.find(&id).unwrap().view(false)["sends"], json!([]));
+    }
+
+    /// On a card for the whole account a sentence goes with every answer. What
+    /// its buttons send stays the same when another session adds to the card,
+    /// so a press on it still counts.
+    #[test]
+    fn a_card_for_the_whole_account_says_what_every_answer_sends() {
+        let raise = |who: &str, text: &str, detail: &str, sends: &str| Raise {
+            by_tower: true,
+            space: Some(who.into()),
+            who: Some(Who::new(who, who)),
+            why: "money".into(),
+            text: text.into(),
+            detail: detail.into(),
+            options: options_from(&json!([{ "label": "Go on", "text": sends }, "Leave it"])).unwrap(),
+        };
+        let mut b = Book::default();
+        let id = b.raise(raise("t1", "GitHub Actions billing: the payment failed and no job starts. Go on without checks?", "", "Go on, and skip the checks."), MIN).id;
+        let sends = |b: &Book| b.find(&id).unwrap().view(false)["sends"].clone();
+        let first = sends(&b);
+        for (n, label) in ["Go on", "Leave it"].into_iter().enumerate() {
+            let Act::Send { text, .. } = act(b.find(&id).unwrap(), &json!({ "choice": n }), true).unwrap() else { panic!() };
+            assert_eq!(first[n], json!({ "question": "", "choice": n, "label": label, "text": text, "note": "" }));
+            assert!(!text.contains("skip") && text.contains(&format!("the user decided: {label}. Several sessions hear this.")), "{text}");
+        }
+        let more = b.raise(raise("t2", "GitHub Actions won't start: the payment failed. Merge the menu without its checks?", "The menu's checks never ran.", "Merge it."), 2 * MIN);
+        assert_eq!((more.id.as_str(), b.find(&id).unwrap().sessions.len()), (id.as_str(), 2));
+        assert_eq!(sends(&b), first);
+    }
+
+    /// A merge card carries what the button of each of its PRs sends, once, and named by its PR.
+    #[test]
+    fn a_merge_card_says_what_a_prs_own_button_sends() {
+        let back = crate::fixes::Fix { what: "conflicts".into(), back: Some("its session says it can't resolve it".into()), ..Default::default() };
+        let stuck = Pr { mergeable: "conflicting".into(), merge_state: "dirty".into(), fix: Some(back), ..pr(12, "dev", "t1", "Shop", "passing") };
+        let mut b = Book::default();
+        b.sync_merges(&[stuck.clone(), pr(13, "dev", "t2", "Shop", "passing")], MIN);
+        let v = b.open[0].view(false);
+        let sends = v["sends"].as_array().unwrap();
+        assert_eq!((sends.len(), v["prs"].as_array().unwrap().len()), (1, 2), "{v}");
+        assert_eq!((sends[0]["question"].as_str(), sends[0]["label"].as_str()), (Some(stuck.key().as_str()), Some("Resolve conflicts")));
+        assert!(v["prs"].as_array().unwrap().iter().all(|p| p.get("repair").is_none()));
+    }
+
+    /// The tower's answers to a question too, each question's every one.
+    #[test]
+    fn a_questions_card_says_what_each_answer_sends() {
+        let message = "The booking page is ready.\n\nShall I open it to guests? And which colour do you want?";
+        let mut set = questions::text_set("t5", "web", message, "the booking page");
+        let (tabs, recs) = questions::text_recs(&json!([
+            { "question": "Shall I open it to guests?", "options": [
+                { "label": "Yes, open it", "why": "it is tested", "choice": { "other": "Yes, open it." } },
+                { "label": "Not yet", "why": "", "choice": { "other": "Not yet. Close the old page too." } },
+                { "label": "Ask me again tomorrow", "why": "", "choice": { "other": "Wait until tomorrow, then ask again." } },
+            ] },
+            { "question": "Which colour?", "options": [{ "label": "Blue", "why": "as in the shop", "choice": { "other": "Blue, and change the shop to it." } }] },
+        ]))
+        .unwrap();
+        (set.tabs, set.recommendations) = (tabs, Some(recs));
+        set.state.decision = crate::daemon::card::Decision::Escalated;
+        let card = |set: &QuestionSet| {
+            let mut b = Book::default();
+            let id = b.sync_questions(&[asked(set).unwrap()], &|_| State::Stopped, 5).fresh[0].clone();
+            let back: Book = serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap();
+            assert_eq!(back, b);
+            b.find(&id).unwrap().view(false)["sends"].clone()
+        };
+        let entry = |tab: usize, n: usize, question: &str, label: &str, text: &str| json!({ "question": question, "tab": tab, "choice": n, "label": label, "text": text, "note": "" });
+        assert_eq!(
+            card(&set),
+            json!([
+                entry(0, 1, "Shall I open it to guests?", "Not yet", "Not yet. Close the old page too."),
+                entry(0, 2, "Shall I open it to guests?", "Ask me again tomorrow", "Wait until tomorrow, then ask again."),
+                entry(1, 0, "Which colour?", "Blue", "Blue, and change the shop to it."),
+            ])
+        );
+        // A press names what was shown for its number, in each question.
+        let mut b = Book::default();
+        let id = b.sync_questions(&[asked(&set).unwrap()], &|_| State::Stopped, 5).fresh[0].clone();
+        let d = b.find(&id).unwrap();
+        for (n, shown, same) in [
+            (0, json!(["Blue, and change the shop to it."]), true),
+            (0, json!(["", "Blue, and change the shop to it."]), true),
+            (0, json!("Blue, and change the shop to it."), true),
+            (0, json!(""), false),
+            (0, json!(["Blue."]), false),
+            (1, json!("Not yet. Close the old page too."), true),
+            (1, json!("Not yet."), false),
+        ] {
+            assert_eq!(d.sends_still(n, &shown), same, "{n}: {shown}");
+        }
+        // In the order of the questions, whatever order the tower answered them in: an app goes by the questions.
+        let mut other = set.clone();
+        other.recommendations.as_mut().unwrap().reverse();
+        assert_eq!(card(&other), card(&set));
+        // In a session's dialog: what it picks there, in the dialog's words.
+        let dialog = |choice: Value| {
+            let options = ["Keep the page", "Delete the page"].map(|l| questions::Opt { label: l.into(), ..Default::default() }).to_vec();
+            QuestionSet {
+                kind: "claude-ask".into(),
+                tabs: vec![questions::Tab { question: "What about the old page?".into(), options, allows_other: true, ..Default::default() }],
+                recommendations: Some(vec![questions::TabRecs { tab: 0, options: vec![questions::Rec { label: "Keep the page".into(), why: String::new(), choice }] }]),
+                ..set.clone()
+            }
+        };
+        assert_eq!(card(&dialog(json!(0))), json!([]));
+        // Whatever form it is written in, as its press reads it; and what it picks counts for what it does.
+        for (choice, sends) in [
+            (json!(1), "Delete the page"),
+            (json!({ "option": 1 }), "Delete the page"),
+            (json!({ "options": [1] }), "Delete the page"),
+            (json!({ "spoken": "the second one" }), "Delete the page"),
+            (json!("the second one"), "Delete the page"),
+            (json!({ "other": "Keep it, and hide it" }), "Keep it, and hide it"),
+            (json!("Keep it, and hide it"), "Keep it, and hide it"),
+        ] {
+            let set = dialog(choice.clone());
+            assert_eq!(card(&set), json!([entry(0, 0, "", "Keep the page", sends)]), "{choice}");
+            assert_eq!(options_of(&set)[0].picks, if sends == "Delete the page" { sends } else { "" }, "{choice}");
+        }
+        // A prompt's as well: a plain yes or no behind other words. One that is more than that has its own words,
+        // whole, on the button already.
+        let prompt = |label: &str, choice: usize| {
+            let own = [("Yes", ""), ("Yes, and don't ask again", "for touch in /yard"), ("No", "")];
+            let options = own.map(|(l, d)| questions::Opt { label: l.into(), description: d.into(), ..Default::default() }).to_vec();
+            let bare = QuestionSet {
+                kind: "claude-permission".into(),
+                tabs: vec![questions::Tab { question: "Do you want to proceed?".into(), options, ..Default::default() }],
+                recommendations: None,
+                ..set.clone()
+            };
+            let recs = json!([{ "tab": 0, "options": [{ "label": "Yes", "choice": 0 }, { "label": label, "choice": choice }] }]);
+            let recs = questions::plainly(&bare, questions::parse_recs(&recs, &bare).unwrap());
+            QuestionSet { recommendations: Some(recs), ..bare }
+        };
+        for (label, choice, sends) in [("Leave the archive alone", 0, Some("Yes")), ("Clear the archive", 2, Some("No")), ("No", 2, None), ("Go on", 1, None)] {
+            let set = prompt(label, choice);
+            assert_eq!(card(&set), json!(sends.map(|s| entry(0, 1, "", label, s)).into_iter().collect::<Vec<_>>()), "{label}");
+        }
+        assert!(options_of(&prompt("Go on", 1))[1].label.contains("/yard"));
+        // The key behind an option says nothing more, nor does what stands beside the prompt. (A question's
+        // "Plan (B)" is no key.)
+        for (label, own, sends) in [
+            ("Yes, proceed", "Yes, proceed (y)", None),
+            ("Yes, proceed (y)", "Yes, proceed (y)", None),
+            ("Yes", "Yes      │   ↓ 18 more", None),
+            ("Clear the archive", "Yes, proceed (y)", Some("Yes, proceed")),
+        ] {
+            let mut set = prompt(label, 0);
+            (set.kind, set.tabs[0].options[0].label) = ("codex-exec".into(), own.into());
+            set.recommendations.as_mut().unwrap()[0].options.remove(0);
+            assert_eq!(card(&set), json!(sends.map(|s| entry(0, 0, "", label, s)).into_iter().collect::<Vec<_>>()), "{label}, {own}");
+        }
+        let mut plan = dialog(json!(0));
+        plan.tabs[0].options[0].label = "Keep the page (B)".into();
+        assert_eq!(card(&plan), json!([entry(0, 0, "", "Keep the page", "Keep the page (B)")]));
+        let mut several = dialog(json!({ "options": [0, 1], "other": "and the old list" }));
+        several.tabs[0].multi = true;
+        assert_eq!(card(&several), json!([entry(0, 0, "", "Keep the page", "Keep the page · Delete the page · and the old list")]));
+        assert_eq!(options_of(&several)[0].picks, "Delete the page");
     }
 
     #[test]
@@ -4112,6 +4932,30 @@ mod tests {
         goes_on(&mut b, "", 51 * MIN);
         let late = ask(&mut b, "q7", "t2", "Please confirm the price list for the spring sale.", 51 * MIN + AGAIN_UNANSWERED_MS);
         assert!(late.0 != after.0 && !late.1);
+    }
+
+    /// Words of theirs were being read on it as it went away, so they heard that those didn't go in:
+    /// asked again it is a card of its own, and said. An answer that goes back onto the old one
+    /// finds nothing being read there.
+    #[test]
+    fn a_question_whose_card_gave_words_back_is_said_when_it_is_asked_again() {
+        for (words, how) in [(false, State::Answered), (true, State::Answered), (true, State::Stopped)] {
+            let ask = |id: &str| QuestionSet { id: id.into(), ..waits("t1", "shop api", "Shop", "Please confirm the price list for the spring sale.") };
+            let mut b = Book::default();
+            let id = b.sync_questions(&asked_all(&[ask("q1")]), &|_| how, MIN).fresh[0].clone();
+            b.claim_told(&id);
+            if words {
+                b.read_words(&id, "yes, but why in spring?", &[], MIN).unwrap();
+            }
+            assert_eq!(b.sync_questions(&[], &|_| how, 2 * MIN).closed.len(), 1);
+            assert_eq!((b.owed.len(), b.find(&id).unwrap().answer.as_str()), (usize::from(words), ""));
+            let mut late = b.clone();
+            assert!(late.answer_back(&id, &[Who::new("t1", "shop api")], "it didn't reach the session", 3 * MIN, Reopened::Lost));
+            assert_eq!((late.find(&id).unwrap().state, late.find(&id).unwrap().being_read()), (State::Open, None));
+            let ch = b.sync_questions(&asked_all(&[ask("q2")]), &|_| how, 3 * MIN);
+            let now = &b.open[0];
+            assert_eq!((now.id != id, now.told, ch.fresh.contains(&now.id)), (words, !words, true), "{words} {how:?}");
+        }
     }
 
     /// A session stands still at a prompt: asked again, even straight after
@@ -5561,6 +6405,10 @@ mod tests {
         assert!(matches!(act(&d, &json!({ "choice": 1 }), true).unwrap(), Act::Accounts { wait: false, .. }));
         assert!(matches!(act(&d, &json!({ "other": "leave them, I'll do it" }), true).unwrap(), Act::Accounts { wait: false, .. }));
         assert!(matches!(act(&d, &json!({ "other": "wait for it" }), true).unwrap(), Act::Accounts { wait: true, .. }));
+        // More than one of the two, or neither: whoever wrote it reads so, and nothing is done.
+        for more in ["wait, but leave the boat shed stopped", "use the other one"] {
+            assert!(act(&d, &json!({ "other": more }), true).unwrap_err().to_string().contains("leave them stopped"), "{more}");
+        }
         assert_eq!(rule_for(Kind::Choice, ACCOUNTS_WHY, &d.title, None, "Go on at 15:00"), None, "never made a rule");
         // Nothing waits any more: it stops.
         assert_eq!(b.accounts_out(None, 3), None);
@@ -6115,9 +6963,39 @@ mod tests {
         assert_eq!(back.fresh, vec![id.clone()], "the same card");
         let d = b.find(&id).unwrap();
         assert!(d.again.as_ref().is_some_and(|a| a.why.starts_with("Asked again")) && d.told && d.count == 2);
+        assert!(d.first_ms < 2 * MIN && d.asked_ms() == 5 * MIN, "it asks since then: {} {}", d.first_ms, d.asked_ms());
         // Long after: a new card.
         b.sync_merges(&[], 6 * MIN);
         assert_ne!(b.sync_merges(&prs, 6 * MIN + AGAIN_MS).fresh[0], id);
+    }
+
+    /// What they typed is behind an answer that waits for its session: their card is kept until that can't come
+    /// to nothing any more, however many are closed meanwhile. Any other goes as before.
+    #[test]
+    fn a_closed_card_with_words_behind_an_answer_outlives_the_others() {
+        for (typed, hours, kept) in [(true, 3, true), (true, 25, false), (false, 3, false)] {
+            let mut b = Book::default();
+            let mut close = |b: &mut Book, n: u64, now: u64, typed: bool| {
+                let text = format!("Which colour has boat {n}?");
+                let id = b.raise(Raise { detail: String::new(), space: Some("Shop".into()), who: who("t1"), why: "design".into(), text, options: vec![], by_tower: false }, now).id;
+                if typed {
+                    let at = b.read_words(&id, "blue, if there is any left", &[], now).unwrap();
+                    b.words_read(&id, at, true);
+                    b.not_in(&id, at, "the dialog was closed", now + 2);
+                }
+                b.answers_else(&id, now + 3);
+                b.answers_in(&id);
+                b.answered(&id, "Red", now + 4);
+                id
+            };
+            let id = close(&mut b, 0, 1_000, typed);
+            for n in 1..=(KEEP_CLOSED as u64 + 5) {
+                close(&mut b, n, 1_000 + hours * 3_600_000, false);
+            }
+            assert_eq!((b.find(&id).is_some(), b.closed.len()), (kept, KEEP_CLOSED), "{typed} {hours}");
+            b.other_not_in(&id, "that one didn't reach shop app");
+            assert_eq!(b.owed.iter().map(|o| o.of.words.as_str()).collect::<Vec<_>>(), if kept { vec!["blue, if there is any left"] } else { vec![] }, "{typed} {hours}");
+        }
     }
 
     #[test]
@@ -6414,5 +7292,25 @@ mod tests {
                 assert!(hidden[1..].iter().all(|h| !text.contains(h)), "round {round}: {text}");
             }
         }
+    }
+
+    #[test]
+    fn a_file_is_gone_on_without_only_on_a_plain_word_for_it() {
+        let mut b = Book::default();
+        let card = crate::daemon::unread::card(crate::daemon::unread::Kept::Reviews, std::path::Path::new("/s/reviews.json"), "08:10", "it is empty");
+        let id = b.unread("reviews", Some(card), 5).unwrap().id;
+        let d = b.open.iter().find(|d| d.id == id).unwrap().clone();
+        let said = |body: Value| match act(&d, &body, true) {
+            Ok(Act::Unread { file, without, .. }) => Some((file, without)),
+            Ok(other) => panic!("{other:?}"),
+            Err(_) => None,
+        };
+        let of = |without: bool| Some(("reviews".to_string(), without));
+        assert_eq!((said(json!({ "choice": 0 })), said(json!({ "choice": 1 })), said(json!({ "choice": 2 })), said(json!({}))), (of(false), of(true), None, None));
+        for (text, want) in [("Go on without it.", of(true)), ("without it", of(true)), ("wait", of(false)), ("No, wait!", of(false)), ("yes", None), ("don't go on without it", None), ("ok", None)] {
+            assert_eq!(said(json!({ "other": text })), want, "{text}");
+        }
+        // The tower's own card: no brain raised it, and no rule is made of it.
+        assert!(!d.raised_by_a_brain() && rule_for(d.kind, &d.why, &d.title, None, "Go on without it").is_none());
     }
 }

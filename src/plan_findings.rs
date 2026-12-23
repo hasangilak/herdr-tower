@@ -284,6 +284,8 @@ pub fn space_facts(s: &crate::spaces::Spaces, space: &str) -> Facts {
 /// What says whether a live plan may have a planner started now.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Facts {
+    /// Nothing is known of any space (their file can't be read): not closed, not open.
+    pub unknown: bool,
     /// Where its space stands (None: the tower doesn't have it). An
     /// archived one is as good as closed.
     pub space: Option<State>,
@@ -330,6 +332,7 @@ impl Tries {
 /// Why no planner is started for `p` now (None: one may be).
 pub fn waits(p: &Plan, f: &Facts, now: u64) -> Option<String> {
     match f.space {
+        _ if f.unknown => return Some("the tower can't read its file of the spaces".into()),
         _ if f.closing => return Some("its space is being closed".into()),
         None | Some(State::Closed) => return Some("its space is closed".into()),
         Some(State::Quiet) => return Some("its space is quiet: no session works there".into()),
@@ -737,5 +740,13 @@ mod tests {
         let (loud, quiet) = (urgent_note(&p, &p.findings[0], "data is lost", "No planner has it", false), urgent_note(&p, &p.findings[0], "data is lost", "No planner has it", true));
         assert!(loud.starts_with("[plan-finding] p1 f1 {") && loud.contains("urgent: data is lost. No planner has it. Tell the user now"));
         assert!(quiet.contains("say nothing to the user") && !quiet.contains("Tell the user"));
+    }
+
+    /// Nothing known of the spaces isn't "its space is closed".
+    #[test]
+    fn a_plan_waits_while_no_space_is_known() {
+        let f = Facts { unknown: true, ..Default::default() };
+        assert_eq!(waits(&Plan::default(), &f, 0).as_deref(), Some("the tower can't read its file of the spaces"));
+        assert_eq!(waits(&Plan::default(), &Facts::default(), 0).as_deref(), Some("its space is closed"));
     }
 }

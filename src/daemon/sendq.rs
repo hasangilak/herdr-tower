@@ -71,6 +71,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::arrived::{self, NotStarted};
+use super::aside::InTheWay;
 use crate::hc::SessionStatus;
 use crate::{config, hc};
 
@@ -87,6 +88,8 @@ const LOST_TRIES: usize = 3;
 const LOST_WAIT_MS: [u64; 2] = [GAP_MS, 60_000];
 /// The brain hears about a machine out of reach after this long.
 const UNREACHABLE_TELL_MS: u64 = 10 * 60_000;
+/// And about something on a free session's screen that keeps its instructions out, after this long.
+const COVERED_TELL_MS: u64 = 2 * 60_000;
 /// The same instruction again within this long is a retry, not a new one.
 const RETRY_MS: u64 = 10 * 60_000;
 /// Deliveries remembered (for retries and `after`).
@@ -297,9 +300,25 @@ pub struct Item {
     /// the user (the panel, the phone, a shell of theirs), or no instruction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
+    /// The card whose answer it is: the user's word. The same words on another
+    /// card are another answer, and no session takes it out while it goes in
+    /// by itself (`cancel_by`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<String>,
 }
 
 impl Item {
+    /// Whether a session may take it out, or send it elsewhere: not the user's answer to a card
+    /// that goes in by itself (`SendQueue::cancel_by`).
+    fn may_be_moved(&self) -> Result<()> {
+        match &self.card {
+            Some(card) if self.parked.is_none() => {
+                bail!("#{} is the user's word on card {card}, and goes in by itself: only they take it back, with Undo on its card. (A session does it on their word: `tower take-back {card} --user-said \"<what they said>\"`)", self.id)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// What typed it, for the prompt its session's hook will report (`typed`).
     fn typed_by(&self) -> String {
         match &self.by {
@@ -437,6 +456,12 @@ pub struct Delivered {
     /// (Herdr's count moved past it, or its hooks said its turn stopped since).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free_ms: Option<u64>,
+    /// The tower that gave it (`Item::by`), and when it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<(String, u64)>,
+    /// The card whose answer it was (`Item::card`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<String>,
 }
 
 impl Delivered {
@@ -533,6 +558,15 @@ fn turn_says(item: &Item, s: &Session) -> (bool, bool) {
     (moved, moved && carries(item))
 }
 
+/// Something on a free session's screen keeps out what waits for it (`Book::covered_up`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct CoveredUp {
+    since_ms: u64,
+    why: InTheWay,
+    /// Its brain heard it.
+    told: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Book {
     next_id: u64,
@@ -559,6 +593,9 @@ struct Book {
     /// Sessions in a status nothing goes into (`error`, ...), told once.
     #[serde(default)]
     stuck: BTreeMap<String, String>,
+    /// Sessions that could take what waits for them, but for something on their screen (`SendQueue::in_the_way`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    covered_up: BTreeMap<String, CoveredUp>,
     /// Parked for a week with nobody retargeting or cancelling them: out of
     /// the way, not deleted (newest last).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -594,6 +631,13 @@ impl Book {
             }),
             Err(_) => Book::default(),
         }
+    }
+
+    /// What `tower` gave `session` since `since`, oldest first: what went in, and what waits.
+    fn wrote(&self, tower: &str, session: &str, since: u64) -> Vec<String> {
+        let went_in = self.delivered.iter().filter(|d| d.session == session && d.by.as_ref().is_some_and(|(by, at)| by == tower && *at >= since)).map(|d| &d.text);
+        let waits = self.items.iter().filter(|i| i.session == session && i.by.as_deref() == Some(tower) && i.at_ms >= since).map(|i| &i.text);
+        went_in.chain(waits).cloned().collect()
     }
 
     fn save_to(&self, path: &Path) -> Result<()> {
@@ -752,9 +796,29 @@ impl Book {
     }
 
     /// What waits for `s` that was typed before, when it may take something now.
+    /// (One that waited for others first still says so: `after` is never emptied.)
     fn tried(&self, s: &Session) -> Vec<Tried> {
-        let takes = |i: &&Item| i.session == s.address && i.state() == ItemState::Waiting && (s.ready() || s.status == SessionStatus::Working && i.from.is_some());
+        let waits = |i: &Item| matches!(i.state(), ItemState::Waiting | ItemState::WaitingFor(_));
+        let takes = |i: &&Item| i.session == s.address && waits(i) && (s.ready() || s.status == SessionStatus::Working && i.from.is_some());
         self.items.iter().filter(takes).filter_map(|i| self.typed_before(i)).collect()
+    }
+
+    /// Which one is `s`'s next, if it may take one now, and whether it works
+    /// (`busy_pick`; `minutes`: the setting, read when it matters).
+    fn next_for(&mut self, s: &Session, now: u64, minutes: impl FnOnce() -> u64) -> Option<(usize, bool)> {
+        if self.may_send(s, now) {
+            return self.items.iter().position(|i| i.session == s.address && !matches!(i.state(), ItemState::Parked(_))).map(|pos| (pos, false));
+        }
+        // Only a Claude Code session, working, is worth the setting's read.
+        let asks = s.claude() && s.status == SessionStatus::Working && self.items.iter().any(|i| i.session == s.address && i.from.is_some());
+        self.busy_pick(s, now, if asks { minutes() } else { 0 }).map(|pos| (pos, true))
+    }
+
+    /// Something is typed into `s` this moment.
+    fn takes_one(&mut self, s: &Session, now: u64, minutes: impl FnOnce() -> u64) -> bool {
+        let Some((pos, _)) = self.next_for(s, now, minutes) else { return false };
+        let item = &self.items[pos];
+        !matches!(item.state(), ItemState::Claimed { .. }) && self.after_done(item) == Some(true)
     }
 
     /// `item` as something typed before, if it was.
@@ -928,6 +992,27 @@ pub struct SendQueue {
     wake: Arc<(Mutex<bool>, Condvar)>,
 }
 
+impl Book {
+    /// Which of those that go into its session `item` is (1: the next). One sent again keeps its number, not its place.
+    fn place(&self, item: &Item) -> usize {
+        1 + self.items.iter().take_while(|i| i.id != item.id).filter(|i| i.session == item.session && i.parked.is_none()).count()
+    }
+
+    /// The item `id` starts anew for the session `s`, behind what already waits for it. What its transcript has
+    /// from before `since_ms` isn't this one.
+    fn send_again(&mut self, id: u64, s: &Session, since_ms: u64) -> Result<Item> {
+        let Some(i) = self.items.iter_mut().find(|i| i.id == id) else { bail!("nothing queued with id {id}") };
+        if let Err(e) = i.apply(ItemEv::Retarget { session: s.address.clone(), name: s.name.clone(), created_ms: s.created_ms }) {
+            bail!("#{id}: {e}");
+        }
+        i.first_ms = i.first_ms.map(|t| t.max(since_ms));
+        let item = i.clone();
+        self.items.retain(|i| i.id != id);
+        self.items.push(item.clone());
+        Ok(item)
+    }
+}
+
 impl SendQueue {
     pub fn open() -> SendQueue {
         Self::at(config::state_dir().join("queue.json"))
@@ -988,13 +1073,20 @@ impl SendQueue {
 
     /// `add`, by `tower` when a tower gave it (see `Item::by`).
     pub fn add_by(&self, session: &str, text: &str, after: &[u64], tower: Option<&str>) -> Result<(Added, String, String)> {
-        self.add_as(&Herdr, session, text, after, None, tower, false)
+        self.add_as(&Herdr, session, text, after, None, tower, false, None)
     }
 
     /// `add` for something the user asks for once more: said to it in the same words a
     /// moment ago, it goes all the same (for `add` that is a retry, and nothing is sent).
     pub fn add_again(&self, session: &str, text: &str) -> Result<(Added, String, String)> {
-        self.add_as(&Herdr, session, text, &[], None, None, true)
+        self.add_as(&Herdr, session, text, &[], None, None, true, None)
+    }
+
+    /// `add` for the user's answer to `card`, which asked last at `asked_ms`: a retry is only the same
+    /// words on that card, that went in since. Two cards of one session can be answered in the same
+    /// words, and so can one that came back (a task that failed once more): it has both. (No card: `add`.)
+    pub fn add_for_card(&self, session: &str, text: &str, card: &str, asked_ms: u64) -> Result<(Added, String, String)> {
+        self.add_as(&Herdr, session, text, &[], None, None, false, Some((card, asked_ms)).filter(|c| !c.0.is_empty()))
     }
 
     /// A message for `session` from another session (see `Item::from`): the
@@ -1115,13 +1207,23 @@ impl SendQueue {
         Ok((Added::Queued { id: item.id, position: 1, status: s.status.word().to_string() }, s.address, s.name))
     }
 
+    /// The user's answer to `card` waits for its session, as `text`. (No card: a tower's own instruction.)
+    #[cfg(test)]
+    pub fn waits_for(&self, session: &str, text: &str, card: &str) -> u64 {
+        let s = Session { address: session.into(), ..Default::default() };
+        let mut b = self.lock();
+        let id = b.push(&s, text, &[], crate::history::now_ms()).id;
+        b.items.last_mut().unwrap().card = Some(card.to_string()).filter(|c| !c.is_empty());
+        id
+    }
+
     fn add_with(&self, h: &dyn Sessions, session: &str, text: &str, after: &[u64], from: Option<&crate::peers::Sender>) -> Result<(Added, String, String)> {
-        self.add_as(h, session, text, after, from, None, false)
+        self.add_as(h, session, text, after, from, None, false, None)
     }
 
     /// `again`: what went in a moment ago in the same words is no retry (`add_again`).
     #[allow(clippy::too_many_arguments)]
-    fn add_as(&self, h: &dyn Sessions, session: &str, text: &str, after: &[u64], from: Option<&crate::peers::Sender>, tower: Option<&str>, again: bool) -> Result<(Added, String, String)> {
+    fn add_as(&self, h: &dyn Sessions, session: &str, text: &str, after: &[u64], from: Option<&crate::peers::Sender>, tower: Option<&str>, again: bool, card: Option<(&str, u64)>) -> Result<(Added, String, String)> {
         let text = hc::clean(text.trim());
         if text.is_empty() {
             bail!("nothing to queue: give the instruction after the session");
@@ -1146,7 +1248,8 @@ impl SendQueue {
             Look::Gone => bail!("no session {session}"),
             Look::Unreachable(e) => bail!("can't reach {session} right now ({e}); try again in a moment"),
         };
-        if s.status == SessionStatus::Starting {
+        // (Being restarted on an update, it reports none for a moment: it waits for that.)
+        if s.status == SessionStatus::Starting && !super::restart::holds(&s.address) {
             // A first-run folder-trust question holds it (it reports no status
             // until it is past it): a yes or no to it is answered on it, by its keys.
             if let Some(yes) = trust
@@ -1167,14 +1270,14 @@ impl SendQueue {
         let now = crate::history::now_ms();
         let item = {
             let mut b = self.lock();
-            // A retry of what's already queued, or went in a moment ago: the same item.
-            if let Some(i) = b.items.iter().find(|i| i.session == s.address && i.text == text) {
-                let position = b.items.iter().filter(|j| j.session == s.address && j.parked.is_none() && j.id <= i.id).count();
-                return Ok((Added::Queued { id: i.id, position, status: s.status.word().to_string() }, s.address, s.name));
+            // A retry of what's already queued, or went in a moment ago: the same item. (Another card's answer isn't one,
+            // nor one from before its card asked again.)
+            let (card, asked_ms) = (card.map(|c| c.0), card.map_or(0, |c| c.1));
+            if let Some(i) = b.items.iter().find(|i| i.session == s.address && i.text == text && i.card.as_deref() == card && !(i.parked.is_some() && card.is_some())) {
+                return Ok((Added::Queued { id: i.id, position: b.place(i), status: s.status.word().to_string() }, s.address, s.name));
             }
-            if let Some(d) =
-                b.delivered.iter().rev().find(|d| !again && d.session == s.address && d.text == text && now.saturating_sub(d.at_ms) < RETRY_MS)
-            {
+            let same = |d: &Delivered| d.session == s.address && d.text == text && d.card.as_deref() == card && d.at_ms >= asked_ms;
+            if let Some(d) = b.delivered.iter().rev().find(|d| !again && same(d) && now.saturating_sub(d.at_ms) < RETRY_MS) {
                 return Ok((Added::Sent { id: d.id }, s.address, s.name));
             }
             for id in after {
@@ -1182,14 +1285,24 @@ impl SendQueue {
                     bail!("nothing queued or delivered with id {id} to wait for");
                 }
             }
-            let pos = b.items.len();
-            let mut item = b.push(&s, &text, after, now);
-            item.from = from.cloned();
-            item.by = tower.map(String::from);
-            b.items[pos] = item.clone();
+            let before = b.items.clone();
+            // The user's answer, given again, and the first one is parked: that one goes nowhere by itself, so it is
+            // sent again. (What came of it before its card asked again isn't this answer.)
+            let parked = b.items.iter().find(|i| card.is_some() && i.parked.is_some() && i.session == s.address && i.text == text && i.card.as_deref() == card).map(|i| i.id);
+            let item = if let Some(id) = parked {
+                b.send_again(id, &s, asked_ms)?
+            } else {
+                let pos = b.items.len();
+                let mut item = b.push(&s, &text, after, now);
+                item.from = from.cloned();
+                item.by = tower.map(String::from);
+                item.card = card.map(String::from);
+                b.items[pos] = item.clone();
+                item
+            };
             // On disk before the answer: a queued instruction survives anything after this.
             if let Err(e) = self.save(&b) {
-                b.items.retain(|i| i.id != item.id);
+                b.items = before;
                 return Err(e);
             }
             item
@@ -1205,8 +1318,7 @@ impl SendQueue {
         if b.delivered.iter().any(|d| d.id == item.id) {
             return Ok((Added::Sent { id: item.id }, s.address, s.name));
         }
-        let position = b.items.iter().filter(|j| j.session == s.address && j.parked.is_none() && j.id <= item.id).count();
-        Ok((Added::Queued { id: item.id, position: position.max(1), status: s.status.word().to_string() }, s.address, s.name))
+        Ok((Added::Queued { id: item.id, position: b.place(&item), status: s.status.word().to_string() }, s.address, s.name))
     }
 
     /// The user typed `words` in `session`'s own terminal (at `at_ms`): the
@@ -1544,6 +1656,14 @@ impl SendQueue {
 
     /// Takes one out by hand (the only way one leaves undelivered).
     pub fn cancel(&self, id: u64) -> Result<Item> {
+        self.cancel_by(id, false)
+    }
+
+    /// `cancel`, asked for by a session (a tower too) or not. The user's answer to a card that
+    /// goes in by itself is theirs to take back, not a session's: `tower take-back` asks for their
+    /// word, opens the card again, and tells them. One that is parked goes nowhere by itself: a
+    /// tower was told, and has seen to it when it takes it out.
+    pub fn cancel_by(&self, id: u64, session: bool) -> Result<Item> {
         let mut b = self.lock();
         let Some(pos) = b.items.iter().position(|i| i.id == id) else {
             if b.expired.iter().any(|i| i.id == id) {
@@ -1553,6 +1673,9 @@ impl SendQueue {
         };
         if let ItemState::Claimed { .. } = b.items[pos].state() {
             bail!("#{id} is going in right now");
+        }
+        if session {
+            b.items[pos].may_be_moved()?;
         }
         let item = b.items.remove(pos);
         b.cancelled.insert(id);
@@ -1603,28 +1726,30 @@ impl SendQueue {
         self.lock().items.iter().any(|i| i.session == to && i.at_ms >= since_ms && i.from.as_ref().is_some_and(|f| f.address == from))
     }
 
-    /// Sends a waiting (or parked) instruction to another session instead.
-    pub fn retarget(&self, id: u64, session: &str) -> Result<Item> {
-        self.retarget_with(&Herdr, id, session)
+    /// Sends a waiting (or parked) instruction to another session instead,
+    /// asked for by a session (`by_session`, as in `cancel_by`) or not.
+    pub fn retarget(&self, id: u64, session: &str, by_session: bool) -> Result<Item> {
+        self.retarget_by(&Herdr, id, session, by_session)
     }
 
+    #[cfg(test)]
     fn retarget_with(&self, h: &dyn Sessions, id: u64, session: &str) -> Result<Item> {
+        self.retarget_by(h, id, session, false)
+    }
+
+    fn retarget_by(&self, h: &dyn Sessions, id: u64, session: &str, by_session: bool) -> Result<Item> {
         let Look::Live(s) = h.look(session) else { bail!("no live session {session}") };
         let item = {
             let mut b = self.lock();
+            if let Some(i) = b.items.iter().find(|i| i.id == id && by_session) {
+                i.may_be_moved()?;
+            }
             // An expired one can be sent after all: back in the queue.
             if let Some(pos) = b.expired.iter().position(|i| i.id == id) {
                 let i = b.expired.remove(pos);
                 b.items.push(i);
             }
-            let Some(i) = b.items.iter_mut().find(|i| i.id == id) else { bail!("nothing queued with id {id}") };
-            if let Err(e) = i.apply(ItemEv::Retarget { session: s.address.clone(), name: s.name.clone(), created_ms: s.created_ms }) {
-                bail!("#{id}: {e}");
-            }
-            let item = i.clone();
-            // Behind what already waits for that session.
-            b.items.retain(|i| i.id != id);
-            b.items.push(item.clone());
+            let item = b.send_again(id, &s, 0)?;
             self.save(&b)?;
             item
         };
@@ -1709,7 +1834,13 @@ impl SendQueue {
     fn tick(&self, h: &dyn Sessions) {
         self.expire_round(h, crate::history::now_ms());
         self.start_round(h);
-        let sessions = self.lock().sessions(crate::history::now_ms());
+        let sessions = {
+            let mut b = self.lock();
+            // (Nothing waits there any more: the next one's time starts anew.)
+            let waits: BTreeSet<String> = b.covered_up.keys().filter(|s| b.waiting_for(s) > 0).cloned().collect();
+            b.covered_up.retain(|s, _| waits.contains(s));
+            b.sessions(crate::history::now_ms())
+        };
         thread::scope(|scope| {
             for session in sessions {
                 if !self.busy.lock().unwrap_or_else(|e| e.into_inner()).insert(session.clone()) {
@@ -1779,8 +1910,9 @@ impl SendQueue {
     }
 
     fn session_round(&self, h: &dyn Sessions, session: &str) {
-        // Moving to another Claude account, or waiting for one: what waits for it stays until it runs again.
-        if super::failover::holds(session) {
+        // Moving to another Claude account, waiting for one, or being restarted on
+        // an update: what waits for it stays until it runs again.
+        if super::failover::holds(session) || super::restart::holds(session) {
             return;
         }
         let now = crate::history::now_ms();
@@ -1866,6 +1998,50 @@ impl SendQueue {
         }
     }
 
+    /// What waits for `s` could go in now, and `way` says whether something
+    /// on its screen keeps it out (None: it couldn't, for another reason).
+    /// Its brain hears it once when that lasts: the session is idle, so
+    /// nothing else would say that its instructions don't arrive.
+    fn in_the_way(&self, h: &dyn Sessions, s: &Session, way: Option<Result<(), InTheWay>>, now: u64) {
+        let mut b = self.lock();
+        let why = match way {
+            Some(Err(why)) => why,
+            // (It works again: what stands there when it is free is timed anew, but the same panel isn't told twice.)
+            None if b.covered_up.get(&s.address).is_none_or(|c| c.told) => return,
+            _ => {
+                if b.covered_up.remove(&s.address).is_some() {
+                    let _ = self.save(&b);
+                }
+                return;
+            }
+        };
+        let n = b.waiting_for(&s.address);
+        let was = b.covered_up.get(&s.address).cloned();
+        let mut c = was.clone().unwrap_or(CoveredUp { since_ms: now, why, told: false });
+        c.why = why;
+        if !c.told && now.saturating_sub(c.since_ms) >= COVERED_TELL_MS {
+            c.told = true;
+            h.tell(Note {
+                space: None,
+                session: s.address.clone(),
+                name: s.name.clone(),
+                msg: format!("[queue] {} ({}) takes nothing now, with {n} instruction(s) waiting for it: {}.", s.address, s.name, why.for_the_brain(&s.address)),
+                speech: why.aloud(&s.name),
+            });
+        }
+        if was.as_ref() != Some(&c) {
+            b.covered_up.insert(s.address.clone(), c);
+            if let Err(e) = self.save(&b) {
+                eprintln!("[queue] {e:#}");
+            }
+        }
+    }
+
+    /// Why what waits for each session doesn't go in though it could, for `tower queue list`.
+    pub fn covered_up(&self) -> BTreeMap<String, String> {
+        self.lock().covered_up.iter().map(|(s, c)| (s.clone(), c.why.to_string())).collect()
+    }
+
     /// The session's next instruction, if it may take one now; or, while it
     /// works, a message from another session that may be typed in anyway
     /// (`Book::busy_pick`).
@@ -1876,23 +2052,14 @@ impl SendQueue {
         // the user's own, or a job's end, moves it too.
         let tried = self.lock().tried(s);
         let there: Vec<(u64, (bool, bool))> = tried.iter().filter_map(|t| Some((t.id, t.came(h, &s.address)?))).collect();
-        let (item, busy) = {
+        // A side question's panel on its screen would take what is typed: the tower's own is closed for
+        // it (not while the book is held), under one of the user's own it waits.
+        let due = self.lock().takes_one(s, now, || h.busy_minutes());
+        let way = due.then(|| h.make_way(&s.address));
+        self.in_the_way(h, s, way, now);
+        let (item, busy, before) = {
             let mut b = self.lock();
-            let (pos, busy) = if b.may_send(s, now) {
-                let Some(pos) = b.items.iter().position(|i| i.session == s.address && !matches!(i.state(), ItemState::Parked(_))) else { return };
-                (pos, false)
-            } else {
-                // Only a Claude Code session, working, is worth the setting's read.
-                let minutes = if s.claude() && s.status == SessionStatus::Working && b.items.iter().any(|i| i.session == s.address && i.from.is_some()) {
-                    h.busy_minutes()
-                } else {
-                    0
-                };
-                match b.busy_pick(s, now, minutes) {
-                    Some(pos) => (pos, true),
-                    None => return,
-                }
-            };
+            let Some((pos, busy)) = b.next_for(s, now, || h.busy_minutes()) else { return };
             let item = b.items[pos].clone();
             match b.after_done(&item) {
                 Some(true) => {}
@@ -1957,6 +2124,13 @@ impl SendQueue {
                     return;
                 }
             }
+            if way != Some(Ok(())) {
+                return;
+            }
+            // Its restart on an update began meanwhile (that looks for a claim here once it holds the session).
+            if super::restart::holds(&s.address) {
+                return;
+            }
             // Claimed, on disk, before it's typed.
             if let Err(e) = b.items[pos].apply(ItemEv::Claim { now_ms: now, turn: s.turn, busy }) {
                 eprintln!("[queue] not sending #{}: {e}", item.id);
@@ -1969,7 +2143,7 @@ impl SendQueue {
                 eprintln!("[queue] not sending #{}: {e:#}", item.id);
                 return;
             }
-            (b.items[pos].clone(), busy)
+            (b.items[pos].clone(), busy, (item.first_ms, item.turn_before))
         };
         // A keyed note, looked at again as it goes in: what it says may have moved on, or be moot.
         let fresh = self.fresh.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -2012,6 +2186,15 @@ impl SendQueue {
         let mut b = self.lock();
         match result {
             _ if lost => self.lost(h, &mut b, item.id, s),
+            // Somebody else is at that terminal, and not a key of it went: as if it had not been tried, or a turn
+            // the session takes meanwhile would say that it came (`turn_says`). The next round has it again.
+            Err(e) if e.is::<hc::NotFree>() => {
+                if let Some(i) = b.items.iter_mut().find(|i| i.id == item.id) {
+                    let _ = i.apply(ItemEv::Release);
+                    (i.first_ms, i.turn_before, i.busy) = (before.0, before.1, false);
+                }
+                eprintln!("[queue] #{} waits: {e:#}", item.id);
+            }
             Err(e) if !not_started => {
                 if let Some(i) = b.items.iter_mut().find(|i| i.id == item.id) {
                     let _ = i.apply(ItemEv::Failed);
@@ -2091,6 +2274,8 @@ impl SendQueue {
             at_ms: now,
             turn_before: item.turn_before,
             busy: item.busy,
+            by: item.by.clone().map(|tower| (tower, item.at_ms)),
+            card: item.card.clone(),
             ..Default::default()
         });
         if item.quiet {
@@ -2281,6 +2466,11 @@ trait Sessions: Sync {
     fn send_as(&self, session: &str, text: &str, busy: bool, _by: &str) -> Result<()> {
         self.send(session, text, busy)
     }
+    /// Makes sure that nothing on `session`'s screen takes what is typed
+    /// (`aside::make_way`). Err: something does.
+    fn make_way(&self, _session: &str) -> Result<(), InTheWay> {
+        Ok(())
+    }
     /// Whether `text`, typed into `session` at `since_ms` or later, reached
     /// it (`arrived`). None: nobody can tell.
     fn arrived(&self, _session: &str, _text: &str, _since_ms: u64) -> Option<bool> {
@@ -2331,10 +2521,23 @@ pub fn current_items() -> Vec<Item> {
     RUNNING.get().map(|q| q.items()).unwrap_or_default()
 }
 
+/// The daemon's queue is typing into `session` this moment, or typed a
+/// message in that it hasn't taken yet.
+pub fn going_in(session: &str) -> bool {
+    current_items().iter().any(|i| i.session == session && matches!(i.state(), ItemState::Claimed { .. })) || typed_in_while_working(session)
+}
+
 /// The daemon's queue typed a message into `session` while it worked, and
 /// it hasn't taken it yet: its next prompt (when that turn ends) is that one.
 pub fn typed_in_while_working(session: &str) -> bool {
     RUNNING.get().is_some_and(|q| q.lock().last_delivery(session).is_some_and(|d| d.busy && !d.finished))
+}
+
+/// A note for `session`, through the daemon's queue.
+pub fn note_to(session: &str, text: &str) {
+    if let Some(Err(e)) = RUNNING.get().map(|q| q.add_note(session, text)) {
+        eprintln!("[queue] no note for {session}: {e:#}");
+    }
 }
 
 /// How many instructions wait for each session (not parked).
@@ -2353,6 +2556,12 @@ pub fn waiting_counts() -> BTreeMap<String, usize> {
     out
 }
 
+/// What `tower` wrote to `session` since `since`, by the queue's file: it
+/// has each before it is typed. (A start asks before the queue is open.)
+pub fn wrote(tower: &str, session: &str, since: u64) -> Vec<String> {
+    Book::load_from(&config::state_dir().join("queue.json")).wrote(tower, session, since)
+}
+
 /// What waits for each session, in order (sessions to start aside).
 pub fn waiting_lines() -> BTreeMap<String, Vec<super::state::WaitingLine>> {
     RUNNING.get().map(|q| q.lock().lines()).unwrap_or_default()
@@ -2366,8 +2575,8 @@ struct Herdr;
 
 impl Sessions for Herdr {
     fn answer_trust(&self, session: &str, yes: bool) -> Result<bool> {
-        let screen = hc::run(&["read", session, "--lines", "0"])?.stdout;
-        let Some(keys) = crate::brain::trust_keys(&screen, yes) else { return Ok(false) };
+        let _typing = hc::typing_within(session, hc::HISTORY_ENDS)?;
+        let Some(keys) = hc::once_free(session, hc::HISTORY_ENDS, |s| crate::brain::trust_keys(s, yes))? else { return Ok(false) };
         let mut args = vec!["keys", session];
         args.extend(keys);
         hc::run(&args)?;
@@ -2390,9 +2599,13 @@ impl Sessions for Herdr {
         // tower's, not the user's (typed in while it works: when that turn ends).
         let id = super::typed::note_as(session, text, by, busy);
         // While it works: only if it still does as hc types (never into a dialog: hc refuses one).
-        let sent = hc::send_started(session, text, busy.then_some("working"));
+        // (Not for long: the queue's next round waits for each of this one.)
+        let sent = hc::send_started(session, text, busy.then_some("working"), hc::SOON);
         super::typed::done(id, sent.is_ok());
         if sent? { Ok(()) } else { Err(NotStarted.into()) }
+    }
+    fn make_way(&self, session: &str) -> Result<(), InTheWay> {
+        if session.contains('/') { Ok(()) } else { super::aside::make_way(session) }
     }
     fn arrived(&self, session: &str, text: &str, since_ms: u64) -> Option<bool> {
         arrived::arrived(session, text, since_ms)
@@ -2502,7 +2715,8 @@ fn option(start: &[String], name: &str) -> Option<String> {
     options(start).windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
 }
 
-/// One line per instruction waiting, for `tower queue list`.
+/// One line per instruction waiting, for `tower queue list`. (`status_of`:
+/// what its session is, and why nothing goes in though it is free.)
 pub fn describe(items: &[Item], status_of: impl Fn(&str) -> Option<String>) -> Vec<String> {
     let starts = || match crate::disk::hold() {
         Some(why) => format!("starts when it may (not now: {why})"),
@@ -2545,6 +2759,8 @@ mod tests {
         about: Mutex<Vec<Option<String>>>,
         watched: Mutex<Vec<String>>,
         send_fails: Mutex<bool>,
+        /// Somebody else is at every terminal.
+        not_free: Mutex<bool>,
         /// What went into the history: (session, text, kind).
         recorded: Mutex<Vec<(String, String, String)>>,
         peers: Mutex<Vec<crate::peers::Message>>,
@@ -2565,6 +2781,8 @@ mod tests {
         stops: Mutex<BTreeMap<String, u64>>,
         /// What reached each session whose transcript can be read, and when.
         reached: Mutex<BTreeMap<String, Vec<(u64, String)>>>,
+        /// Sessions with a side question of the user's own open on their screen.
+        panels: Mutex<BTreeSet<String>>,
         /// So many of the next texts are taken by something on the screen; whether Herdr sees that no turn starts.
         swallows: Mutex<(usize, bool)>,
     }
@@ -2586,6 +2804,7 @@ mod tests {
                 about: Default::default(),
                 watched: Default::default(),
                 send_fails: Default::default(),
+                not_free: Default::default(),
                 recorded: Default::default(),
                 peers: Default::default(),
                 level: Mutex::new(level),
@@ -2597,6 +2816,7 @@ mod tests {
                 trust: Default::default(),
                 stops: Default::default(),
                 reached: Default::default(),
+                panels: Default::default(),
                 swallows: Default::default(),
             }
         }
@@ -2682,6 +2902,9 @@ mod tests {
             if *self.send_fails.lock().unwrap() {
                 bail!("herdr is down");
             }
+            if *self.not_free.lock().unwrap() {
+                return Err(hc::NotFree::test(session));
+            }
             self.sent.lock().unwrap().push((session.into(), text.into()));
             if busy {
                 self.busy_sent.lock().unwrap().push(text.into());
@@ -2695,6 +2918,9 @@ mod tests {
                 r.push((crate::history::now_ms(), text.into()));
             }
             Ok(())
+        }
+        fn make_way(&self, session: &str) -> Result<(), InTheWay> {
+            if self.panels.lock().unwrap().contains(session) { Err(InTheWay::Theirs) } else { Ok(()) }
         }
         fn arrived(&self, session: &str, text: &str, since_ms: u64) -> Option<bool> {
             self.reached.lock().unwrap().get(session).map(|r| r.iter().any(|(at, t)| *at >= since_ms && arrived::same(text, t)))
@@ -2879,10 +3105,10 @@ mod tests {
         let (q, d) = queue();
         let h = Fake::default();
         h.sessions.lock().unwrap().insert("t5".into(), ("idle".into(), Some(5), Some(1)));
-        q.add_as(&h, "t5", "Sort the boat list.", &[], None, Some("tower-harbour"), false).unwrap();
+        q.add_as(&h, "t5", "Sort the boat list.", &[], None, Some("tower-harbour"), false, None).unwrap();
         assert_eq!(*h.by.lock().unwrap(), [super::super::typed::by_tower("tower-harbour")]);
         h.sessions.lock().unwrap().insert("t6".into(), ("working".into(), Some(6), Some(1)));
-        q.add_as(&h, "t6", "Print the tide table.", &[], None, Some("tower-harbour"), false).unwrap();
+        q.add_as(&h, "t6", "Print the tide table.", &[], None, Some("tower-harbour"), false, None).unwrap();
         drop(q);
         let q = SendQueue::at(d.0.join("queue.json"));
         let waits = q.items().into_iter().find(|i| i.session == "t6").unwrap();
@@ -2924,6 +3150,35 @@ mod tests {
         h.sessions.lock().unwrap().insert("t9".into(), ("".into(), Some(5), None));
         let err = q.add_with(&h, "t9", "yes", &[], None).unwrap_err().to_string();
         assert!(err.contains("hasn't started"), "{err}");
+    }
+
+    /// While a session is restarted on a Claude Code update nothing goes in,
+    /// not even in the moment it reports no status; all of it does afterwards, in order.
+    #[test]
+    fn what_comes_while_a_session_is_restarted_waits_for_it() {
+        use super::super::restart::hold_in_test;
+        let (q, _d) = queue();
+        let h = Fake::default();
+        h.set("rq1", "idle");
+        hold_in_test("rq1", true);
+        let (one, ..) = q.add_with(&h, "rq1", "first", &[], None).unwrap();
+        assert!(matches!(one, Added::Queued { .. }), "{one:?}");
+        h.set("rq1", "");
+        q.add_with(&h, "rq1", "second", &[], None).unwrap();
+        h.set("rq1", "idle");
+        q.tick(&h);
+        // Past the first look when the hold came: not claimed either.
+        let Look::Live(s) = h.look("rq1") else { panic!() };
+        q.deliver(&h, &s);
+        // Nor is it taken for gone, should its conversation have to be resumed.
+        let was = h.sessions.lock().unwrap().remove("rq1").unwrap();
+        q.tick(&h);
+        h.sessions.lock().unwrap().insert("rq1".into(), was);
+        assert!(h.sent.lock().unwrap().is_empty() && q.items().iter().all(|i| matches!(i.state(), ItemState::Waiting)), "{:?}", q.items());
+        hold_in_test("rq1", false);
+        q.tick(&h);
+        assert_eq!(h.sent.lock().unwrap().clone(), [("rq1".to_string(), "first".to_string())]);
+        assert_eq!(q.items().len(), 1, "the second after that one's turn");
     }
 
     /// What the user typed in a session themselves is checked against what
@@ -3142,6 +3397,37 @@ mod tests {
         q.tick(&f);
         assert_eq!(f.sent(), vec!["first", "second"]);
         assert!(q.items().is_empty());
+    }
+
+    /// Somebody else is at the session's terminal: not a key went in, so it is as if it had not been tried. A turn
+    /// the session takes meanwhile doesn't say that the message came (no transcript can say here).
+    #[test]
+    fn what_waits_for_a_terminal_was_not_typed() {
+        for before in [0, 1] {
+            let (q, _d) = queue();
+            let f = Fake::default();
+            f.set("t5", "idle");
+            // (One of them failed once before, as Herdr was down.)
+            *f.send_fails.lock().unwrap() = before == 1;
+            *f.not_free.lock().unwrap() = true;
+            q.add_with(&f, "t5", "run the tests", &[], None).unwrap();
+            *f.send_fails.lock().unwrap() = false;
+            let had = q.items()[0].clone();
+            for _ in 0..3 {
+                q.tick(&f);
+                let i = q.items()[0].clone();
+                assert_eq!((i.tries, i.sending_ms, i.first_ms, i.turn_before, i.busy), (before, None, had.first_ms, had.turn_before, false));
+            }
+            assert_eq!(had.first_ms.is_some(), before == 1);
+            if before == 0 {
+                f.turn("t5");
+            }
+            q.tick(&f);
+            assert!(f.sent().is_empty() && q.items().len() == 1, "it waits, and isn't taken for delivered");
+            *f.not_free.lock().unwrap() = false;
+            q.tick(&f);
+            assert_eq!((f.sent(), q.items().len()), (vec!["run the tests".to_string()], 0));
+        }
     }
 
     #[test]
@@ -3368,6 +3654,159 @@ mod tests {
         assert_eq!(f.sent().len(), 1);
     }
 
+    /// A start reads what a tower wrote to a session from the file: as it waits, and once it went in.
+    #[test]
+    fn what_a_tower_wrote_is_in_the_file() {
+        let (q, d) = queue();
+        let f = Fake::default();
+        f.set("t5", "working");
+        let wrote = |tower: &str, session: &str, since: u64| Book::load_from(&d.0.join("queue.json")).wrote(tower, session, since);
+        let from = crate::history::now_ms();
+        q.add_as(&f, "t5", "add a test", &[], None, Some("tower-yard"), false, None).unwrap();
+        for goes_in in [false, true] {
+            if goes_in {
+                f.set("t5", "idle");
+                q.tick(&f);
+                assert!(q.items().is_empty());
+            }
+            assert_eq!(wrote("tower-yard", "t5", from), ["add a test"], "went in {goes_in}");
+            assert!(wrote("tower-shop", "t5", from).is_empty() && wrote("tower-yard", "t6", from).is_empty() && wrote("tower-yard", "t5", crate::history::now_ms() + 1).is_empty());
+        }
+        q.add_with(&f, "t5", "and one of the user's", &[], None).unwrap();
+        assert_eq!(wrote("tower-yard", "t5", from).len(), 1);
+    }
+
+    /// Two cards of one session answered in the same words: it gets both, at once and from the queue,
+    /// also after a restart. The same card's words twice (a double click) are one.
+    #[test]
+    fn the_same_words_on_another_card_are_another_answer() {
+        for status in ["idle", "working"] {
+            let (q, _d) = queue();
+            let f = Fake::default();
+            f.set("t5", status);
+            let since = |q: &SendQueue, card: &str, asked_ms: u64| q.add_as(&f, "t5", "Go on.", &[], None, None, false, Some((card, asked_ms))).unwrap().0;
+            let answer = |q: &SendQueue, card: &str| since(q, card, 1);
+            let one = answer(&q, "d1");
+            assert_eq!(answer(&q, "d1"), one, "{status}");
+            let q = SendQueue::at(q.path.clone());
+            assert_eq!(answer(&q, "d1"), one, "{status}: read again");
+            for _ in 0..3 {
+                // (Each has its turn.)
+                f.turn("t5");
+                f.set("t5", "idle");
+                settle(&q);
+                q.tick(&f);
+                answer(&q, "d2");
+            }
+            assert_eq!(f.sent(), ["Go on.", "Go on."], "{status}");
+            // Minutes later, on the card as it was (the tower was killed before it could close it): one still.
+            q.lock().delivered.iter_mut().for_each(|d| d.at_ms -= RETRY_MS / 2);
+            let went = q.lock().delivered.iter().find(|d| d.card.as_deref() == Some("d1")).unwrap().at_ms;
+            since(&q, "d1", went);
+            assert_eq!(f.sent().len() + q.items().len(), 2, "{status}: it asked before that went in");
+            // It asked again after that, and gets the same answer: it goes in again.
+            since(&q, "d1", went + 1);
+            // A tower's own message in these words is neither.
+            q.add_with(&f, "t5", "Go on.", &[], None).unwrap();
+            assert_eq!(q.items().len() + f.sent().len(), 4, "{status}");
+        }
+        // Both wait for its turn to end.
+        let (q, _d) = queue();
+        let f = Fake::default();
+        f.set("t5", "working");
+        ["d1", "d2", "d1"].map(|card| q.add_as(&f, "t5", "Go on.", &[], None, None, false, Some((card, 1))).unwrap());
+        assert_eq!(q.items().iter().map(|i| i.card.as_deref().unwrap()).collect::<Vec<_>>(), ["d1", "d2"]);
+    }
+
+    /// An answer that is parked goes nowhere by itself. The user gives it again, in the same words: it goes in, once,
+    /// also when it had come late before its card asked again. (Late since then, it is this answer: not typed again.)
+    #[test]
+    fn a_parked_answer_given_again_goes_in() {
+        let now = crate::history::now_ms();
+        let [before, asked, since] = [now + 60_000, now + 120_000, now + 180_000];
+        for (why, came, typed) in [(ParkWhy::Gone, None, 1), (ParkWhy::NotTaken, None, 4), (ParkWhy::NotTaken, Some(before), 4), (ParkWhy::NotTaken, Some(since), 3)] {
+            let what = format!("{why:?}, came {came:?}");
+            let (q, _d) = queue();
+            let h = Fake::default();
+            h.set("t5", if why == ParkWhy::Gone { "working" } else { "idle" });
+            h.swallow("t5", 3, false);
+            let answer = |asked_ms: u64| q.add_as(&h, "t5", "Paint it blue.", &[], None, None, false, Some(("d1", asked_ms))).unwrap().0;
+            let Added::Queued { id, .. } = answer(1) else { panic!("{what}") };
+            if why == ParkWhy::Gone {
+                q.lock().items[0].parked = Some(why.clone());
+                h.swallow("t5", 0, false);
+                h.set("t5", "idle");
+            }
+            for _ in 0..5 {
+                later(&q);
+                q.tick(&h);
+            }
+            assert_eq!((h.sent().len(), q.items()[0].parked.clone()), (if why == ParkWhy::Gone { 0 } else { 3 }, Some(why.clone())), "{what}: it waits for nobody");
+            h.reached.lock().unwrap().get_mut("t5").unwrap().extend(came.map(|at| (at, "Paint it blue.".to_string())));
+            // Another card's in these words is another answer, and leaves it where it is.
+            h.set("t5", "working");
+            q.add_as(&h, "t5", "Paint it blue.", &[], None, None, false, Some(("d2", asked))).unwrap();
+            assert_eq!(q.items().iter().map(|i| (i.card.clone().unwrap(), i.parked.is_some())).collect::<Vec<_>>(), [("d1".to_string(), true), ("d2".into(), false)], "{what}");
+            q.cancel(q.items()[1].id).unwrap();
+            assert_eq!(answer(asked), Added::Queued { id, position: 1, status: "working".into() }, "{what}: the same one, first in line");
+            assert_eq!(SendQueue::at(q.path.clone()).items().iter().map(|i| (i.id, i.parked.clone())).collect::<Vec<_>>(), [(id, None)], "{what}: in the file");
+            answer(asked);
+            h.set("t5", "idle");
+            for _ in 0..3 {
+                later(&q);
+                q.tick(&h);
+            }
+            assert_eq!((h.sent().len(), q.items().len()), (typed, 0), "{what}");
+        }
+        // Another one waits for that session by then: behind it.
+        let (q, d) = queue();
+        let h = Fake::default();
+        h.set("t5", "working");
+        let answer = || q.add_as(&h, "t5", "Paint it blue.", &[], None, None, false, Some(("d1", 1)));
+        answer().unwrap();
+        q.lock().items[0].parked = Some(ParkWhy::Gone);
+        q.add_as(&h, "t5", "Two coats.", &[], None, None, false, Some(("d2", 1))).unwrap();
+        let first = q.items()[0].id;
+        assert_eq!(answer().unwrap().0, Added::Queued { id: first, position: 2, status: "working".into() });
+        assert_eq!(q.items().iter().map(|i| i.card.as_deref().unwrap()).collect::<Vec<_>>(), ["d2", "d1"]);
+        // It can't be kept: refused, and it stays as it was.
+        q.lock().items[1].parked = Some(ParkWhy::Gone);
+        let was = q.items();
+        std::fs::remove_dir_all(&d.0).unwrap();
+        std::fs::write(&d.0, "no folder").unwrap();
+        assert!(answer().is_err());
+        assert_eq!(q.items(), was);
+        std::fs::remove_file(&d.0).unwrap();
+    }
+
+    /// The user's answer that goes in by itself is taken out by them alone. One that is parked goes nowhere by
+    /// itself: whoever saw to it takes it out. What isn't an answer, anybody does.
+    #[test]
+    fn no_session_takes_the_users_answer_out_of_the_queue() {
+        let (q, _d) = queue();
+        let f = Fake::default();
+        f.set("t5", "working");
+        let add = |text: &str, card: Option<&str>| match q.add_as(&f, "t5", text, &[], None, None, false, card.map(|c| (c, 1))).unwrap().0 {
+            Added::Queued { id, .. } => id,
+            sent => panic!("it works: {sent:?}"),
+        };
+        let (mine, theirs, parked) = (add("sort the oars", None), add("Paint it blue.", Some("d1")), add("Paint it red.", Some("d2")));
+        q.lock().items[2].parked = Some(ParkWhy::Gone);
+        let no = q.cancel_by(theirs, true).unwrap_err().to_string();
+        assert!(no.contains("the user's word on card d1") && no.contains("with Undo on its card") && no.contains("tower take-back d1 --user-said"), "{no}");
+        assert_eq!(q.items().len(), 3);
+        // Nor does one send it to another session. (Where the parked one goes is a tower's to say.)
+        f.set("t6", "working");
+        let no = q.retarget_by(&f, theirs, "t6", true).unwrap_err().to_string();
+        assert!(no.contains("tower take-back d1") && q.items().iter().all(|i| i.session == "t5"), "{no}");
+        assert_eq!(q.retarget_by(&f, parked, "t6", true).unwrap().session, "t6");
+        q.lock().items.iter_mut().find(|i| i.id == parked).unwrap().parked = Some(ParkWhy::Gone);
+        for (id, session) in [(mine, true), (parked, true), (theirs, false)] {
+            assert_eq!(q.cancel_by(id, session).unwrap().id, id);
+        }
+        assert!(q.items().is_empty());
+    }
+
     /// The user asks for the same once more: it goes, though it went in a moment ago; while it waits, it is one.
     #[test]
     fn r24_asked_for_again_goes_in_again() {
@@ -3377,7 +3816,7 @@ mod tests {
         q.add_with(&f, "t5", "repair the test", &[], None).unwrap();
         assert_eq!(f.sent().len(), 1);
         f.set("t5", "working");
-        let ids = [0, 1].map(|_| match q.add_as(&f, "t5", "repair the test", &[], None, None, true).unwrap().0 {
+        let ids = [0, 1].map(|_| match q.add_as(&f, "t5", "repair the test", &[], None, None, true, None).unwrap().0 {
             Added::Queued { id, .. } => id,
             sent => panic!("it works: {sent:?}"),
         });
@@ -3557,6 +3996,47 @@ mod tests {
         assert_eq!((h.sent().len(), q.items().len(), h.recorded("delivered").len()), (2, 0, 1));
     }
 
+    /// One that waited for another first is looked for like any other: lost,
+    /// it is typed again, whatever turn ended there meanwhile; and one that
+    /// came late is delivered then, and never typed a second time.
+    #[test]
+    fn one_that_waited_for_another_is_looked_for_too() {
+        for waited in [false, true] {
+            let begin = || {
+                let (q, d) = queue();
+                let h = Fake::default();
+                h.set("t5", "working");
+                let first = q.add_with(&h, "t5", "Clean the brushes.", &[], None).unwrap().0;
+                let Added::Queued { id, .. } = first else { panic!("it was typed while the session worked") };
+                let after = if waited { vec![id] } else { vec![] };
+                q.add_with(&h, "t5", "Paint the boat shed.", &after, None).unwrap();
+                // The first one is done; the second is typed next, and doesn't arrive.
+                h.set("t5", "idle");
+                q.tick(&h);
+                h.turn("t5");
+                settle(&q);
+                h.swallow("t5", 1, false);
+                h.reached.lock().unwrap().get_mut("t5").unwrap().push((crate::history::now_ms(), "Clean the brushes.".into()));
+                q.tick(&h);
+                let left = q.items();
+                assert_eq!((h.sent().len(), left.len(), left[0].lost.len(), left[0].after.len()), (2, 1, 1, usize::from(waited)), "waited for another: {waited}");
+                (q, d, h)
+            };
+            // Lost, and a turn of the user's own ended there.
+            let (q, _d, h) = begin();
+            h.turn("t5");
+            later(&q);
+            q.tick(&h);
+            assert_eq!((h.sent().len(), h.arrived("t5", "Paint the boat shed.", 0)), (3, Some(true)), "waited for another: {waited}: it is typed again");
+            // It came late, and no turn is counted yet.
+            let (q, _d, h) = begin();
+            h.reached.lock().unwrap().get_mut("t5").unwrap().push((crate::history::now_ms(), "Paint the boat shed.".into()));
+            later(&q);
+            q.tick(&h);
+            assert_eq!((h.sent().len(), q.items().len(), h.recorded("delivered").len()), (2, 0, 2), "waited for another: {waited}: it is there already");
+        }
+    }
+
     /// A short one that came late with the word that rode with it: both went
     /// in, neither is typed again, also after a restart. A word given only
     /// after it was typed still waits for the next one.
@@ -3595,6 +4075,103 @@ mod tests {
             assert_eq!((h.sent().len(), q.items().len(), h.recorded("delivered").len()), (1, 0, 1), "restart {restart}, rode {rode}");
             assert_eq!(q.lock().riders.is_empty(), rode, "restart {restart}, rode {rode}");
         }
+    }
+
+    /// The user has a side question open there: nothing is typed under it, and
+    /// what waits goes in once it is closed.
+    #[test]
+    fn it_waits_while_a_side_question_of_the_users_is_open() {
+        let (q, _d) = queue();
+        let h = Fake::default();
+        h.set("t5", "idle");
+        h.panels.lock().unwrap().insert("t5".into());
+        assert!(matches!(q.add_with(&h, "t5", "Paint the boat shed.", &[], None).unwrap().0, Added::Queued { .. }));
+        q.tick(&h);
+        assert_eq!((h.sent().len(), q.items()[0].tries), (0, 0));
+        h.panels.lock().unwrap().clear();
+        q.tick(&h);
+        assert_eq!((h.sent().len(), q.items().len()), (1, 0));
+    }
+
+    /// Its session is idle, so nothing else says that it doesn't arrive: its
+    /// brain hears so once when the panel stays, and the list says why. Once
+    /// the panel is gone it goes in, and another one's time starts anew.
+    #[test]
+    fn what_a_panel_keeps_out_is_told_once() {
+        let (q, _d) = queue();
+        let h = Fake::default();
+        h.set("t5", "idle");
+        let panel = |on: bool| {
+            *h.panels.lock().unwrap() = if on { BTreeSet::from(["t5".to_string()]) } else { BTreeSet::new() };
+        };
+        let back = |q: &SendQueue, ms: u64| q.lock().covered_up.values_mut().for_each(|c| c.since_ms -= ms);
+        panel(true);
+        q.add_with(&h, "t5", "Paint the boat shed.", &[], None).unwrap();
+        q.add_with(&h, "t5", "Then the doors.", &[], None).unwrap();
+        q.tick(&h);
+        back(&q, COVERED_TELL_MS - 5_000);
+        q.tick(&h);
+        assert_eq!(h.notes(), Vec::<String>::new(), "somebody reads an answer: not yet");
+        back(&q, 5_000);
+        for _ in 0..3 {
+            q.tick(&h);
+            back(&q, COVERED_TELL_MS);
+        }
+        let notes = h.notes();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("[queue] t5 (") && notes[0].contains("2 instruction(s)") && notes[0].contains(&InTheWay::Theirs.for_the_brain("t5")), "{}", notes[0]);
+        assert_eq!(q.covered_up(), BTreeMap::from([("t5".to_string(), InTheWay::Theirs.to_string())]));
+        assert_eq!((h.sent().len(), q.items()[0].tries), (0, 0));
+        // The list says what keeps them out now, not what did at first.
+        let Look::Live(t5) = h.look("t5") else { panic!("it is there") };
+        for why in [InTheWay::Unread, InTheWay::Theirs] {
+            q.in_the_way(&h, &t5, Some(Err(why)), crate::history::now_ms());
+            assert_eq!(q.covered_up()["t5"], why.to_string());
+        }
+        // Told before a restart: not again after it.
+        let q = {
+            let path = q.path.clone();
+            drop(q);
+            SendQueue::at(path)
+        };
+        q.tick(&h);
+        assert_eq!(h.notes().len(), 1);
+        // Closed: it goes in.
+        panel(false);
+        q.tick(&h);
+        assert_eq!((h.sent().len(), q.covered_up().len()), (1, 0));
+        // It worked on that one. Another panel, later: not told at once.
+        h.turn("t5");
+        h.set("t5", "working");
+        q.tick(&h);
+        settle(&q);
+        panel(true);
+        h.set("t5", "idle");
+        q.tick(&h);
+        assert_eq!(q.covered_up().len(), 1);
+        assert_eq!(h.notes().iter().filter(|n| n.contains("takes nothing now")).count(), 1);
+        // It works for an hour, and a panel stands there at its end: timed from then on.
+        back(&q, 3_600_000);
+        h.set("t5", "working");
+        q.tick(&h);
+        assert!(q.covered_up().is_empty());
+        h.set("t5", "idle");
+        q.tick(&h);
+        assert_eq!(h.notes().iter().filter(|n| n.contains("takes nothing now")).count(), 1);
+        // One that was told stays told while the session works in between.
+        back(&q, COVERED_TELL_MS);
+        for status in ["idle", "working", "idle", "idle"] {
+            h.set("t5", status);
+            q.tick(&h);
+            back(&q, COVERED_TELL_MS);
+        }
+        assert_eq!(h.notes().iter().filter(|n| n.contains("takes nothing now")).count(), 2);
+        // What waited is cancelled: nothing is kept of it.
+        for i in q.items() {
+            q.cancel(i.id).unwrap();
+        }
+        q.tick(&h);
+        assert!(q.covered_up().is_empty());
     }
 
     /// Lost three times, and there after all: sent to the same session again

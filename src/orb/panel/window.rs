@@ -183,6 +183,8 @@ pub(super) struct FullUi {
     pub auto_merge: Option<bool>,
     /// Task lists for the sessions the tower starts, as just switched here (until config.toml says it too).
     pub todo_tools: Option<bool>,
+    /// Restarting idle sessions on a Claude Code update, likewise.
+    pub restart_on_update: Option<bool>,
     /// The scoring preset just picked here (until config.toml says it too).
     pub scoring: Option<String>,
     /// The bug spaces' caps just picked here: at once, and live sessions (until config.toml says them too).
@@ -274,6 +276,7 @@ impl FullUi {
             tell: None,
             auto_merge: None,
             todo_tools: None,
+            restart_on_update: None,
             scoring: None,
             bug_cap: None,
             bug_sessions: None,

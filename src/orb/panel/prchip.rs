@@ -51,6 +51,12 @@ pub(super) enum Step {
     Failed(String),
 }
 
+/// What a card says of a merge that came back with `why`: that nothing was
+/// merged, once, and never of one the tower gave no answer to.
+pub(super) fn not_merged(why: &str) -> String {
+    if why == model::UNANSWERED || why.starts_with("Not merged:") { why.into() } else { format!("Not merged: {why}") }
+}
+
 impl Panel {
     /// Merges it as confirmed (in the background), then tells the daemon.
     pub(super) fn merge_pr(&mut self, key: &str, repo: &str, number: u64, sha: &str, base: &str, override_failing: bool, cx: &mut Context<Self>) {
@@ -472,6 +478,7 @@ impl Panel {
                         None
                     }
                     Ok(r) => Some(r.error.unwrap_or_else(|| "the tower said no".into())),
+                    Err(e) if crate::protocol::unanswered(&e) => Some(model::UNANSWERED.into()),
                     Err(e) => Some(format!("the tower isn't running ({e:#})")),
                 };
                 this.act(cx, |a| {
@@ -522,7 +529,7 @@ impl Panel {
         }
         let k = key.to_string();
         let task = cx.background_executor().spawn(async move {
-            let r = crate::protocol::send(&crate::protocol::Request::ResolvePr { pr: k, by: "mac".into() });
+            let r = crate::protocol::send(&crate::protocol::Request::ResolvePr { pr: k, sends: None, by: "mac".into() });
             match r {
                 Ok(r) if r.ok => Ok(r.state.unwrap_or_default()),
                 Ok(r) => Err(r.error.unwrap_or_default()),
@@ -637,7 +644,7 @@ impl Panel {
                     // Its conflicts came back to the user: why (its session couldn't, or nobody could be asked).
                     .children(crate::fixes::line(&l.pr).map(|line| div().text_size(px(12.0)).line_height(px(16.0)).text_color(rgb(ROSE)).child(line)))
                     // Conflicts (or behind its base), nobody on them: the user has its session resolve them.
-                    .children(resolve_label(&l.pr).map(|label| {
+                    .children(crate::fixes::button(&l.pr).map(|label| {
                         let key = l.pr.key();
                         let sending = self.acts(cx).resolving.contains(&key);
                         div().mt(px(4.0)).child(
@@ -669,7 +676,7 @@ impl Panel {
         if let Some(l) = active {
             match &l.step {
                 Step::Merging => said.push(cstat_busy(format!("Merging #{}…", l.pr.number))),
-                Step::Failed(e) => said.push(cstat(format!("Not merged: {e}"), true)),
+                Step::Failed(e) => said.push(cstat(not_merged(e), true)),
                 _ => {
                     let mut line = format!("Merging #{} puts it into {} ({}).", l.pr.number, l.pr.base, l.pr.checks_line());
                     if let Some(rest) = others_line(l, &lines) {
@@ -938,6 +945,9 @@ mod tests {
         // It didn't go: another try, or leave it.
         let failed = [line(1273, "dev", "passing", Step::Failed("a review is required".into()))];
         assert_eq!(labels(&merge_acts(&failed, false, None)), ["Try again", "Cancel"]);
+        assert_eq!(not_merged("a review is required"), "Not merged: a review is required");
+        assert_eq!(not_merged("Not merged: #57 has a new commit."), "Not merged: #57 has a new commit.");
+        assert_eq!(not_merged(model::UNANSWERED), model::UNANSWERED, "whether it merges them isn't known");
     }
 
     /// "Merge all 3" is confirmed once, for the whole chain, which the tower
@@ -1182,29 +1192,12 @@ mod tests {
         let with = |came: Came, why: &str| Pr { failed: Some(Failed { sha: "a1".into(), runs: Some(vec![run("CI / test", came, why)]), ..Default::default() }), ..pr("a1", "failing") };
         let mind = |pr: &Pr| super::super::card::pr_facts(&Line { key: pr.key(), gate: crate::prs::gate(pr), pr: pr.clone(), step: Step::Idle, since: false }).1.first().map(|(_, s)| s.clone());
         let failed = with(Came::Failed, "Run npm test");
-        assert_eq!((resolve_label(&failed), mind(&failed).as_deref()), (Some("Have it repaired"), Some("A check fails: CI / test")));
+        assert_eq!((crate::fixes::button(&failed), mind(&failed).as_deref()), (Some("Have it repaired"), Some("A check fails: CI / test")));
         let never = with(Came::Never, "it was cancelled");
-        assert_eq!((resolve_label(&never), mind(&never).as_deref()), (None, Some("CI / test never ran: it was cancelled.")));
-        assert_eq!(resolve_label(&pr("a1", "failing")), None, "not read yet");
+        assert_eq!((crate::fixes::button(&never), mind(&never).as_deref()), (None, Some("CI / test never ran: it was cancelled.")));
+        assert_eq!(crate::fixes::button(&pr("a1", "failing")), None, "not read yet");
         let asked = crate::fixes::Fix { what: crate::failed::CHECKS.into(), to: "t5".into(), ..Default::default() };
-        assert_eq!(resolve_label(&Pr { fix: Some(asked), ..failed }), None, "its session is on it");
-        assert_eq!(resolve_label(&Pr { merge_state: "behind".into(), ..pr("a1", "passing") }), Some("Bring up to date"));
+        assert_eq!(crate::fixes::button(&Pr { fix: Some(asked), ..failed }), None, "its session is on it");
+        assert_eq!(crate::fixes::button(&Pr { merge_state: "behind".into(), ..pr("a1", "passing") }), Some("Bring up to date"));
     }
-}
-
-/// The button a merge card's PR gets for its conflicts: "Resolve conflicts"
-/// (or "Bring up to date", only behind its base; "Have it repaired" for a
-/// check that really failed) while nobody is on them; None when it merges
-/// cleanly or its session is fixing it.
-pub(super) fn resolve_label(pr: &Pr) -> Option<&'static str> {
-    let what = crate::fixes::for_press(pr)?;
-    // (Or somebody is being asked right now.)
-    if pr.fix.as_ref().is_some_and(|f| f.taken()) {
-        return None;
-    }
-    Some(match what {
-        "conflicts" => "Resolve conflicts",
-        crate::failed::CHECKS => "Have it repaired",
-        _ => "Bring up to date",
-    })
 }

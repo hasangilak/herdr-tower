@@ -127,12 +127,8 @@ pub fn who_is(from: Option<&str>, look: &dyn Fn(&str) -> Option<Value>) -> Calle
         if hc::name(&t) == Some(crate::brain::VOICE_NAME) {
             return Caller::Unknown;
         }
-        // `parent`: its address, or its facts.
-        let parent = t["parent"].as_str().or_else(|| t["parent"]["address"].as_str()).unwrap_or("").to_string();
-        if parent.is_empty() {
-            return Caller::User;
-        }
-        let Some(p) = look(&parent) else { return Caller::Unknown };
+        let Some(parent) = hc::parent(&t) else { return Caller::User };
+        let Some(p) = look(parent) else { return Caller::Unknown };
         t = p;
     }
     Caller::Unknown

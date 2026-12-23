@@ -2186,6 +2186,10 @@ pub struct Cmd {
     /// tower wrote), not the user's: no request of theirs, whatever they just said.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub ticket: bool,
+    /// requeue: the card the user asked for it on (`sendq::Item::card`), and when that asked last.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub card: String,
+    pub asked_ms: u64,
 }
 
 /// What a command did: its answer, the queue ids to cancel, whether the ledger changed.
