@@ -24,7 +24,8 @@
 //!
 //! It is looked for behind where the transcript ended before the first key,
 //! whatever the lines say of their time. A session that writes another
-//! transcript by then (`/clear`, a move to another account) can't be asked.
+//! transcript by then (`/clear`, a move to another account) can't be asked;
+//! one that is over is asked by the transcript it left.
 //!
 //! A dialog is answered with keys: the result of its call says whether it was
 //! (`Arrivals::result`), and one that still stands there has no answer.
@@ -183,11 +184,7 @@ impl Default for Arrivals {
                     _ => None,
                 }
             }),
-            ended: Arc::new(|address: &str| match crate::hc::lookup(address) {
-                crate::hc::Lookup::Found(t) => Ok(crate::hc::status_live(&t).ended()),
-                crate::hc::Lookup::Gone => Ok(true),
-                crate::hc::Lookup::Unreachable(_) => Err(NoWord),
-            }),
+            ended: Arc::new(|address: &str| arrived::over(&crate::hc::lookup(address))),
             look: Arc::new(|me: &Asks, address: &str| {
                 me.refresh(address);
             }),
@@ -520,8 +517,7 @@ impl Asks {
         };
         if let Some((what, why)) = over {
             let Some(kept) = self.take_going(g) else { return false };
-            self.note_going(g, "not-sent", &format!("The answer to {} didn't reach it, and its question is over ({what}): \"{}\"", g.who(), g.said()));
-            self.words_back(&kept, why);
+            self.words_back(&kept, what, why);
             return false;
         }
         let now = crate::history::now_ms();
@@ -537,9 +533,10 @@ impl Asks {
     }
 
     /// No card says that the answer `g` is lost, as its question is over
-    /// (`why`, of its session): the user has their words back, and those they
-    /// gave since, which were to stand on that card.
-    fn words_back(&self, g: &Going, why: &str) {
+    /// (`what` for the record; `why`, of its session): the user has their
+    /// words back, and those they gave since, which were to stand on that card.
+    fn words_back(&self, g: &Going, what: &str, why: &str) {
+        self.note_going(g, "not-sent", &format!("The answer to {} didn't reach it, and its question is over ({what}): \"{}\"", g.who(), g.said()));
         let since = g.also.as_ref().map(|new| format!("\n\nAnd since then: \"{}\"", new.trim())).unwrap_or_default();
         self.tell(&g.session, &format!("Your reply to {} didn't go in: {why}.\n\nYou wrote: \"{}\"{since}", g.who(), g.reply.text.trim()));
     }
@@ -738,13 +735,29 @@ impl Asks {
         (self.arrivals.look)(self, &g.session);
     }
 
+    /// Whether the answer `g` came in before its session was over. None: nobody can tell.
+    fn came_before_the_end(&self, g: &Going) -> Option<bool> {
+        let there = if g.dialog() { None } else { arrived::left_behind(&g.typed, &g.from) };
+        there.map(|there| there || (self.arrivals.by_hand)(&g.session, &g.typed, &g.from) == Some(Hand::Behind))
+    }
+
     /// The answers the last run typed and didn't see arrive: looked for once
-    /// more. One whose session is another by now is only written down.
+    /// more. When its session is over, what that left says at once whether
+    /// one came; not there, the user has their words back.
     pub(super) fn going_on(&self, saved: Vec<Going>, same: &mut dyn FnMut(&str, Option<u64>) -> bool) {
         let now = crate::history::now_ms();
         let (stay, over): (Vec<Going>, Vec<Going>) = saved.into_iter().partition(|g| same(&g.session, g.reply.created_ms));
         for g in &over {
-            self.note_going(g, "not-sent", &format!("Whether the answer to {} reached it can't be told any more, its session has ended: \"{}\"", g.who(), g.said()));
+            match self.came_before_the_end(g) {
+                // (Its card said so, and went with its session.)
+                _ if g.back_ms.is_some() => {}
+                Some(false) => {
+                    self.words_back(g, "the session has ended", ENDED);
+                    continue;
+                }
+                Some(true) => self.note_going(g, "delivered", &format!("The answer to {} reached it before it ended: \"{}\"", g.who(), g.said())),
+                None => self.note_going(g, "not-sent", &format!("Whether the answer to {} reached it can't be told any more, its session has ended: \"{}\"", g.who(), g.said())),
+            }
             // (Another one they gave meanwhile wasn't typed, that is sure: it was to stand on the card.)
             if let Some(new) = &g.also {
                 self.tell(&g.session, &format!("Your new answer to {} didn't go in: {ENDED}.\n\nYou wrote: \"{}\"", g.who(), new.trim()));
@@ -2073,8 +2086,122 @@ mod tests {
         Terminal::Live { created_ms: Some(1), status }
     }
 
+    /// A session's transcript in a file of its own, and where it ended before the answer.
+    fn transcript(name: &str) -> (std::path::PathBuf, Place) {
+        let p = std::env::temp_dir().join(format!("tower-left-{}-{name}.jsonl", std::process::id()));
+        std::fs::write(&p, "{\"type\":\"summary\"}\n").unwrap();
+        (p.clone(), Place::of(&p, true))
+    }
+
+    /// `text` came in there, said by a person.
+    fn came_in(p: &std::path::Path, text: &str) {
+        use std::io::Write;
+        let line = json!({ "type": "user", "origin": { "kind": "human" }, "timestamp": "2027-03-01T10:00:00.000Z", "message": { "role": "user", "content": text } });
+        writeln!(std::fs::OpenOptions::new().append(true).open(p).unwrap(), "{line}").unwrap();
+    }
+
+    /// The session ends as its answer goes in, gone from Herdr or finished and still listed. Asked
+    /// as it really is, by what Herdr says of it and what its transcript has.
+    #[test]
+    fn a_session_that_ended_says_by_its_transcript_whether_the_answer_came() {
+        for (n, (finished, there)) in [(false, false), (false, true), (true, false), (true, true)].into_iter().enumerate() {
+            let mut s = shed(&says(&[Some(false)]));
+            let (p, from) = transcript(&format!("ends{n}"));
+            let look = move |_: &str| if finished { crate::hc::Lookup::Found(json!({ "state": "finished", "status": null })) } else { crate::hc::Lookup::Gone };
+            s.a.arrivals.places = Arc::new(move |_: &str| vec![from.clone()]);
+            s.a.arrivals.there = Arc::new(move |a: &str, text: &str, from: &[Place]| arrived::behind_by(&look, a, text, from));
+            s.a.arrivals.ended = Arc::new(move |a: &str| arrived::over(&look(a)));
+            let (types, file) = (s.a.types.clone(), p.clone());
+            s.a.types = Arc::new(move |to: &str, text: &str| {
+                if there {
+                    came_in(&file, text);
+                }
+                types(to, text)
+            });
+            let (q, card) = s.asked(&format!("tw-land170{n}"));
+            let told = s.told();
+            s.answer(&q, YES).unwrap();
+            until(|| s.looked_for() == 0);
+            nap(120);
+            let at = format!("finished {finished}, there {there}");
+            assert_eq!((s.over(&q, &card), s.told() - told, s.requests.lock().unwrap().len()), (true, usize::from(!there), usize::from(there)), "{at}");
+            assert_eq!((s.wrote("the session has ended"), s.wrote("can't be told")), (usize::from(!there), 0), "{at}");
+            assert!(there || s.user.lock().unwrap()[told].ends_with(&format!("Your reply to boats didn't go in: it has ended.\n\nYou wrote: \"{YES}\"")), "{at}: {:?}", s.user.lock().unwrap());
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    /// The tower stopped with an answer on its way, and its session is over at the next start: what
+    /// that left says whether it came, also when another session has its address by now. Told once.
+    #[test]
+    fn a_session_that_is_over_after_a_restart_says_whether_the_answer_came() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Left {
+            /// Nothing of the answer.
+            Nothing,
+            /// The answer.
+            It,
+            /// The answer behind what stood in the input box.
+            Behind,
+            /// A transcript that wasn't surely its own.
+            Unsure,
+        }
+        let another = || Terminal::Live { created_ms: Some(2), status: SessionStatus::Idle };
+        let mut n = 0;
+        for (left, looks, other, back) in [
+            (Left::Nothing, Terminal::Gone, false, false),
+            (Left::Nothing, another(), false, false),
+            (Left::Nothing, Terminal::Gone, true, false),
+            (Left::Nothing, Terminal::Gone, false, true),
+            (Left::It, Terminal::Gone, false, false),
+            (Left::It, another(), true, false),
+            (Left::Behind, Terminal::Gone, false, false),
+            (Left::Unsure, Terminal::Gone, false, false),
+        ] {
+            n += 1;
+            let mut s = shed(&says(&[Some(false)]));
+            let (p, from) = transcript(&format!("restart{n}"));
+            let from = if left == Left::Unsure { Place::of(&p, false) } else { from };
+            s.a.arrivals.places = Arc::new(move |_: &str| vec![from.clone()]);
+            // (Its card is back before the stop, or it is looked for still.)
+            s.a.arrivals.within = if back { Duration::from_millis(50) } else { Duration::from_secs(30) };
+            (s.a.arrivals.late, s.a.waits.card_ms) = (Duration::from_secs(30), 30_000);
+            let (q, card) = s.asked(&format!("tw-land171{n}"));
+            s.answer(&q, YES).unwrap();
+            if other {
+                waits_on(s.a.the_one(&q, NO, false, |_| panic!("one goes in already")).unwrap_err());
+            }
+            if back {
+                until(|| s.back(&q, &card));
+            }
+            match left {
+                Left::It => came_in(&p, YES),
+                Left::Behind => came_in(&p, &format!("and then {YES}")),
+                Left::Nothing | Left::Unsure => {}
+            }
+            let mut next = shed(&says(&[Some(false)]));
+            next.a.arrivals.by_hand = Arc::new(arrived::by_hand);
+            restarted(&s, &next, looks.clone());
+            nap(120);
+            let at = format!("{left:?} {looks:?} other {other} back {back}");
+            let lost = left == Left::Nothing && !back;
+            assert_eq!((next.told(), next.looked_for(), next.a.list().len()), (usize::from(lost || other), 0, 0), "{at}: {:?}", next.user.lock().unwrap());
+            let what = (next.wrote("the session has ended"), next.wrote("reached it before it ended"), next.wrote("can't be told any more"));
+            assert_eq!(what, (usize::from(lost), usize::from(matches!(left, Left::It | Left::Behind)), usize::from(left == Left::Unsure)), "{at}");
+            let end = match (lost, other) {
+                (true, false) => format!("Your reply to boats didn't go in: it has ended.\n\nYou wrote: \"{YES}\""),
+                (true, true) => format!("You wrote: \"{YES}\"\n\nAnd since then: \"{NO}\""),
+                (false, true) => format!("Your new answer to boats didn't go in: it has ended.\n\nYou wrote: \"{NO}\""),
+                (false, false) => String::new(),
+            };
+            assert!(next.user.lock().unwrap().iter().all(|said| said.ends_with(&end)), "{at}: {:?}", next.user.lock().unwrap());
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
     /// The tower stops before it knew: the next one looks again. Lost: a
-    /// card. There, or nobody can tell: none. In another terminal: only a line.
+    /// card. There, or nobody can tell: none. Its session over, and nothing
+    /// noted of where its transcript ended: only a line.
     #[test]
     fn a_restart_in_between_looks_again() {
         for (n, (looks, terminal, back)) in [
