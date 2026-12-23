@@ -1873,6 +1873,8 @@ pub struct Prs {
     out: Arc<Mutex<Vec<String>>>,
     /// `File::anew_ms`.
     anew_ms: Arc<AtomicU64>,
+    /// When the user last let go of a PR's hold (`let_go`). Only for a look that began before (`hold_for`).
+    let_gos: Arc<Mutex<BTreeMap<String, u64>>>,
 }
 
 /// A merge that is out (`Prs::sets_out`), kept until it is known what came of it.
@@ -1971,6 +1973,7 @@ impl Prs {
             hold_new: Arc::default(),
             missed: Arc::default(),
             unanswered: Arc::default(),
+            let_gos: Arc::default(),
             unsaved: Arc::default(),
             out: Arc::default(),
         }
@@ -2137,7 +2140,9 @@ impl Prs {
     fn hold_for(&self, keys: &[String], since_ms: u64, unknown: bool, how: HeldAs) -> Vec<String> {
         let mark = |pr: &mut Pr| {
             let known = pr.held_ms.is_some() && pr.held_unknown == unknown;
-            if !pr.open() || known && pr.held_ms >= Some(since_ms) {
+            // (An older hold than their last word on it: read by a look just before that.)
+            let over = self.let_gos.lock().unwrap_or_else(|e| e.into_inner()).get(&pr.key()).is_some_and(|at| *at >= since_ms);
+            if !pr.open() || over || known && pr.held_ms >= Some(since_ms) {
                 return Change::None;
             }
             let as_before = known && pr.held_as == how;
@@ -2150,6 +2155,7 @@ impl Prs {
     /// The hold on the merge of `k` is over: the user pressed for it at `at_ms`. A stop of theirs stands.
     /// (A hold since then is the newer word: it stands as well.)
     pub fn let_go(&self, k: &str, at_ms: u64) {
+        self.let_gos.lock().unwrap_or_else(|e| e.into_inner()).entry(k.to_string()).and_modify(|at| *at = at_ms.max(*at)).or_insert(at_ms);
         self.change(k, |pr| {
             if pr.held_ms.is_none_or(|at| at > at_ms) {
                 return Change::None;
@@ -4454,6 +4460,13 @@ remote:   https://github.com/acme/shop/pull/new/feat/titles", "2026-12-11T10:55:
         assert_eq!(now(&keys[0]), (Some(7), false, 2));
         prs.let_go(&keys[0], 7);
         assert_eq!((now(&keys[0]), now(&keys[1])), ((None, false, 3), (None, false, 3)));
+        // (A look that read the hold just before they let go of it: that is over.)
+        assert!(prs.hold_merging(&keys, 5).is_empty() && prs.hold_merging(&keys, 7).is_empty() && prs.dismissed_merging(&keys, 6).is_empty());
+        assert_eq!((prs.hold_merging(&keys, 8), now(&keys[0])), (keys[..1].to_vec(), (Some(8), false, 4)), "a new one isn't");
+        // (A press from before that, which comes through only now, changes nothing of it.)
+        prs.let_go(&keys[0], 10);
+        prs.let_go(&keys[0], 6);
+        assert!(prs.hold_merging(&keys, 8).is_empty() && now(&keys[0]).0.is_none());
     }
 
     /// The last question before a merge, and the merge: nobody's word comes in between. A stop or a hold before it stops
