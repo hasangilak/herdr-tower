@@ -302,6 +302,13 @@ struct Real {
 }
 
 impl Real {
+    /// Its own session is there to be asked. (As it is known now: who is at
+    /// its address can have been noted in this very look.)
+    fn its_own_there(&self, pr: &Pr, live: &dyn Fn(&str) -> bool) -> bool {
+        let another = self.prs.get(&pr.key()).is_some_and(|p| p.strangers.contains(&pr.session));
+        !another && !pr.session.is_empty() && live(&pr.session)
+    }
+
     /// The queue and the cards, as `daemon::fixes` asks them.
     fn hands(&self) -> super::fixes::Real {
         super::fixes::Real { sendq: self.sendq.clone(), gh: self.prs.gh().to_path_buf(), decisions: self.decisions.clone() }
@@ -379,6 +386,12 @@ impl merges::World for Real {
         super::fixes::left_over(&self.sendq, id)
     }
 
+    fn another_there(&self, pr: &Pr, address: &str, id: u64) {
+        if super::fixes::another_there(&self.sendq, id) {
+            super::fixes::asked_there(&self.prs, &pr.key(), address);
+        }
+    }
+
     fn waits(&self, id: u64) -> bool {
         self.hands().waits(id)
     }
@@ -416,7 +429,7 @@ impl merges::World for Real {
     }
 
     fn ask(&self, pr: &Pr, text: &str) -> Result<Option<u64>> {
-        if pr.session.is_empty() || !crate::hc::is_live(&pr.session) {
+        if !self.its_own_there(pr, &crate::hc::is_live) {
             bail!("its session isn't running");
         }
         // Asked already, before the user pressed, and it hasn't read that yet: once is enough.
@@ -636,6 +649,24 @@ print("fake gh: " + " ".join(a), file=sys.stderr); sys.exit(1)
         assert!(m.prs.swap_fix(&keys[0], &None, of(7)) && m.prs.swap_fix(&keys[1], &None, of(8)));
         m.world().withdraw(7);
         assert_eq!([0, 1].map(|n| m.prs.get(&keys[n]).unwrap().fix), [None, of(8)]);
+    }
+
+    /// A chain's request is left in the queue, and another session is at its address: the PR knows it, once.
+    #[test]
+    fn a_chain_notes_that_another_session_is_there() {
+        let (dir, m, keys, _) = card_of_three("another-there", [("a1", "CLEAN"), ("b1", "CLEAN"), ("c1", "CLEAN")]);
+        let item = |id: u64, why: &str| json!({ "id": id, "session": "t5", "name": "shop", "text": "fix it", "at_ms": 1, "parked": why, "parked_ms": 5 });
+        std::fs::write(dir.join("queue.json"), json!({ "next_id": 9, "items": [item(7, "replaced"), item(8, "gone")] }).to_string()).unwrap();
+        let m = Merges { sendq: SendQueue::at(dir.join("queue.json")), ..m };
+        let of = |n: usize| m.prs.get(&keys[n]).unwrap().strangers;
+        for (n, id) in [(0, 7), (0, 7), (1, 8)] {
+            m.world().another_there(&m.prs.get(&keys[n]).unwrap(), "t5", id);
+        }
+        assert_eq!((of(0), of(1)), (vec!["t5".to_string()], vec![]));
+        // (The look the chain goes by is older than that.)
+        let there = |n: usize, session: &str| m.world().its_own_there(&Pr { session: session.into(), strangers: vec![], ..m.prs.get(&keys[n]).unwrap() }, &|_| true);
+        assert_eq!([there(0, "t5"), there(0, "t6"), there(1, "t5"), there(1, "")], [false, true, true, false]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Every chain's thread has ended.

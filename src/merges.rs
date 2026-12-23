@@ -511,6 +511,8 @@ pub trait World {
     fn ask(&self, pr: &Pr, text: &str) -> anyhow::Result<Option<u64>>;
     /// Whether that message was still waiting when its session ended.
     fn left_over(&self, id: u64) -> bool;
+    /// ... If another session is at `address` now, that one is never asked about `pr`: noted.
+    fn another_there(&self, pr: &Pr, address: &str, id: u64);
     /// The request `id` still waits in its session's queue, unread.
     fn waits(&self, id: u64) -> bool;
     /// It is being typed in right now: read or not shows in a moment, and it can't be taken back until then.
@@ -555,6 +557,7 @@ fn follow(link: &mut Link, pr: &Pr, w: &dyn World, now: u64) {
         }
     } else if w.left_over(id) {
         // Its session ended before it read it: taken back, and asked anew once it is there again.
+        w.another_there(pr, &link.to, id);
         take_back(link, w);
         (link.fix, link.gone_ms) = (None, Some(now));
     } else {
@@ -799,6 +802,8 @@ mod tests {
         /// Whether it is being typed in, look by look (then: it isn't).
         typed: RefCell<VecDeque<bool>>,
         gone: RefCell<VecDeque<bool>>,
+        /// Whose address was looked at for another session, once a request was left over.
+        others: RefCell<Vec<String>>,
         /// What a newer head commit brings, and how often that was asked.
         brings: RefCell<BTreeMap<String, Brings>>,
         weighed: std::cell::Cell<u32>,
@@ -891,6 +896,9 @@ mod tests {
         fn left_over(&self, id: u64) -> bool {
             // (Only the first: it is there again for the next.)
             self.unread && id == 7 && !self.did.borrow().iter().any(|d| d == "withdraw 7")
+        }
+        fn another_there(&self, pr: &Pr, address: &str, id: u64) {
+            self.others.borrow_mut().push(format!("#{} {address} {id}", pr.number));
         }
         fn waits(&self, _: u64) -> bool {
             let n = self.reads.get();
@@ -1080,6 +1088,7 @@ mod tests {
         let w = Fake { queued: Some(7), unread: true, away: std::cell::Cell::new(looks as u32 - 1), ..Default::default() };
         let (did, _) = run(&w, vec![conflicts("a1"); looks + 4].into_iter().chain([clean.clone()]).collect());
         assert!(did[0] == "withdraw 7" && did[1].starts_with("ask t1 to fix #1"), "{did:?}");
+        assert_eq!(*w.others.borrow(), ["#1 t1 7"], "whether another session is there now is looked at before it is taken back");
         // Not within three minutes: back.
         let w = Fake { queued: Some(7), unread: true, away: std::cell::Cell::new(u32::MAX), ..Default::default() };
         let (did, end) = run(&w, vec![conflicts("a1")]);

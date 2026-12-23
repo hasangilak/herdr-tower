@@ -2575,7 +2575,9 @@ no merge card for as long as that session has it.
   again for three minutes, as it may go on in another terminal, and asked if
   it is there. The same when it ended before it read the message, which is
   taken back at once, or with nothing pushed. A PR the tower knows no session
-  of has its card at once. The card says which, and has the button.
+  of has its card at once. The card says which, and has the button. Is
+  another session at that address by now, that one is never asked, neither by
+  itself nor at your press, nor by a "Merge all".
 - **Not handed to you yet**, a PR is its session's own work, conflict or not:
   nobody is asked, and there is no card. Did that session end with it in
   conflict, nobody has it: it is looked for for the same three minutes, and

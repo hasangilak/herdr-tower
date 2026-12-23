@@ -171,6 +171,10 @@ pub struct Pr {
     /// The session that made it (address), its name and space.
     pub session: String,
     pub name: String,
+    /// Addresses its repairs were asked at where another session is by now:
+    /// that one knows nothing of it, and is never asked (`own_session`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub strangers: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub space: Option<String>,
     /// The session finished its turn on it, or asked the user to merge it,
@@ -2396,6 +2400,8 @@ impl Prs {
         self.change(k, |pr| {
             eprintln!("[prs] {k}: opened by {} ({}), not {} ({})", o.address, o.name, pr.session, pr.name);
             (pr.session, pr.name) = (o.address.clone(), o.name.clone());
+            // (Whoever is there now has it.)
+            pr.strangers.retain(|a| *a != o.address);
             if o.space.is_some() {
                 pr.space = o.space.clone();
             }
@@ -2862,6 +2868,7 @@ fn waits_now(pr: &mut Pr) -> Change {
 /// The tower's own fields of `old` onto `pr` (a look at GitHub knows none of them).
 #[cfg(test)]
 fn keep_own(pr: &mut Pr, old: &Pr) {
+    pr.strangers = old.strangers.clone();
     pr.review = old.review.clone();
     pr.score = old.score.clone();
     pr.auto = old.auto.clone();
