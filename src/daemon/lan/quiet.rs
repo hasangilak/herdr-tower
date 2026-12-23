@@ -806,20 +806,20 @@ mod tests {
         }
         fn goal(&self, space: &str, goal: Option<&str>, done_when: Option<&str>, standing: Option<bool>) -> Result<Value> {
             let now = crate::history::now_ms();
-            Ok(spaces::update_in(&self.ui, |s| {
+            spaces::update_in(&self.ui, |s| {
                 let v = crate::missions::goal_by(s, space, goal, done_when, &crate::missions::Change::by("you"), now);
                 match standing {
                     Some(on) => crate::missions::standing_in(s, space, on, now),
                     None => v,
                 }
-            }))
+            })
         }
         fn follow(&self, space: &str, on: bool) -> Result<()> {
-            spaces::update_in(&self.ui, |s| spaces::set_follow(s, space, on));
+            spaces::update_in(&self.ui, |s| spaces::set_follow(s, space, on)).unwrap();
             Ok(())
         }
         fn mute(&self, space: &str, on: bool) -> Result<()> {
-            spaces::update_in(&self.ui, |s| spaces::set_mute(s, space, on));
+            spaces::update_in(&self.ui, |s| spaces::set_mute(s, space, on)).unwrap();
             self.decisions.refresh();
             Ok(())
         }
@@ -837,7 +837,7 @@ mod tests {
                 let m = s.missions.entry(space.to_string()).or_insert_with(|| Mission::born(now));
                 m.state = crate::missions::State::Closed;
                 (m.closed_ms, m.archived_ms) = (Some(now), Some(now));
-            });
+            }).unwrap();
             self.decisions.space_over(space, true);
             self.publish();
             Ok(
@@ -850,7 +850,7 @@ mod tests {
                 if let Some(m) = s.missions.get_mut(space) {
                     m.achieved_ms = Some(crate::history::now_ms());
                 }
-            });
+            }).unwrap();
             v["resolved"] = true.into();
             Ok(v)
         }
@@ -882,7 +882,7 @@ mod tests {
             spaces::update_in(&self.ui, |s| {
                 s.agendas.insert(plan.space.clone(), plan.goal.clone());
                 s.missions.entry(plan.space.clone()).or_insert_with(|| Mission::born(now));
-            });
+            }).unwrap();
             self.publish();
             Ok(crate::launch::receipt(plan, &started, Some("a1"), false))
         }
@@ -975,7 +975,7 @@ mod tests {
             for n in SPACES {
                 s.missions.insert(n.to_string(), Mission::born(now));
             }
-        });
+        }).unwrap();
         let hub = Arc::new(Hub::default());
         let (stt, takes) = channel();
         let shared = Shared::new(State::new("ptt", "af_bella", "test"));

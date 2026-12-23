@@ -738,6 +738,7 @@ pub fn tick(chain: &mut Chain, w: &dyn World, now: u64) -> Tick {
             Tick::Over
         }
         Do::Merge(sha) => {
+            let was = link.step.clone();
             set(link, Step::Merging, now);
             match w.merge(&pr, &sha) {
                 Ok(after) if after.state == "merged" => {
@@ -748,6 +749,12 @@ pub fn tick(chain: &mut Chain, w: &dyn World, now: u64) -> Tick {
                 }
                 // Merged, and GitHub doesn't say so yet: the next look tells.
                 Ok(_) => Tick::Later,
+                // Stopped while GitHub was asked: it wasn't merged, and nothing more is.
+                Err(Refusal::Changed(_)) if w.stopped(&snapshot) => {
+                    set(link, was, now);
+                    chain.stopped = true;
+                    Tick::Over
+                }
                 // It changed meanwhile: whatever becomes of it now isn't this merge.
                 Err(Refusal::Changed(_) | Refusal::Blocked(_) | Refusal::NeedsOverride(_)) => {
                     set(link, Step::Waiting("it changed just now: looking again".into()), now);

@@ -420,7 +420,7 @@ pub fn resolve(prs: &Prs, hands: &dyn Hands, key: &str, by: &str, now: u64) -> R
     // The fix whose session was too busy to read its notice, once that is taken back.
     let mut busy: Option<Fix> = None;
     loop {
-        let Some(pr) = prs.get(key) else { bail!("the tower doesn't know {key}") };
+        let pr = prs.known(key)?;
         if !pr.open() {
             bail!("{key} is {}: nothing to resolve", pr.state);
         }
@@ -475,7 +475,7 @@ pub fn resolve(prs: &Prs, hands: &dyn Hands, key: &str, by: &str, now: u64) -> R
 /// The session said it can't resolve it (`tower pr cant-fix`): the user's, once, with its words.
 pub fn cant_fix(prs: &Prs, key: &str, why: &str, by: &str) -> Result<Pr> {
     loop {
-        let Some(pr) = prs.get(key) else { bail!("the tower doesn't know {key}") };
+        let pr = prs.known(key)?;
         // (A repair of its checks can be given up while they run again, too.)
         let repair = pr.fix.as_ref().is_some_and(|f| f.what == CHECKS);
         if fixes::for_press(&pr).is_none() && !repair {

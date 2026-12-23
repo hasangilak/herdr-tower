@@ -1831,4 +1831,32 @@ mod tests {
         assert!(m.tick().contains(&k.to_string()));
         assert_eq!(prs.get(k).unwrap().impact.unwrap().base, "base0");
     }
+
+    /// Stopped while a "Merge all" had it: the tower doesn't merge it by
+    /// itself, whatever is pushed and agreed meanwhile, over a restart too,
+    /// until the user presses again.
+    #[test]
+    fn a_pr_the_user_stopped_isnt_merged_by_itself_until_they_press_again() {
+        let gh = fake_gh("auto-stopped");
+        serve(&gh, 61, "dev", &["src/Cart.tsx"], "s1");
+        let k = "o/app#61".to_string();
+        let prs = found(&gh, 61, &ui(), true);
+        pass_all(&prs, &k);
+        assert_eq!(prscore::auto_path(&prs.get(&k).unwrap(), true), Path::Ready);
+        prs.stop_merging(&[k.clone()]);
+        assert_eq!(prscore::auto_path(&prs.get(&k).unwrap(), true), Path::Yours("you stopped its merge".into()));
+        assert!(AutoMerger::new(prs.clone(), || true).tick().is_empty());
+        // Still the user's on a card, and after a new commit and a restart.
+        assert_eq!(prscore::for_the_user(&prs.list(), true).iter().filter(|p| p.waiting).count(), 1);
+        serve(&gh, 61, "dev", &["src/Cart.tsx"], "s2");
+        prs.poll(&k);
+        let again = Prs::at(gh.with_file_name("prs-61.json"), gh.clone());
+        let pr = again.get(&k).unwrap();
+        assert!(pr.head_sha == "s2" && pr.stopped_ms.is_some());
+        assert_eq!(prscore::auto_path(&pr, true), Path::Yours("you stopped its merge".into()));
+        assert!(!calls(&gh).contains("pr merge"), "{}", calls(&gh));
+        // Pressed for again (it is what the new "Merge all" does): the tower's again.
+        prs.press_again(&k);
+        assert!(prs.get(&k).unwrap().stopped_ms.is_none() && prscore::auto_path(&prs.get(&k).unwrap(), true) != Path::Yours("you stopped its merge".into()));
+    }
 }

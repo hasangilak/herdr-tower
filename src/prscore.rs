@@ -1193,6 +1193,10 @@ pub fn auto_path(pr: &Pr, on: bool) -> Path {
     if !pr.open() {
         return yours("it isn't open");
     }
+    // Stopped while a "Merge all" had it: theirs, until they press again.
+    if pr.stopped_ms.is_some() {
+        return yours("you stopped its merge");
+    }
     if let Some(a) = pr.auto.as_ref().filter(|a| a.state == "failed" && a.sha == pr.head_sha) {
         return Path::Yours(format!("the tower couldn't merge it: {}", a.why));
     }

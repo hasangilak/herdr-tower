@@ -625,11 +625,15 @@ fn place_after(source: &str, new: &str) -> String {
     if source.is_empty() {
         return String::new();
     }
-    crate::spaces::update(|s| {
+    // (Not kept: it is placed all the same, and only its link to where it came from is missing.)
+    let linked = crate::spaces::update(|s| {
         if let Some(m) = s.missions.get_mut(new) {
             m.spun_from = Some(source.to_string());
         }
     });
+    if let Err(e) = linked {
+        eprintln!("[findings] {new} doesn't say it came from {source}: {e:#}");
+    }
     let ls = std::process::Command::new(crate::config::herdr_app_bin()).arg("ls").stdin(std::process::Stdio::null()).output();
     let Some(v) = ls.ok().and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok()).filter(|v| v["spaces"].is_array()) else {
         return "Herdr's window didn't answer: not placed".into();

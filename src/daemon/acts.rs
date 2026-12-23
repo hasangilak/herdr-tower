@@ -302,7 +302,8 @@ impl Hands for Real<'_> {
         let done = crate::worktrees::remove(place);
         // The space no longer keeps a worktree that is gone.
         if let (Removal::Removed | Removal::Gone, Some(space)) = (&done, space) {
-            crate::spaces::update(|s| {
+            // (Not kept: closing the space finds it gone, and forgets it.)
+            let _ = crate::spaces::update(|s| {
                 if let Some(name) = crate::missions::of(s, space).map(|(k, _)| k.clone())
                     && let Some(m) = s.missions.get_mut(&name)
                 {

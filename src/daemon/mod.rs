@@ -42,6 +42,7 @@ pub mod stt;
 pub mod timing;
 pub mod tts;
 pub mod typed;
+pub mod unread;
 pub mod watch;
 mod word;
 pub mod youtrack;
@@ -151,6 +152,8 @@ pub fn run() -> Result<()> {
     // The PRs sessions open: every change goes to the phones (`pr` event),
     // and those that wait for a merge are one decision per repo and space.
     let prs = crate::prs::Prs::open_daemon();
+    // One found while the reviews can't be read (or before they are) is taken in later: it would get no reviewer.
+    prs.hold_new(Box::new(|| reviews::running().map_or(Some("the reviews aren't read yet".into()), |r| r.waits())));
     // Before anyone hears of them: a review's word kept by an older tower lacks what this one reads of it.
     reviews::bring(&prs, &crate::reviews::path());
     {
@@ -332,6 +335,14 @@ pub fn run() -> Result<()> {
         std::sync::Arc::new(reviews::Real { sendq: sendq.clone(), decisions: decisions.clone(), watches: watches.clone() }),
     );
     reviews.start();
+    // The files the user's word is kept in: tried again while one can't be read, and told on a card.
+    {
+        let (d, all) = (decisions.clone(), prs.clone());
+        let known = std::sync::Arc::new(move || {
+            sync_merges(&d, &all);
+        });
+        unread::start(unread::Files { ui: crate::config::ui_dir(), prs: prs.clone(), reviews: reviews.clone(), decisions: decisions.clone(), known });
+    }
     // A push note to a reviewer says the PR's head as GitHub has it when it goes in (or nothing).
     {
         let r = reviews.clone();
@@ -807,6 +818,9 @@ fn impact_report(prs: &crate::prs::Prs, pr: &str, verdict: &str, text: &str, fro
 /// own), as its key; one the tower doesn't know yet is looked up on GitHub
 /// now as the caller's, as its turn's end would.
 fn pr_key(prs: &crate::prs::Prs, pr: &str, from: Option<&str>) -> anyhow::Result<String> {
+    if let Some(e) = prs.unread() {
+        anyhow::bail!("the tower's file of its PRs can't be read ({e}): say it again once it can");
+    }
     let Some((repo, n)) = crate::reviews::pr_of(pr) else { anyhow::bail!("give the PR: its key (owner/repo#12), its link, or #12") };
     let key = match repo {
         Some(r) => crate::prs::key(&r, n),
@@ -819,6 +833,9 @@ fn pr_key(prs: &crate::prs::Prs, pr: &str, from: Option<&str>) -> anyhow::Result
             .ok_or_else(|| anyhow::anyhow!("no open PR #{n} the tower knows: give its key (owner/repo#{n}) or its link"))?,
     };
     if prs.get(&key).is_none() {
+        if let Some(why) = prs.shut() {
+            anyhow::bail!("the tower takes in no new PR now, {key} neither: {why}. Say it again once it does");
+        }
         let caller = from.ok_or_else(|| anyhow::anyhow!("the tower doesn't know {key} yet: run this from the session that opened it"))?;
         let t = crate::hc::get(caller).unwrap_or_default();
         let (name, space) = (crate::hc::spoken_name(&t), crate::spaces::space_of(&t));
@@ -900,6 +917,10 @@ fn auto_merge_on() -> bool {
 /// The PRs that wait for the user's merge, as decisions: those the tower
 /// is on its way to merging itself (auto-merge on) wait for nobody.
 fn sync_merges(decisions: &decisions::Decisions, prs: &crate::prs::Prs) {
+    // (While the PRs aren't known, their cards stay as they are: none known isn't none open.)
+    if prs.unread().is_some() {
+        return;
+    }
     decisions.sync_prs(&crate::prscore::for_the_user(&prs.list(), auto_merge_on()));
 }
 
@@ -2162,6 +2183,32 @@ fn named(rows: &[crate::hc::Row], whole: &dyn Fn(&crate::hc::Row) -> Option<serd
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No PR known isn't no PR open: while the store can't be read, a merge card stays as it is.
+    #[test]
+    fn a_merge_card_stays_while_the_prs_cant_be_read() {
+        let dir = std::env::temp_dir().join(format!("tower-merge-card-stays-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("prs.json");
+        let pr = crate::prs::Pr { repo: "acme/web".into(), number: 7, title: "Total on the cart".into(), state: "open".into(), base: "main".into(), space: Some("Shop".into()), waiting: true, ..Default::default() };
+        let decisions = decisions::Decisions::new(state::Shared::new(state::State::new("off", "test", "test")));
+        let cards = || decisions.open_merges().len();
+        let whole = serde_json::json!({ "prs": [pr] }).to_string();
+        std::fs::write(&file, &whole).unwrap();
+        sync_merges(&decisions, &crate::prs::Prs::at(file.clone(), "/usr/bin/false".into()));
+        assert_eq!(cards(), 1);
+        std::fs::write(&file, &whole[..whole.len() / 2]).unwrap();
+        let blind = crate::prs::Prs::at(file.clone(), "/usr/bin/false".into());
+        sync_merges(&decisions, &blind);
+        assert_eq!(cards(), 1, "still there");
+        // It reads again, and the PR is gone from it: so is its card.
+        std::fs::write(&file, "{}").unwrap();
+        assert!(blind.read_again());
+        sync_merges(&decisions, &blind);
+        assert_eq!(cards(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// `To menu: …` from a session of a space reaches the one called so
     /// there: its name is a label, which no row of `hc ls` has.

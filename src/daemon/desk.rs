@@ -84,25 +84,25 @@ impl Tower for Daemon {
         let name = spaces::pick(space)?;
         let now = crate::history::now_ms();
         // One writer at a time: the missions' own look keeps the same file.
-        Ok(spaces::update(|s| {
+        spaces::update(|s| {
             // The user's own edit, on the phone: by hand.
             let v = crate::missions::goal_by(s, &name, goal, done_when, &crate::missions::Change::by("you"), now);
             match standing {
                 Some(on) => crate::missions::standing_in(s, &name, on, now),
                 None => v,
             }
-        }))
+        })
     }
 
     fn follow(&self, space: &str, on: bool) -> Result<()> {
         let name = spaces::pick(space)?;
-        spaces::update(|s| spaces::set_follow(s, &name, on));
+        spaces::update(|s| spaces::set_follow(s, &name, on))?;
         Ok(())
     }
 
     fn mute(&self, space: &str, on: bool) -> Result<()> {
         let name = spaces::pick(space)?;
-        spaces::update(|s| spaces::set_mute(s, &name, on));
+        spaces::update(|s| spaces::set_mute(s, &name, on))?;
         // The queue and the orb's count follow at once.
         self.decisions.refresh();
         Ok(())

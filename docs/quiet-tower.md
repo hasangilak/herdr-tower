@@ -2067,12 +2067,43 @@ each chain on a thread of its own with a look every 15 s:
   branch up to date with dev", "merged"), and the card's one button is
   **Stop merging** (`"action":"stop"`: nothing more is merged, nor anything
   asked of a session; a look under way asks for it once more right before it
-  acts). The state
+  acts, and a merge once more after GitHub's last answer, right before `gh pr
+  merge` goes out). The PRs it still had to merge stay the user's
+  (`stopped_ms` in `prs.json`): the tower merges none of them by itself,
+  over a restart too, whatever is pushed or agreed meanwhile, until the user
+  presses to merge them again. The state
   carries every chain as `merges` (`{id, card, space, by, links: [{key,
   number, base, step: {step, why}, line}], over, stopped}`), the ones that
   ended for an hour.
 - A daemon restart ends a running chain (what merged stays merged); the
   card's button starts it again with what is left.
+
+## A file of the tower's that can't be read
+
+What the user said is kept in files: goals, closed and muted spaces
+(`spaces.json`), PRs with their stops (`prs.json`), reviews
+(`reviews.json`). No file is "nothing yet". One that is there and can't be
+read (closed to the tower, cut off, written by a later one) is **not
+known** (`src/kept.rs`), and that is never taken for empty:
+
+- It is never written over, and no new one is begun in its place.
+- What depends on it waits. Spaces: none moves, closes or opens a brain,
+  and a command that would change one says why it doesn't (spaces read
+  earlier in this run are shown as they were). PRs: none is taken in or
+  merged by the tower, the merge cards stay as they are, and no space
+  counts as finished. Reviews: none begins, moves or ends, and no new PR is
+  taken in, as it would have no reviewer. A PR found meanwhile is taken in
+  afterwards.
+- It is tried every five seconds (`src/daemon/unread.rs`). After a minute
+  one card per file says which one, since when and why, and what waits. It
+  closes by itself once the file reads.
+- **Go on without it** on that card is the user's own choice, never
+  suggested: the file is put aside whole as `<name>.bad-<time>.json` beside
+  the folder, never deleted, and a new one begins. Without the reviews the
+  open PRs lose theirs and are the user's to merge; without the PRs those
+  of the last day are found again.
+
+A write that fails (a full disk) is tried again until it is kept.
 
 ## PR review: every PR gets a reviewer, and the two agree
 

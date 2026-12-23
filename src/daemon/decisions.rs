@@ -1280,7 +1280,16 @@ impl Decisions {
                 self.answered(id, &label);
                 Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label, "behavior": rule }))
             }
-            Act::Noted { label } => {
+            // (Not put aside: the card stays, with why.)
+            Act::Unread { file, without: true, label } => {
+                let done = match super::unread::go_on_without(&file) {
+                    Ok(v) => v,
+                    Err(e) => return Err(Refused::Failed(format!("{e:#}"))),
+                };
+                self.answered(id, &label);
+                Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label, "file": done }))
+            }
+            Act::Unread { label, .. } | Act::Noted { label } => {
                 self.answered(id, &label);
                 Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label }))
             }
@@ -1413,6 +1422,18 @@ impl Decisions {
     /// Whether that card is open (on hold too).
     pub fn disk_card_open(&self) -> bool {
         lock(&self.book).open.iter().any(|d| d.key == decisions::DISK_KEY)
+    }
+
+    /// The card saying the tower's file `file` can't be read (`super::unread`),
+    /// as it should stand now (None: an open one stops). Its id, and whether
+    /// the user is told now (the first time).
+    pub fn offer_unread(&self, file: &str, card: Option<crate::failover::Card>) -> Option<(String, bool)> {
+        self.offer_own(&format!("{}{file}", decisions::UNREAD_KEY), card, "unread", "a file of the tower's can't be read", |b, c, now| b.unread(file, c, now))
+    }
+
+    /// Whether that card is open (on hold too).
+    pub fn unread_card_open(&self, file: &str) -> bool {
+        lock(&self.book).open.iter().any(|d| d.key.strip_prefix(decisions::UNREAD_KEY) == Some(file))
     }
 
     /// "Always do this?" (`crate::standing`) for a kind of question: its
@@ -2399,5 +2420,37 @@ mod live {
         d.sync_prs(&[pr("agreed")]);
         assert!(!d.tells_merge(&[pr("agreed")], true), "the card was said already");
         assert_eq!(heard.lock().unwrap().len(), 1);
+    }
+
+    /// The card saying a file can't be read: raised once, closed by itself
+    /// when it reads. "Go on without it" that can't be done leaves it open,
+    /// with why; "wait" only takes it off the queue.
+    #[test]
+    fn a_file_that_cant_be_read_is_one_card_with_the_users_word() {
+        use crate::daemon::unread::{Kept, card};
+        let shared = Shared::new(crate::daemon::state::State::new("off", "test", "test"));
+        let d = Decisions::new(shared.clone());
+        let c = |why: &str| Some(card(Kept::Prs, std::path::Path::new("/s/ui/prs.json"), "08:10", why));
+        let (id, _) = d.offer_unread("prs", c("permission denied")).unwrap();
+        assert_eq!(d.offer_unread("prs", c("permission denied")).unwrap(), (id.clone(), false));
+        assert!(d.unread_card_open("prs") && !d.unread_card_open("reviews"));
+        let of = d.get(&id).unwrap();
+        assert!(of.title == "The tower can't read its file of its pull requests" && of.detail.contains("/s/ui/prs.json can't be read since 08:10: permission denied"), "{} {}", of.title, of.detail);
+        assert!(of.options.iter().all(|o| !o.pick), "neither is suggested");
+        // (No watch runs in a test, so nothing can be put aside.)
+        let agenda = |_: &crate::agenda::Cmd| -> crate::protocol::Response { panic!("no agenda") };
+        let (send, reopen) = (|_: &str, _: &str| -> Result<Value> { panic!("nobody is sent this") }, |_: &crate::reopen::Pick| -> Result<Value> { panic!("no reopen") });
+        let (accounts, plan) = (|_: bool| -> Result<Value> { panic!("no accounts") }, |_: &str, _: &str, _: &str| -> Result<Value> { panic!("no plan") });
+        let asks = Asks::new(shared, Arc::new(crate::daemon::lan::hub::Hub::default()), "normal");
+        let carry = Carry { asks: &asks, send: &send, agenda: &agenda, reopen: &reopen, accounts: &accounts, plan: &plan };
+        assert!(matches!(d.answer_with(&id, &json!({ "choice": 1 }), true, &carry), Err(Refused::Failed(_))));
+        assert!(matches!(d.answer_with(&id, &json!({ "other": "what is in it?" }), true, &carry), Err(Refused::Bad(_))));
+        assert!(d.unread_card_open("prs"));
+        assert_eq!(d.answer_with(&id, &json!({ "choice": 0 }), true, &carry).unwrap()["answer"], "Wait for it");
+        assert!(!d.unread_card_open("prs") && d.offer_unread("prs", None).is_none());
+        // It reads: an open one stops.
+        let (id, _) = d.offer_unread("reviews", c("it is empty")).unwrap();
+        d.offer_unread("reviews", None);
+        assert!(!d.unread_card_open("reviews") && d.get(&id).is_none_or(|d| d.closed_ms.is_some()));
     }
 }

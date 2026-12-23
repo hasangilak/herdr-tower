@@ -101,7 +101,8 @@ impl World {
 
 /// How the space, the account and the user's word on `p` stand now.
 fn facts_of(p: &Plan) -> Facts {
-    let mut f = rules::space_facts(&crate::spaces::load(), space_of(p));
+    let Some(spaces) = crate::spaces::last_known(&config::ui_dir()) else { return Facts { unknown: true, ..Default::default() } };
+    let mut f = rules::space_facts(&spaces, space_of(p));
     // (The accounts are asked only when nothing else says no: that runs a program.)
     if rules::waits(p, &f, now()).is_none() {
         account_facts(p, &mut f);
@@ -1223,6 +1224,10 @@ impl Plans {
             let long = |p: &Plan| rules::untold(p, from, false).iter().any(|f| now().saturating_sub(f.at_ms) >= rules::TAKES_MS);
             let why = if p.status == plans::Status::Live { rules::waits(p, &facts, now()).or_else(|| self.turn(&p.id, &starting).filter(|_| long(p))) } else { Some("its planner has ended".into()) };
             let Some(why) = why else { continue };
+            // (Whether anybody still asks there isn't known: told once it is.)
+            if facts.unknown {
+                continue;
+            }
             // (Nobody asks in a closed space: what is left there is told here, once.)
             let over = matches!(facts.space, None | Some(crate::missions::State::Closed));
             if facts.muted && space.is_none() && !over {

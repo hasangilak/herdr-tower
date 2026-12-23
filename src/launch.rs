@@ -24,7 +24,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
 
 use crate::accounts::Account;
@@ -979,7 +979,8 @@ pub fn open(p: &Plan, by: Option<&str>, each: &mut dyn FnMut(&Value)) -> Result<
         // Whether its PRs get a reviewer: as asked, else as it was (on for a new space).
         m.review = p.review;
         (made, was)
-    });
+    })
+    .context("nothing was opened")?;
     // One request: the whole ticket, under its title; each session's first task joins it.
     let agenda = match crate::protocol::is_running() {
         true => {
@@ -1046,7 +1047,11 @@ pub fn open(p: &Plan, by: Option<&str>, each: &mut dyn FnMut(&Value)) -> Result<
 /// when nothing would be lost), its goal (the one it had before, if any)
 /// and its request.
 fn take_back(p: &Plan, was_goal: &str, agenda: Option<&str>) -> Value {
-    let places = crate::spaces::update(|s| forget_made(s, &p.space, was_goal));
+    let places = match crate::spaces::update(|s| forget_made(s, &p.space, was_goal)) {
+        Ok(places) => places,
+        // (Nothing is taken from a space that is still kept.)
+        Err(e) => return json!({ "error": format!("{} is still kept: {e:#}", p.space) }),
+    };
     let worktrees: Vec<Value> = places
         .iter()
         .map(|place| match crate::worktrees::take_back(place, true) {

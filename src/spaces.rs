@@ -33,6 +33,7 @@
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,7 @@ use serde_json::{Value, json};
 
 use crate::config;
 use crate::history::{self, Entry};
+use crate::kept;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -114,27 +116,57 @@ pub fn path_in(ui_dir: &Path) -> PathBuf {
     ui_dir.join("spaces.json")
 }
 
+/// The spaces as each file last read in this program (`load_from`).
+static LAST: Mutex<BTreeMap<PathBuf, Spaces>> = Mutex::new(BTreeMap::new());
+
+/// What `spaces.json` holds; Err: it is there and can't be read, so nobody
+/// knows which spaces are closed, kept or muted, or what they are for. What
+/// the tower does by itself on a space's word asks this, and waits.
+pub fn read_in(ui_dir: &Path) -> Result<Spaces, kept::Unread> {
+    let path = path_in(ui_dir);
+    let read = kept::read::<Spaces>(&path);
+    if let Ok(s) = &read {
+        LAST.lock().unwrap_or_else(|e| e.into_inner()).insert(path, s.clone());
+    }
+    read
+}
+
+/// The same for a command: Err says so in words.
+pub fn read() -> Result<Spaces> {
+    read_in(&config::ui_dir()).map_err(|e| anyhow::anyhow!("spaces.json can't be read ({e})"))
+}
+
+/// The spaces as they are, or, while the file can't be read, as it last read
+/// in this program (nothing the tower knows changes them meanwhile). None:
+/// it never did, so nothing is known of any space. What takes a space the
+/// file doesn't name for one like any other (open, reviewed, not kept) asks this.
+pub fn last_known(ui_dir: &Path) -> Option<Spaces> {
+    read_in(ui_dir).ok().or_else(|| LAST.lock().unwrap_or_else(|e| e.into_inner()).get(&path_in(ui_dir)).cloned())
+}
+
+/// `last_known`, to show or to look something up in: never read, as if there were none.
 pub fn load_from(ui_dir: &Path) -> Spaces {
-    std::fs::read_to_string(path_in(ui_dir)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    last_known(ui_dir).unwrap_or_default()
 }
 
 pub fn load() -> Spaces {
     load_from(&config::ui_dir())
 }
 
-pub fn save_to(ui_dir: &Path, s: &Spaces) {
-    let _ = std::fs::create_dir_all(ui_dir);
+pub fn save_to(ui_dir: &Path, s: &Spaces) -> std::io::Result<()> {
+    std::fs::create_dir_all(ui_dir)?;
     // Written beside the watched folder, then moved in: the orb wakes once.
     let tmp = ui_dir.parent().unwrap_or(ui_dir).join(format!(".spaces.json.{}", std::process::id()));
-    if std::fs::write(&tmp, serde_json::to_vec_pretty(s).unwrap_or_default()).is_ok() {
-        let _ = std::fs::rename(&tmp, path_in(ui_dir));
-    }
+    std::fs::write(&tmp, kept::bytes(s)?)?;
+    std::fs::rename(&tmp, path_in(ui_dir))
 }
 
 /// Reads `spaces.json`, changes it and writes it back when it changed, one
 /// writer at a time (the voice's look at the missions and a `tower space`
-/// command never undo each other).
-pub fn update_in<R>(ui_dir: &Path, f: impl FnOnce(&mut Spaces) -> R) -> R {
+/// command never undo each other). Err: it can't be read or written, and
+/// nothing was changed. (A file that is there and doesn't read is never
+/// written over: what it holds isn't known, and it isn't this change.)
+pub fn update_in<R>(ui_dir: &Path, f: impl FnOnce(&mut Spaces) -> R) -> Result<R> {
     use std::os::fd::AsRawFd;
     let dir = ui_dir.parent().unwrap_or(ui_dir);
     let _ = std::fs::create_dir_all(dir);
@@ -143,27 +175,35 @@ pub fn update_in<R>(ui_dir: &Path, f: impl FnOnce(&mut Spaces) -> R) -> R {
         // SAFETY: flock on a file we hold open; released when it closes.
         unsafe { libc::flock(l.as_raw_fd(), libc::LOCK_EX) };
     }
-    // A file that is there and doesn't read (a hand edit, a word a later tower wrote) is about to
-    // be written over with what this one knows: its goals, kept spaces and worktrees are kept aside first.
-    let text = std::fs::read_to_string(path_in(ui_dir)).ok();
-    let unreadable = text.as_deref().filter(|t| !t.trim().is_empty() && serde_json::from_str::<Spaces>(t).is_err());
-    let mut s = load_from(ui_dir);
+    let mut s: Spaces = kept::read_patiently(&path_in(ui_dir)).map_err(|e| anyhow::anyhow!("nothing was changed: spaces.json can't be read ({e})"))?;
     let before = s.clone();
     let r = f(&mut s);
     if s != before {
-        if let Some(text) = unreadable {
-            let aside = dir.join(format!("spaces.bad-{}.json", history::now_ms()));
-            match crate::save::whole(&aside, text) {
-                Ok(()) => eprintln!("[spaces] {} doesn't read; kept as {} before it is written again", path_in(ui_dir).display(), aside.display()),
-                Err(e) => eprintln!("[spaces] {} doesn't read, and couldn't be kept aside ({e})", path_in(ui_dir).display()),
-            }
-        }
-        save_to(ui_dir, &s);
+        save_to(ui_dir, &s).map_err(|e| anyhow::anyhow!("nothing was changed: spaces.json can't be written ({e})"))?;
     }
-    r
+    Ok(r)
 }
 
-pub fn update<R>(f: impl FnOnce(&mut Spaces) -> R) -> R {
+/// The user goes on without the file (it can't be read): it is put aside
+/// whole, beside the UI folder, and the spaces begin with none kept. Where it
+/// is now; None: it reads again, and stands.
+pub fn go_on_without(ui_dir: &Path) -> std::io::Result<Option<PathBuf>> {
+    let dir = ui_dir.parent().unwrap_or(ui_dir);
+    let lock = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(".spaces.lock"));
+    if let Ok(l) = &lock {
+        use std::os::fd::AsRawFd;
+        // SAFETY: flock on a file this process holds open.
+        unsafe { libc::flock(l.as_raw_fd(), libc::LOCK_EX) };
+    }
+    if read_in(ui_dir).is_ok() {
+        return Ok(None);
+    }
+    let to = kept::aside(&path_in(ui_dir), dir)?;
+    let _ = read_in(ui_dir);
+    Ok(Some(to))
+}
+
+pub fn update<R>(f: impl FnOnce(&mut Spaces) -> R) -> Result<R> {
     update_in(&config::ui_dir(), f)
 }
 
@@ -183,9 +223,10 @@ pub fn focus_now(hours: u64) -> Option<String> {
     let s = load();
     let f = s.focus.clone()?;
     let now = history::now_ms();
-    // (Each change under the file's lock: the missions are kept in the same file.)
+    // (Each change under the file's lock: the missions are kept in the same file. One that can't be
+    // kept now is made at the next look.)
     if s.focus_ms.is_none() {
-        update(|s| {
+        let _ = update(|s| {
             if s.focus.is_some() && s.focus_ms.is_none() {
                 s.focus_ms = Some(now);
             }
@@ -193,12 +234,14 @@ pub fn focus_now(hours: u64) -> Option<String> {
         return Some(f);
     }
     if active_focus(&s, now, hours).is_none() {
-        eprintln!("[spaces] the focus on {f} ended after {hours} h: every space's news is spoken again");
-        update(|s| {
+        let ended = update(|s| {
             if s.focus.as_deref() == Some(f.as_str()) {
                 (s.focus, s.focus_ms) = (None, None);
             }
         });
+        if ended.is_ok() {
+            eprintln!("[spaces] the focus on {f} ended after {hours} h: every space's news is spoken again");
+        }
         return None;
     }
     Some(f)
@@ -711,7 +754,7 @@ pub fn pick(want: &str) -> Result<String> {
 pub fn cmd_focus(space: Option<String>, clear: bool) -> Result<()> {
     let s = load();
     if clear {
-        update(|s| (s.focus, s.focus_ms) = (None, None));
+        update(|s| (s.focus, s.focus_ms) = (None, None))?;
         println!("No focus: news from every space is spoken.");
         return Ok(());
     }
@@ -726,7 +769,7 @@ pub fn cmd_focus(space: Option<String>, clear: bool) -> Result<()> {
     let s = update(|s| {
         (s.focus, s.focus_ms) = (Some(name.clone()), Some(history::now_ms()));
         s.clone()
-    });
+    })?;
     let held: usize = unread(&history::load(), &s).iter().filter(|(k, _)| **k != name).map(|(_, v)| v.len()).sum();
     println!(
         "Focused on {name}: its news is spoken, other spaces' is held{}.",
@@ -739,7 +782,7 @@ pub fn cmd_focus(space: Option<String>, clear: bool) -> Result<()> {
 pub fn cmd_follow(space: String, on: bool) -> Result<()> {
     let name = pick(&space)?;
     // One writer at a time: the daemon keeps the missions in the same file.
-    update(|s| set_follow(s, &name, on));
+    update(|s| set_follow(s, &name, on))?;
     // The missions in the state say so at once (the daemon looks again by itself otherwise).
     crate::missions::poke();
     if on {
@@ -754,7 +797,7 @@ pub fn cmd_follow(space: String, on: bool) -> Result<()> {
 pub fn cmd_mute(space: String, on: bool) -> Result<()> {
     let name = pick(&space)?;
     // One writer at a time: the daemon keeps the missions in the same file.
-    update(|s| set_mute(s, &name, on));
+    update(|s| set_mute(s, &name, on))?;
     // The daemon's queue and count follow at once (it looks again by itself
     // otherwise), and so do the missions in the state.
     if crate::protocol::is_running() {
@@ -784,7 +827,7 @@ pub fn set_focus(space: Option<&str>) -> Result<Option<String>> {
     update(|s| {
         s.focus = focus.clone();
         s.focus_ms = s.focus.is_some().then(history::now_ms);
-    });
+    })?;
     Ok(focus)
 }
 
@@ -954,7 +997,7 @@ pub fn cmd_digest(list: bool, skip: bool, space: Option<String>, peek: bool) -> 
     let items = unread.get(&target).cloned().unwrap_or_default();
     if skip {
         let latest = items.iter().map(|e| e.at).max().unwrap_or_else(history::now_ms);
-        update(|s| s.skipped_ms.insert(target.clone(), latest));
+        update(|s| s.skipped_ms.insert(target.clone(), latest))?;
         println!("Skipped {target} for now (still unread).");
     } else {
         // Where it stands, before its news (`tower brief`).
@@ -965,7 +1008,7 @@ pub fn cmd_digest(list: bool, skip: bool, space: Option<String>, peek: bool) -> 
         agenda_tail(Some(&target));
         if !peek {
             let latest = items.iter().map(|e| e.at).max().unwrap_or_else(history::now_ms);
-            update(|s| s.read_ms.insert(target.clone(), latest));
+            update(|s| s.read_ms.insert(target.clone(), latest))?;
         }
     }
     let after = digest_order(&unread, &s);
@@ -1239,7 +1282,7 @@ fn the_planners_own_space_is_never_a_space_to_open_in() {
         assert!(!followed_in(&s, "B2C support"), "nothing is followed until the user says so");
         assert!(set_follow(&mut s, "B2C support", true));
         assert!(!set_follow(&mut s, "b2c SUPPORT", true), "already");
-        save_to(&ui, &s);
+        save_to(&ui, &s).unwrap();
         let back = load_from(&ui);
         assert!(followed_in(&back, "b2c support") && !followed_in(&back, "B2B ticketing") && !followed_in(&back, ""));
         // A receipt from there reaches the user at `decisions`; one from elsewhere is kept.
@@ -1267,7 +1310,7 @@ fn the_planners_own_space_is_never_a_space_to_open_in() {
         assert!(set_mute(&mut s, "Docs", true) && !set_mute(&mut s, "docs ", true), "once");
         // Muting and following are each their own.
         assert!(set_follow(&mut s, "Docs", true));
-        save_to(&ui, &s);
+        save_to(&ui, &s).unwrap();
         let back = load_from(&ui);
         assert!(muted_in(&back, "DOCS") && followed_in(&back, "Docs") && !muted_in(&back, "Shop") && !muted_in(&back, ""));
         let mut s = back;
@@ -1307,24 +1350,79 @@ fn the_planners_own_space_is_never_a_space_to_open_in() {
         assert_eq!(resolve("nothing", &known), None);
     }
 
+    /// Closed, cut off, a state word this tower doesn't know, or empty: what
+    /// the user said is in there, so it is never written over, nor taken for
+    /// a file without a space.
     #[test]
-    fn a_file_that_doesnt_read_is_kept_aside_before_it_is_written_over() {
+    fn a_file_that_doesnt_read_is_never_written_over() {
+        use crate::kept::tests::{WAYS, held, mend, spoil};
         let dir = std::env::temp_dir().join(format!("tower-spaces-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let good = br#"{"agendas": {"Shop": "Ship the checkout"}, "missions": {"Shop": {"standing": true, "state": "closed", "born_ms": 1}}}"#;
+        for (n, how) in WAYS.into_iter().chain(["another word"]).enumerate() {
+            let ui = dir.join(n.to_string()).join("ui");
+            std::fs::create_dir_all(&ui).unwrap();
+            let file = path_in(&ui);
+            std::fs::write(&file, good).unwrap();
+            let bad = match how {
+                "another word" => {
+                    std::fs::write(&file, String::from_utf8_lossy(good).replace("closed", "paused")).unwrap();
+                    held(&file)
+                }
+                _ => spoil(&file, how),
+            };
+            // Never read by this program: nothing is known of any space, which isn't "none is closed".
+            assert!(read_in(&ui).is_err() && last_known(&ui).is_none(), "{how}");
+            let mut asked = false;
+            let e = update_in(&ui, |s| {
+                asked = true;
+                s.focus = Some("Docs".into());
+            });
+            assert!(!asked && e.unwrap_err().to_string().starts_with("nothing was changed: spaces.json can't be read"), "{how}");
+            assert_eq!(held(&file), bad, "{how}: as it was");
+            assert_eq!(std::fs::read_dir(ui.parent().unwrap()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".bad-")).count(), 0, "{how}: nor put aside");
+            // It reads again: changed as ever. Unread after that: as it last read.
+            mend(&file, good);
+            update_in(&ui, |s| s.focus = Some("Docs".into())).unwrap();
+            assert_eq!(load_from(&ui).focus.as_deref(), Some("Docs"));
+            spoil(&file, "cut off");
+            assert_eq!(last_known(&ui).unwrap().missions["Shop"].state, crate::missions::State::Closed, "{how}");
+            assert_eq!(load_from(&ui).focus.as_deref(), Some("Docs"), "{how}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The user goes on without it: put aside whole, and none is known from then on. One that reads by then stands.
+    #[test]
+    fn going_on_without_the_file_puts_it_aside_whole() {
+        use crate::kept::tests::{mend, spoil};
+        let dir = std::env::temp_dir().join(format!("tower-spaces-without-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let ui = dir.join("ui");
         std::fs::create_dir_all(&ui).unwrap();
-        // A state word this tower doesn't know (a hand edit, a later tower): the whole file doesn't read.
-        let old = r#"{"agendas": {"Shop": "Ship the checkout"}, "missions": {"Shop": {"standing": true, "state": "paused", "born_ms": 1}}}"#;
-        std::fs::write(path_in(&ui), old).unwrap();
-        assert!(load_from(&ui).missions.is_empty());
-        update_in(&ui, |s| s.focus = Some("Docs".into()));
-        assert_eq!(load_from(&ui).focus.as_deref(), Some("Docs"));
-        let aside: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("spaces.bad-")).collect();
-        assert_eq!(aside.len(), 1, "what it held isn't lost");
-        assert_eq!(std::fs::read_to_string(aside[0].path()).unwrap(), old);
-        // A file that reads is written as ever, with nothing put aside.
-        update_in(&ui, |s| s.focus = None);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("spaces.bad-")).count(), 1);
+        let good = br#"{"agendas": {"Shop": "Ship the checkout"}}"#;
+        std::fs::write(path_in(&ui), good).unwrap();
+        assert_eq!(load_from(&ui).agendas.len(), 1);
+        let bad = spoil(&path_in(&ui), "cut off");
+        let to = go_on_without(&ui).unwrap().unwrap();
+        assert!(to.parent() == Some(dir.as_path()) && std::fs::read(&to).unwrap() == bad, "{}", to.display());
+        assert_eq!((last_known(&ui), path_in(&ui).exists()), (Some(Spaces::default()), false));
+        update_in(&ui, |s| s.focus = Some("Docs".into())).unwrap();
+        mend(&path_in(&ui), good);
+        assert_eq!(go_on_without(&ui).unwrap(), None);
+        assert_eq!(std::fs::read(path_in(&ui)).unwrap(), good);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A change that couldn't be written says so (it isn't said to be kept).
+    #[test]
+    fn a_change_that_cant_be_written_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("tower-spaces-unwritten-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ui = dir.join("ui");
+        std::fs::create_dir_all(path_in(&ui)).unwrap();
+        // (A folder in the file's place: it can't be read either; so written straight.)
+        assert!(save_to(&ui, &Spaces::default()).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -76,9 +76,39 @@ fn said(e: &std::io::Error) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    /// The ways the file at `path` stops being known: closed to the tower,
+    /// cut off, another shape, empty.
+    pub(crate) const WAYS: [&str; 4] = ["closed", "cut off", "another shape", "empty"];
+
+    /// Makes `path` unknown in that way; what is in it then (`mend` gives `good` back).
+    pub(crate) fn spoil(path: &Path, how: &str) -> Vec<u8> {
+        let good = std::fs::read(path).unwrap();
+        match how {
+            "closed" => std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap(),
+            "cut off" => std::fs::write(path, &good[..good.len() / 2]).unwrap(),
+            "another shape" => std::fs::write(path, "[7]").unwrap(),
+            _ => std::fs::write(path, "").unwrap(),
+        }
+        held(path)
+    }
+
+    /// What is in `path`, closed or not (and closed again after).
+    pub(crate) fn held(path: &Path) -> Vec<u8> {
+        let was = std::fs::metadata(path).unwrap().permissions();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let b = std::fs::read(path).unwrap();
+        std::fs::set_permissions(path, was).unwrap();
+        b
+    }
+
+    pub(crate) fn mend(path: &Path, good: &[u8]) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::write(path, good).unwrap();
+    }
 
     #[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
     #[serde(default)]

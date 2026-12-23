@@ -431,6 +431,7 @@ impl Decision {
         match (self.kind, self.waiting) {
             (_, 0) if self.why == crate::decisions::HERDR_WHY => "The tower can't reach Herdr".into(),
             (_, 0) if self.why == crate::decisions::DISK_WHY => "Everything stops on a full disk".into(),
+            (_, 0) if self.why == crate::decisions::UNREAD_WHY => "What depends on that file waits".into(),
             (_, 0) => "Nothing is blocked".into(),
             (Kind::Failed, 1) => "1 session stopped".into(),
             (Kind::Failed, n) => format!("{n} sessions stopped"),

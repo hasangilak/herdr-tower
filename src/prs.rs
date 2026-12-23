@@ -209,6 +209,11 @@ pub struct Pr {
     /// The tower's own merge of it (`[prs] auto_merge_low_risk`): merged, or why it couldn't.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto: Option<crate::prscore::Auto>,
+    /// The user stopped a "Merge all" that still had it to merge, and when
+    /// (unix ms): the tower doesn't merge it by itself, whatever is pushed
+    /// or agreed meanwhile, until they press for it again (`Prs::stop_merging`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped_ms: Option<u64>,
     /// Its session was told once to report how it validated it (a low-risk PR
     /// into dev that no plan predicted: `prscore::unvalidated_note`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -1585,7 +1590,15 @@ impl Refusal {
 /// as they saw it (empty: they weren't shown it). Returns the PR as GitHub
 /// has it afterwards.
 pub fn merge(bin: &Path, repo: &str, number: u64, sha: &str, base: &str, override_failing: bool) -> Result<Pr, Refusal> {
-    merge_when(bin, repo, number, sha, base, override_failing, None)
+    merge_when(bin, repo, number, sha, base, override_failing, None, None)
+}
+
+/// `merge`, for one of several the user confirmed at once ("Merge all"),
+/// whose turn may come long after that: `still` is asked last, when nothing
+/// stands between it and the merge. A stop pressed while GitHub answered
+/// still counts (Err: why; `Refusal::Changed`).
+pub fn merge_unless_stopped(bin: &Path, repo: &str, number: u64, sha: &str, base: &str, still: Still) -> Result<Pr, Refusal> {
+    merge_when(bin, repo, number, sha, base, false, None, Some(still))
 }
 
 /// The tower's own merge of `number`, which nobody confirms: only into
@@ -1595,13 +1608,14 @@ pub fn merge(bin: &Path, repo: &str, number: u64, sha: &str, base: &str, overrid
 /// merge: what the tower was told while GitHub answered (a break) stops it
 /// (Err: why). `Refusal::Changed` else: it is looked at again.
 pub fn merge_own(bin: &Path, repo: &str, number: u64, sha: &str, base: &str, still: Still) -> Result<Pr, Refusal> {
-    merge_when(bin, repo, number, sha, base, false, Some(still))
+    merge_when(bin, repo, number, sha, base, false, Some(still), None)
 }
 
 /// Whether the tower still wants to merge it, by all it knows now.
 pub type Still<'a> = &'a dyn Fn() -> Result<(), String>;
 
-fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, base: &str, override_failing: bool, own: Option<Still>) -> Result<Pr, Refusal> {
+#[allow(clippy::too_many_arguments)]
+fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, base: &str, override_failing: bool, own: Option<Still>, still: Option<Still>) -> Result<Pr, Refusal> {
     // Asked first for the tower's own, so nothing stands between its look and its merge.
     let method = own.map(|_| merge_method(bin, repo));
     let mut pr = Pr { repo: repo.into(), number, ..Default::default() };
@@ -1632,7 +1646,7 @@ fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, base: &str, overri
     }
     let method = method.unwrap_or_else(|| merge_method(bin, repo));
     let n = number.to_string();
-    if let Some(still) = own {
+    if let Some(still) = own.or(still) {
         still().map_err(Refusal::Changed)?;
     }
     let made = gh_within(bin, &["pr", "merge", &n, "--repo", repo, &method, "--match-head-commit", &pr.head_sha], MERGE_LIMIT);
@@ -1683,7 +1697,27 @@ type Token = (String, String, crate::merges::As, u64);
 /// PRs found while their session's turn went on, by session (`Prs::opened_mid_turn`).
 type MidTurn = BTreeMap<String, Vec<(String, u64)>>;
 
+/// A PR found while none was taken in (`Prs::shut`), with what `found_as` was told of it.
+#[derive(Debug, Clone, PartialEq)]
+struct Missed {
+    pr: (String, u64),
+    session: String,
+    name: String,
+    space: Option<String>,
+    waiting: bool,
+    mention: bool,
+}
+
+/// Why no new PR is taken in now, when it isn't for this store (None: they are).
+pub type HoldNew = Box<dyn Fn() -> Option<String> + Send + Sync>;
+
 /// The PRs the tower knows, kept in `prs.json`; the daemon's is the only one writing.
+///
+/// It is read once, at the start, and is what the store holds from then on.
+/// A file that is there and can't be read then keeps the store shut
+/// (`unread`): it knows no PR, takes none in and writes nothing, so what the
+/// user said of one (a stop, a merge that failed) is never begun anew. It is
+/// tried again (`read_again`) until it reads.
 #[derive(Clone)]
 pub struct Prs {
     path: PathBuf,
@@ -1704,16 +1738,28 @@ pub struct Prs {
     chat: bool,
     /// `[prs] repair_failed_checks`, as `fixes::tick` last read it.
     repairs: Arc<AtomicBool>,
+    /// Why what `path` holds isn't known; None: it is.
+    unread: Arc<Mutex<Option<crate::kept::Unread>>>,
+    /// Why no new PR may come in for another's sake (`hold_new`).
+    hold_new: Arc<OnceLock<HoldNew>>,
+    /// The PRs found meanwhile: looked at once they may (`take_missed`).
+    missed: Arc<Mutex<Vec<Missed>>>,
+    /// The last write failed: it is written again (`save_again`).
+    unsaved: Arc<AtomicBool>,
 }
 
 pub fn path_in(ui_dir: &Path) -> PathBuf {
     ui_dir.join("prs.json")
 }
 
-/// What `prs.json` holds, for readers (the orb).
+/// What `prs.json` holds, for readers (the orb). While it can't be read: what it last held for this program.
 pub fn load_from(ui_dir: &Path) -> BTreeMap<String, Pr> {
-    let f: File = std::fs::read_to_string(path_in(ui_dir)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    f.prs.into_iter().map(|p| (p.key(), p)).collect()
+    static LAST: Mutex<BTreeMap<PathBuf, BTreeMap<String, Pr>>> = Mutex::new(BTreeMap::new());
+    let (path, mut last) = (path_in(ui_dir), LAST.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Ok(f) = crate::kept::read::<File>(&path) {
+        last.insert(path.clone(), f.prs.into_iter().map(|p| (p.key(), p)).collect());
+    }
+    last.get(&path).cloned().unwrap_or_default()
 }
 
 /// The daemon's store, once it runs (the asks' turn ends report to it).
@@ -1752,12 +1798,17 @@ impl Prs {
     pub fn at(path: PathBuf, gh: PathBuf) -> Prs {
         // The first one's (the daemon's): what workflows a repo switched off is asked with it.
         let _ = GH.set(gh.clone());
-        let f: File = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let (f, unread) = match crate::kept::read_patiently::<File>(&path) {
+            Ok(f) => (f, None),
+            Err(e) => {
+                eprintln!("[prs] {} can't be read ({e}): no PR is known, taken in or merged until it can", path.display());
+                (File::default(), Some(e))
+            }
+        };
         Prs {
             path,
             gh,
-            // One its reviewer agreed to waits for the user's merge (a store from before that rule, too).
-            inner: Arc::new(Mutex::new(f.prs.into_iter().map(|p| (p.key(), waits_once_agreed(p))).collect())),
+            inner: Arc::new(Mutex::new(of_file(f))),
             version: Arc::default(),
             on_change: Arc::default(),
             on_merged: Arc::default(),
@@ -1768,6 +1819,111 @@ impl Prs {
             mid_turn: Arc::default(),
             chat: false,
             repairs: Arc::default(),
+            unread: Arc::new(Mutex::new(unread)),
+            hold_new: Arc::default(),
+            missed: Arc::default(),
+            unsaved: Arc::default(),
+        }
+    }
+
+    /// Why what its file holds isn't known (None: it is).
+    pub fn unread(&self) -> Option<crate::kept::Unread> {
+        self.unread.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Reads the file again, when it couldn't be: true when it reads now,
+    /// and the store holds what it holds.
+    pub fn read_again(&self) -> bool {
+        if self.unread().is_none() {
+            return false;
+        }
+        let mut all = self.lock();
+        match crate::kept::read::<File>(&self.path) {
+            Ok(f) => *all = of_file(f),
+            Err(e) => {
+                *self.unread.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+                return false;
+            }
+        }
+        self.follow_repairs(&mut all);
+        eprintln!("[prs] {} reads again: {} PR(s) known", self.path.display(), all.len());
+        *self.unread.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        drop(all);
+        self.version.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    /// The user goes on without the file (it can't be read): it is put aside
+    /// whole, under a name of its own beside the UI folder, and the store
+    /// begins with none. Where it is now; None: it reads again, and holds.
+    pub fn go_on_without(&self) -> std::io::Result<Option<PathBuf>> {
+        if self.unread().is_none() || self.read_again() {
+            return Ok(None);
+        }
+        let folder = self.path.parent().and_then(Path::parent).unwrap_or(Path::new("."));
+        let to = crate::kept::aside(&self.path, folder)?;
+        self.read_again();
+        Ok(Some(to))
+    }
+
+    /// When no new PR may come in though this file reads (the reviews' can't be, say): why.
+    pub fn hold_new(&self, f: HoldNew) {
+        let _ = self.hold_new.set(f);
+    }
+
+    /// Why no new PR is taken in now (None: they are).
+    pub fn shut(&self) -> Option<String> {
+        self.unread().map(|e| format!("the tower's file of its PRs can't be read ({e})")).or_else(|| self.hold_new.get().and_then(|f| f()))
+    }
+
+    /// The PRs found while none was taken in, looked at now. The open ones.
+    pub fn take_missed(&self) -> Vec<Pr> {
+        if self.shut().is_some() {
+            return vec![];
+        }
+        let missed = std::mem::take(&mut *self.missed.lock().unwrap_or_else(|e| e.into_inner()));
+        missed.into_iter().flat_map(|m| self.found_as(&[m.pr], &m.session, &m.name, m.space.as_deref(), m.waiting, m.mention)).collect()
+    }
+
+    /// The PR `k`, for what somebody asked to do with it. Err: it isn't
+    /// known, or none is (its file can't be read): said so.
+    pub fn known(&self, k: &str) -> Result<Pr> {
+        match self.unread() {
+            Some(e) => bail!("the tower's file of its PRs can't be read ({e}): nothing is done with {k} until it can"),
+            None => self.get(k).with_context(|| format!("the tower doesn't know {k}")),
+        }
+    }
+
+    /// "Stop merging": none of `keys` still open is merged by the tower
+    /// itself until the user presses for it again (`press_again`). It
+    /// stands over a restart. Their keys, as marked.
+    pub fn stop_merging(&self, keys: &[String]) -> Vec<String> {
+        let now = crate::history::now_ms();
+        let stop = |pr: &mut Pr| {
+            if !pr.open() || pr.stopped_ms.is_some() {
+                return Change::None;
+            }
+            pr.stopped_ms = Some(now);
+            Change::Told("update")
+        };
+        keys.iter().filter(|k| self.change(k, stop).is_some()).cloned().collect()
+    }
+
+    /// The user pressed for `k` again: what they stopped before is over.
+    pub fn press_again(&self, k: &str) {
+        self.change(k, |pr| if pr.stopped_ms.take().is_some() { Change::Told("update") } else { Change::None });
+    }
+
+    /// Whether the user stopped its merge. Not known any more: as if they had.
+    pub fn stopped(&self, k: &str) -> Result<(), String> {
+        match self.get(k) {
+            Some(pr) if pr.stopped_ms.is_none() => Ok(()),
+            Some(_) => Err("you stopped the merging".into()),
+            None => Err("it went from the store".into()),
         }
     }
 
@@ -1783,9 +1939,13 @@ impl Prs {
     /// is made of it: else one it repairs came up at every start.
     pub(crate) fn opened(self, on: bool) -> Prs {
         self.set_repairs(on);
-        let now = crate::history::now_ms();
-        self.lock().values_mut().for_each(|p| p.failed = crate::failed::seen(p.failed.as_ref(), p, on, now));
+        self.follow_repairs(&mut self.lock());
         self
+    }
+
+    fn follow_repairs(&self, all: &mut BTreeMap<String, Pr>) {
+        let (on, now) = (self.repairs.load(Ordering::SeqCst), crate::history::now_ms());
+        all.values_mut().for_each(|p| p.failed = crate::failed::seen(p.failed.as_ref(), p, on, now));
     }
 
     pub fn on_change(&self, f: OnChange) {
@@ -1844,6 +2004,7 @@ impl Prs {
             }
             Ok(Change::Told("update"))
         };
+        self.known(k)?;
         self.try_change(k, report)?.with_context(|| format!("the tower doesn't know {k}"))
     }
 
@@ -1874,6 +2035,7 @@ impl Prs {
             }
             Ok(Change::Told("update"))
         };
+        self.known(k)?;
         self.try_change(k, report)?.with_context(|| format!("the tower doesn't know {k}"))
     }
 
@@ -2052,9 +2214,30 @@ impl Prs {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Written again, when the last write failed (a full disk, say): what the
+    /// user said of a PR would be gone at the next start.
+    pub fn save_again(&self) {
+        if self.unsaved.load(Ordering::SeqCst) {
+            self.save(&self.lock());
+        }
+    }
+
     fn save(&self, all: &BTreeMap<String, Pr>) {
+        // (Only what was read is written over.)
+        if self.unread().is_some() {
+            return;
+        }
+        match self.write(all) {
+            Ok(()) => self.unsaved.store(false, Ordering::SeqCst),
+            // (Said once a stretch: it is tried every few seconds.)
+            Err(e) if !self.unsaved.swap(true, Ordering::SeqCst) => eprintln!("[prs] {} can't be written ({e}): tried again", self.path.display()),
+            Err(_) => {}
+        }
+    }
+
+    fn write(&self, all: &BTreeMap<String, Pr>) -> std::io::Result<()> {
         if let Some(dir) = self.path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+            std::fs::create_dir_all(dir)?;
         }
         let f = File { prs: all.values().cloned().collect() };
         // Written beside the watched folder, then moved in: the orb wakes once.
@@ -2062,9 +2245,8 @@ impl Prs {
         static WRITES: AtomicU64 = AtomicU64::new(0);
         let n = WRITES.fetch_add(1, Ordering::Relaxed);
         let tmp = self.path.parent().and_then(Path::parent).unwrap_or(Path::new(".")).join(format!(".prs.json.{}.{n}", std::process::id()));
-        if std::fs::write(&tmp, serde_json::to_vec_pretty(&f).unwrap_or_default()).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.path);
-        }
+        std::fs::write(&tmp, crate::kept::bytes(&f)?)?;
+        std::fs::rename(&tmp, &self.path)
     }
 
     /// Puts `pr` in as a new one and tells who listens (`op`), `first` before
@@ -2073,6 +2255,9 @@ impl Prs {
     fn put_new(&self, pr: Pr, op: &str, first: impl FnOnce(&Pr)) -> bool {
         let pr = {
             let mut all = self.lock();
+            if self.unread().is_some() {
+                return false;
+            }
             if all.contains_key(&pr.key()) {
                 eprintln!("[prs] {}: somebody else found it meanwhile: theirs stands", pr.key());
                 return false;
@@ -2261,6 +2446,19 @@ impl Prs {
                 }
                 continue;
             }
+            // (Kept for then: nobody may name it again.)
+            if let Some(why) = self.shut() {
+                let missed = Missed { pr: (repo.clone(), *n), session: session.into(), name: name.into(), space: space.map(String::from), waiting, mention };
+                let mut all = self.missed.lock().unwrap_or_else(|e| e.into_inner());
+                match all.iter_mut().find(|m| m.pr == missed.pr && m.session == missed.session) {
+                    Some(m) => (m.waiting, m.mention) = (m.waiting || waiting, m.mention && mention),
+                    None => {
+                        eprintln!("[prs] {k}: taken in later, {why}");
+                        all.push(missed);
+                    }
+                }
+                continue;
+            }
             let mut pr = Pr {
                 repo: repo.clone(),
                 number: *n,
@@ -2360,6 +2558,11 @@ impl Prs {
     /// `recorded` (merged), `moved` or `already`.
     pub fn track(&self, repo: &str, n: u64, session: &str, name: &str, space: Option<&str>) -> Result<(Pr, &'static str)> {
         let k = key(repo, n);
+        if self.get(&k).is_none()
+            && let Some(why) = self.shut()
+        {
+            bail!("{k} isn't tracked: {why}. Run it again once it can be.");
+        }
         let how = match self.get(&k) {
             Some(pr) if !pr.open() && pr.state != "merged" => bail!("{k} is {}: only an open or merged PR is tracked", if pr.state.is_empty() { "closed" } else { &pr.state }),
             Some(pr) if pr.session == session && (space.is_none() || pr.space.as_deref() == space) => "already",
@@ -2561,7 +2764,7 @@ impl Prs {
     /// token for `device` to merge it with, good for two minutes and for
     /// this head commit only.
     pub fn confirm(&self, k: &str, device: &str) -> Result<(String, Pr, Gate, String)> {
-        let known = self.get(k).context("no such PR")?;
+        let known = self.known(k)?;
         let look = Look::at(&self.gh, &known);
         if let Err(e) = &look.said {
             bail!("{e:#}");
@@ -2632,6 +2835,12 @@ fn waits_once_agreed(mut pr: Pr) -> Pr {
     pr
 }
 
+/// What the store holds of `prs.json`: one its reviewer agreed to waits for
+/// the user's merge (a store from before that rule, too).
+fn of_file(f: File) -> BTreeMap<String, Pr> {
+    f.prs.into_iter().map(|p| (p.key(), waits_once_agreed(p))).collect()
+}
+
 /// What became of a PR in `Prs::change`.
 #[derive(Debug, PartialEq)]
 enum Change {
@@ -2657,6 +2866,7 @@ fn keep_own(pr: &mut Pr, old: &Pr) {
     pr.review = old.review.clone();
     pr.score = old.score.clone();
     pr.auto = old.auto.clone();
+    pr.stopped_ms = old.stopped_ms;
     pr.validation = old.validation.clone();
     pr.impact = old.impact.clone();
     pr.described = old.described.clone();
@@ -3848,5 +4058,129 @@ remote:   https://github.com/acme/shop/pull/new/feat/titles", "2026-12-11T10:55:
         assert!(mine[0].starts_with("pr view 6") && mine[1].starts_with("pr merge 6") && mine[1].ends_with("--match-head-commit h1"), "{mine:?}");
         let at = log.lines().position(|l| l.starts_with("pr view 6")).unwrap();
         assert!(log.lines().nth(at + 1).unwrap().starts_with("pr merge 6"), "{log}");
+    }
+
+    /// A store whose file is there and can't be read, with a PR the user stopped in it.
+    fn unread_store(name: &str, how: &str) -> (Prs, PathBuf, Vec<u8>, Vec<u8>) {
+        use crate::kept::tests::spoil;
+        let gh = fake_gh(name);
+        let ui = gh.with_file_name("ui");
+        std::fs::create_dir_all(&ui).unwrap();
+        for n in [1, 2] {
+            serve(&gh, n, "OPEN", passing(), &format!("sha{n}"));
+        }
+        let first = Prs::at(path_in(&ui), gh.clone());
+        first.found(&[("o/app".into(), 1)], "t1", "cart", Some("Shop"), true);
+        assert_eq!(first.stop_merging(&["o/app#1".into(), "o/app#7".into()]), ["o/app#1"]);
+        let good = std::fs::read(path_in(&ui)).unwrap();
+        let bad = spoil(&path_in(&ui), how);
+        (Prs::at(path_in(&ui), gh), ui, good, bad)
+    }
+
+    /// `prs.json` can't be read as the tower starts: no PR is known, so none is
+    /// taken in, moved or merged, and the file stays as it is. Once it reads,
+    /// what the user said stands, and a PR found meanwhile comes in.
+    #[test]
+    fn a_store_that_cant_be_read_is_never_begun_anew() {
+        use crate::kept::tests::{WAYS, held, mend};
+        for (n, how) in WAYS.into_iter().enumerate() {
+            let (prs, ui, good, bad) = unread_store(&format!("unread-{n}"), how);
+            let told: Arc<Mutex<Vec<String>>> = Arc::default();
+            let t2 = told.clone();
+            prs.on_change(Box::new(move |op, pr| t2.lock().unwrap().push(format!("{op} {}", pr.key()))));
+            assert!(prs.unread().is_some() && prs.shut().unwrap().contains("can't be read"), "{how}");
+            for _ in 0..2 {
+                assert!(prs.found(&[("o/app".into(), 2)], "t2", "menu", Some("Shop"), true).is_empty(), "{how}");
+            }
+            for e in [
+                prs.track("o/app", 2, "t2", "menu", Some("Shop")).map(|_| ()),
+                prs.confirm("o/app#1", "mac").map(|_| ()),
+                prs.report_check("o/app#1", "c1", "passed", "12 passed", "t1").map(|_| ()),
+                prs.known("o/app#1").map(|_| ()),
+            ] {
+                let e = e.unwrap_err().to_string();
+                assert!(e.contains("can't be read"), "{how}: {e}");
+            }
+            assert!(prs.take_missed().is_empty() && !prs.read_again() && told.lock().unwrap().is_empty(), "{how}");
+            prs.save_again();
+            assert_eq!(held(&path_in(&ui)), bad, "{how}: as it was");
+            assert!(!calls(prs.gh()).contains("pr view 2"), "{how}: nothing is looked up for a store that takes none");
+            // It reads again.
+            mend(&path_in(&ui), &good);
+            assert!(prs.read_again() && !prs.read_again() && prs.shut().is_none(), "{how}");
+            assert!(prs.get("o/app#1").unwrap().stopped_ms.is_some(), "{how}: the stop stands");
+            assert_eq!(prs.take_missed().iter().map(Pr::key).collect::<Vec<_>>(), ["o/app#2"], "{how}: once, though it was named twice");
+            assert!(prs.take_missed().is_empty());
+            let new = prs.get("o/app#2").unwrap();
+            assert_eq!((new.session.as_str(), new.space.as_deref(), new.waiting), ("t2", Some("Shop"), true));
+            assert_eq!(load_from(&ui).len(), 2, "{how}: and it is written as ever");
+        }
+    }
+
+    /// Going on without it is the user's: put aside whole beside the folder. One that reads by then stands.
+    #[test]
+    fn going_on_without_the_prs_puts_the_file_aside_whole() {
+        use crate::kept::tests::mend;
+        let (prs, ui, good, bad) = unread_store("without", "cut off");
+        let to = prs.go_on_without().unwrap().unwrap();
+        assert!(to.parent() == ui.parent() && std::fs::read(&to).unwrap() == bad, "{}", to.display());
+        assert_eq!((prs.unread(), prs.list().len()), (None, 0));
+        assert_eq!(prs.go_on_without().unwrap(), None);
+        let (prs, ui, _, _) = unread_store("without-late", "cut off");
+        mend(&path_in(&ui), &good);
+        assert_eq!(prs.go_on_without().unwrap(), None);
+        assert!(prs.get("o/app#1").unwrap().stopped_ms.is_some() && std::fs::read(path_in(&ui)).unwrap() == good);
+        // It can't be put aside: nothing is begun.
+        let (prs, ui, _, bad) = unread_store("without-stuck", "cut off");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ui, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(prs.go_on_without().is_err() && prs.unread().is_some());
+        std::fs::set_permissions(&ui, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(std::fs::read(path_in(&ui)).unwrap(), bad);
+    }
+
+    /// While something else holds new ones back (`hold_new`), one found is taken in after it, a known one goes on.
+    #[test]
+    fn a_pr_found_while_none_is_taken_in_comes_in_later() {
+        let gh = fake_gh("hold-new");
+        for n in [1, 2] {
+            serve(&gh, n, "OPEN", passing(), &format!("sha{n}"));
+        }
+        let prs = Prs::at(gh.with_file_name("prs.json"), gh.clone());
+        let held = Arc::new(AtomicBool::new(false));
+        let h2 = held.clone();
+        prs.hold_new(Box::new(move || h2.load(Ordering::SeqCst).then(|| "the reviews can't be read".to_string())));
+        prs.found(&[("o/app".into(), 1)], "t1", "cart", Some("Shop"), false);
+        held.store(true, Ordering::SeqCst);
+        prs.found(&[("o/app".into(), 1), ("o/app".into(), 2)], "t1", "cart", Some("Shop"), true);
+        assert!(prs.get("o/app#1").unwrap().waiting && prs.get("o/app#2").is_none());
+        assert!(prs.track("o/app", 2, "t1", "cart", None).unwrap_err().to_string().contains("o/app#2 isn't tracked: the reviews can't be read"));
+        assert!(prs.take_missed().is_empty());
+        held.store(false, Ordering::SeqCst);
+        assert_eq!(prs.take_missed().iter().map(Pr::key).collect::<Vec<_>>(), ["o/app#2"]);
+    }
+
+    /// A write that failed (a full disk) is made again: the stop would be gone at the next start.
+    #[test]
+    fn a_failed_write_is_made_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let gh = fake_gh("unsaved");
+        let ui = gh.with_file_name("ui");
+        std::fs::create_dir_all(&ui).unwrap();
+        serve(&gh, 1, "OPEN", passing(), "sha1");
+        let prs = Prs::at(path_in(&ui), gh.clone());
+        prs.found(&[("o/app".into(), 1)], "t1", "cart", Some("Shop"), true);
+        let before = std::fs::read(path_in(&ui)).unwrap();
+        std::fs::set_permissions(&ui, std::fs::Permissions::from_mode(0o500)).unwrap();
+        prs.stop_merging(&["o/app#1".into()]);
+        prs.save_again();
+        assert_eq!(std::fs::read(path_in(&ui)).unwrap(), before);
+        std::fs::set_permissions(&ui, std::fs::Permissions::from_mode(0o700)).unwrap();
+        prs.save_again();
+        assert!(Prs::at(path_in(&ui), gh).get("o/app#1").unwrap().stopped_ms.is_some());
+        // Nothing more is written once it is kept.
+        std::fs::remove_file(path_in(&ui)).unwrap();
+        prs.save_again();
+        assert!(!path_in(&ui).exists());
     }
 }

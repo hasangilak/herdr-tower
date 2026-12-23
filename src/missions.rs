@@ -380,8 +380,9 @@ pub fn first_goal_from_requests(s: &mut Spaces, space: &str, goal: &str, done_wh
 }
 
 /// `works_in_worktrees`, of the spaces as they are on file now.
-pub fn is_mission(space: &str) -> bool {
-    works_in_worktrees(&spaces::load(), space)
+/// Err: that can't be read now (a session started on a guess would work in the user's own checkout).
+pub fn is_mission(space: &str) -> Result<bool> {
+    Ok(works_in_worktrees(&spaces::read()?, space))
 }
 
 // ---- the state machine ----
@@ -1025,7 +1026,7 @@ pub fn set_goal(space: &str, goal: Option<&str>, done_when: Option<&str>, by: Op
     }
     let now = history::now_ms();
     let change = Change::by(by.map(str::trim).filter(|b| !b.is_empty()).unwrap_or("tower"));
-    let v = spaces::update(|s| goal_by(s, &name, goal, done_when, &change, now));
+    let v = spaces::update(|s| goal_by(s, &name, goal, done_when, &change, now))?;
     poke();
     Ok(v)
 }
@@ -1058,7 +1059,7 @@ pub fn set_standing(space: &str, on: bool) -> Result<Value> {
         Err(e) => return Err(e),
     };
     let now = history::now_ms();
-    let v = spaces::update(|s| standing_in(s, &name, on, now));
+    let v = spaces::update(|s| standing_in(s, &name, on, now))?;
     poke();
     Ok(v)
 }
@@ -1092,7 +1093,7 @@ pub fn set_review(space: &str, on: bool) -> Result<Value> {
         Err(e) => return Err(e),
     };
     let now = history::now_ms();
-    let v = spaces::update(|s| review_in(s, &name, on, now));
+    let v = spaces::update(|s| review_in(s, &name, on, now))?;
     poke();
     if crate::protocol::is_running() {
         let _ = crate::protocol::send(&crate::protocol::Request::Review { action: "sweep".into(), pr: String::new(), critical: None, text: String::new(), from: None });
@@ -1126,7 +1127,7 @@ pub fn set_report(space: &str, text: &str) -> Result<Value> {
         bail!("tower space report <space> \"<the closing report>\"");
     }
     let now = history::now_ms();
-    let v = spaces::update(|s| report_in(s, &name, &text, now));
+    let v = spaces::update(|s| report_in(s, &name, &text, now))?;
     poke();
     Ok(v)
 }
@@ -1472,7 +1473,8 @@ fn close_as(space: &str, force: bool, tell_voice: bool, resolved: bool) -> Resul
         bail!("\"{name}\" isn't closed: {}. Wait for them, or close it anyway with --force (their work in progress is cut off).", held_lines(&held, &tasks).join(", "));
     }
     // Under way from here: no look takes what the close ends (its sessions, its requests) for work finished.
-    spaces::update(|s| closing_in(s, &name, history::now_ms()));
+    // (Not kept: nothing has ended yet, and nothing does.)
+    spaces::update(|s| closing_in(s, &name, history::now_ms()))?;
     // Its own brain goes first: it has nothing to say about sessions that end with their space.
     let brain_ended = end_brain(&name, tell_voice);
     // What was still asked for there is dropped with it (before its sessions end: none is told as stalled).
@@ -1535,7 +1537,8 @@ fn close_as(space: &str, force: bool, tell_voice: bool, resolved: bool) -> Resul
         if s.focus.as_ref().is_some_and(|f| f.eq_ignore_ascii_case(&name)) {
             (s.focus, s.focus_ms) = (None, None);
         }
-    });
+    })
+    .map_err(|e| anyhow::anyhow!("\"{name}\" has ended, but isn't marked closed: {e:#}. Close it again once it can be."))?;
     if tell_voice {
         poke();
     }
@@ -1700,7 +1703,7 @@ fn print_closed(v: &Value) -> Result<()> {
 /// A session was opened in `space` (`tower start`, `tower launch`): the
 /// space is a mission the tower knows, open again if it was closed, and it
 /// remembers the worktree made for it.
-pub fn opened(space: &str, worktree: Option<&Place>) {
+pub fn opened(space: &str, worktree: Option<&Place>) -> Result<()> {
     let now = history::now_ms();
     spaces::update(|s| {
         let name = of(s, space).map(|(k, _)| k.clone()).unwrap_or_else(|| space.trim().to_string());
@@ -1713,17 +1716,17 @@ pub fn opened(space: &str, worktree: Option<&Place>) {
         {
             m.worktrees.push(p.clone());
         }
-    });
+    })
 }
 
 /// A worktree `opened` remembered with `space`, forgotten again: it was
 /// taken back (its session never opened).
-pub fn forget_worktree(space: &str, path: &str) {
+pub fn forget_worktree(space: &str, path: &str) -> Result<()> {
     spaces::update(|s| {
         if let Some((_, m)) = s.missions.iter_mut().find(|(k, _)| k.trim().eq_ignore_ascii_case(space.trim())) {
             m.worktrees.retain(|w| w.path != path);
         }
-    });
+    })
 }
 
 /// `tower missions [--json]`.
@@ -2727,7 +2730,7 @@ mod tests {
             let m = s.missions.entry("Shop".into()).or_insert_with(|| Mission::born(7));
             (m.done_when, m.standing) = ("it is live".into(), true);
             m.worktrees.push(Place { repo: "/w/web".into(), path: "/w/.tower-worktrees/shop/web".into(), branch: "shop/web".into() });
-        });
+        }).unwrap();
         let back = spaces::load_from(&ui);
         assert_eq!((back.focus.as_deref(), back.agendas["Shop"].as_str(), back.read_ms["Shop"]), (Some("Shop"), "Ship it", 5));
         let (name, m) = of(&back, "shop").unwrap();
@@ -2738,7 +2741,7 @@ mod tests {
         assert!(text.contains("\"state\": \"open\"") && !text.contains("report") && !text.contains("closed_ms"), "{text}");
         // A change that changes nothing writes nothing.
         let before = std::fs::metadata(spaces::path_in(&ui)).unwrap().modified().unwrap();
-        spaces::update_in(&ui, |s| s.missions.get_mut("Shop").unwrap().standing = true);
+        spaces::update_in(&ui, |s| s.missions.get_mut("Shop").unwrap().standing = true).unwrap();
         assert_eq!(std::fs::metadata(spaces::path_in(&ui)).unwrap().modified().unwrap(), before);
         let _ = std::fs::remove_dir_all(&dir);
     }

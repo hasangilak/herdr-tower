@@ -92,6 +92,10 @@ pub const HERDR_WHY: &str = "herdr";
 /// The card saying the Mac's disk is almost full (`Book::disk_full`): its key, and its `why`.
 pub const DISK_KEY: &str = "disk-full";
 pub const DISK_WHY: &str = "disk";
+/// A file the user's word is kept in can't be read (`daemon::unread`): a card
+/// per file (`unread:<file>`), and its `why`.
+pub const UNREAD_KEY: &str = "unread:";
+pub const UNREAD_WHY: &str = "unread";
 /// "Always do this?" (`crate::standing`): a card per kind of question
 /// (`always:<kind>`), and its `why`.
 pub const ALWAYS_KEY: &str = "always:";
@@ -633,7 +637,7 @@ pub struct PrNote {
 impl Decision {
     /// `tower raise`d by a brain: not a question's card, nor one of the tower's own.
     pub fn raised_by_a_brain(&self) -> bool {
-        matches!(self.kind, Kind::Raised | Kind::Choice) && ![REOPEN_WHY, ACCOUNTS_WHY, HERDR_WHY, DISK_WHY, PLAN_WHY, ALWAYS_WHY, CLAUDE_CODE_WHY, "review"].contains(&self.why.as_str())
+        matches!(self.kind, Kind::Raised | Kind::Choice) && ![REOPEN_WHY, ACCOUNTS_WHY, HERDR_WHY, DISK_WHY, UNREAD_WHY, PLAN_WHY, ALWAYS_WHY, CLAUDE_CODE_WHY, "review"].contains(&self.why.as_str())
     }
 
     /// Whether the session at `address` asks it, or asked it.
@@ -922,7 +926,7 @@ pub fn rule_for(kind: Kind, why: &str, title: &str, space: Option<&str>, answer:
         return None;
     }
     // What to put back after a restart, and waiting for an account's reset, are asked each time.
-    if why == REOPEN_WHY || why == ACCOUNTS_WHY || why == PLAN_WHY || why == HERDR_WHY || why == DISK_WHY || why == ALWAYS_WHY || why == CLAUDE_CODE_WHY {
+    if why == REOPEN_WHY || why == ACCOUNTS_WHY || why == PLAN_WHY || why == HERDR_WHY || why == DISK_WHY || why == UNREAD_WHY || why == ALWAYS_WHY || why == CLAUDE_CODE_WHY {
         return None;
     }
     if always_yours(title) || always_yours(why) || always_yours(answer) {
@@ -2826,6 +2830,12 @@ impl Book {
         self.own_card(DISK_KEY, DISK_WHY, card, now)
     }
 
+    /// The card saying the tower's file `file` can't be read (`daemon::unread`),
+    /// as it should stand now (None: it reads, an open one stops).
+    pub fn unread(&mut self, file: &str, card: Option<crate::failover::Card>, now: u64) -> Option<Raised> {
+        self.own_card(&format!("{UNREAD_KEY}{file}"), UNREAD_WHY, card, now)
+    }
+
     /// "Always do this?" for the kind of question `kind`.
     pub fn always(&mut self, kind: &str, card: crate::failover::Card, now: u64) -> Option<Raised> {
         self.own_card(&format!("{ALWAYS_KEY}{kind}"), ALWAYS_WHY, Some(card), now)
@@ -3474,6 +3484,8 @@ pub enum Act {
     Plan { plan: String, question: String, answer: String, label: String },
     /// More for a merge card's PRs: each session gets its PRs' message (address, text); the card stays open for the merge.
     PrNote { to: Vec<(String, String)>, prs: Vec<String>, text: String },
+    /// A file of the tower's can't be read: it goes on without it (`daemon::unread`), or waits.
+    Unread { file: String, without: bool, label: String },
     /// A Claude Code update's changes: looked into (a finding in the tower's own repo), or dismissed.
     ClaudeCode { version: String, look: bool, label: String },
 }
@@ -3641,6 +3653,26 @@ pub fn act(d: &Decision, body: &Value, submit: bool) -> Result<Act> {
                 (None, None) => bail!("give {{\"choice\": 0}} (always do this) or {{\"choice\": 1}} (keep asking me)"),
             };
             Ok(Act::Always { kind, yes, label })
+        }
+        // A file of the tower's that can't be read: put aside only on a plain word for that.
+        Kind::Choice if d.why == UNREAD_WHY => {
+            let file = d.key.strip_prefix(UNREAD_KEY).unwrap_or("").to_string();
+            let (without, label) = match (choice, other) {
+                (Some(n), _) => {
+                    let o = option(n)?;
+                    (o.text == crate::daemon::unread::WITHOUT, o.label.trim().to_string())
+                }
+                (None, Some(text)) => {
+                    let said = text.trim().trim_end_matches(['.', '!']).to_lowercase();
+                    let without = matches!(said.as_str(), "go on without it" | "go on without" | "without it" | "yes, go on without it");
+                    if !without && !matches!(said.as_str(), "wait for it" | "wait" | "keep waiting" | "no" | "no, wait") {
+                        bail!("{}: say \"wait for it\" or \"go on without it\"", d.id);
+                    }
+                    (without, text.to_string())
+                }
+                (None, None) => bail!("give {{\"choice\": 0}} (wait for it) or {{\"choice\": 1}} (go on without it)"),
+            };
+            Ok(Act::Unread { file, without, label })
         }
         // A Claude Code update's changes: a finding for the tower's own repo, or nothing.
         Kind::Choice if d.why == CLAUDE_CODE_WHY => {
@@ -6414,5 +6446,25 @@ mod tests {
                 assert!(hidden[1..].iter().all(|h| !text.contains(h)), "round {round}: {text}");
             }
         }
+    }
+
+    #[test]
+    fn a_file_is_gone_on_without_only_on_a_plain_word_for_it() {
+        let mut b = Book::default();
+        let card = crate::daemon::unread::card(crate::daemon::unread::Kept::Reviews, std::path::Path::new("/s/reviews.json"), "08:10", "it is empty");
+        let id = b.unread("reviews", Some(card), 5).unwrap().id;
+        let d = b.open.iter().find(|d| d.id == id).unwrap().clone();
+        let said = |body: Value| match act(&d, &body, true) {
+            Ok(Act::Unread { file, without, .. }) => Some((file, without)),
+            Ok(other) => panic!("{other:?}"),
+            Err(_) => None,
+        };
+        let of = |without: bool| Some(("reviews".to_string(), without));
+        assert_eq!((said(json!({ "choice": 0 })), said(json!({ "choice": 1 })), said(json!({ "choice": 2 })), said(json!({}))), (of(false), of(true), None, None));
+        for (text, want) in [("Go on without it.", of(true)), ("without it", of(true)), ("wait", of(false)), ("No, wait!", of(false)), ("yes", None), ("don't go on without it", None), ("ok", None)] {
+            assert_eq!(said(json!({ "other": text })), want, "{text}");
+        }
+        // The tower's own card: no brain raised it, and no rule is made of it.
+        assert!(!d.raised_by_a_brain() && rule_for(d.kind, &d.why, &d.title, None, "Go on without it").is_none());
     }
 }
