@@ -20,7 +20,7 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use super::hub::Hub;
-use crate::daemon::decisions::{Decisions, Refused};
+use crate::daemon::decisions::Refused;
 use crate::launch::Plan;
 
 pub trait Tower: Send + Sync {
@@ -30,13 +30,9 @@ pub trait Tower: Send + Sync {
     fn decisions(&self, space: Option<&str>, all: bool) -> Value;
     /// One decision as the queue carries it: open, or closed lately.
     fn decision(&self, id: &str) -> Option<Value>;
-    /// `tower answer <decision>`: `{"choice": n}`, `{"other": "…"}`, or its question's answers.
-    fn answer(&self, id: &str, body: &Value, submit: bool) -> Result<Value, Refused>;
-    /// The decisions themselves: an answer on a question's own page takes the
-    /// place of what was typed on its card (`askback::instead_of_its_card`).
-    fn book(&self) -> &Decisions;
-    /// The open decision that stands for a question set.
-    fn card_of(&self, set: &str) -> Option<String>;
+    /// `tower answer <decision or question set>`: `{"choice": n}`, `{"other": "…"}`,
+    /// or its question's answers. Every answer goes in here (`askback::given`).
+    fn answer(&self, target: &str, body: &Value, submit: bool) -> Result<Value, Refused>;
     /// `tower take-back <decision or question set>`, by the user.
     fn take_back(&self, id: &str) -> Result<Value, Refused>;
     /// Whether an answer to `target` (a decision, a question set, a PR to

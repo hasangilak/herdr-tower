@@ -1,6 +1,8 @@
 //! Words the user types on a card that ask something back
 //! (`crate::asked_back`): they don't settle it.
 //!
+//! - Every answer comes in here (`given`), whether it names a card or a
+//!   question set.
 //! - From a card on the Mac or a phone (`on_a_card`): what a session or a
 //!   tower types with `tower answer` is an answer as ever, they know what
 //!   they do with it.
@@ -67,21 +69,92 @@ fn card(d: &Decision) -> String {
     format!("{}\n{}{answers}", d.title.trim(), crate::gist::cut_at_word(d.read().trim(), 2400))
 }
 
-/// An answer to the card `id`: its words are read first when they may ask
-/// something back (`first`), else it is carried out at once (`now`), and the
-/// user's own takes the place of what they typed before (`instead`).
-pub fn given(d: &Decisions, id: &str, body: &Value, submit: bool, reads: Reads, then: Then, now: impl FnOnce() -> Result<Value, Refused>) -> Result<Value, Refused> {
-    match first(d, id, body, submit, reads, then) {
-        Some(v) => Ok(v),
-        None => instead(d, id, body, submit, now),
+/// What is done with an answer (`given`): its words are read, a question goes
+/// to a tower, an answer is carried out on its card (the card, the answer).
+pub struct Hands {
+    pub reads: Reads,
+    pub ask: Asks,
+    pub carry: Arc<dyn Fn(&str, &Value) -> Result<Value, Refused> + Send + Sync>,
+}
+
+/// The one way in for an answer, whoever gives it and wherever: to a card, or
+/// to a question set (`target`), as the phone's own page of a question, a
+/// window that knows no card of it, or a command names it. A set's answer is
+/// its card's, given while that showed this very set. Its words are read first
+/// when they may ask something back (`first`), else it is carried out at once,
+/// and the user's own takes the place of what they typed before (`instead`).
+pub fn given(d: &Decisions, sets: &super::asks::Asks, target: &str, body: &Value, submit: bool, hands: Hands) -> Result<Value, Refused> {
+    if crate::decisions::is_id(target) {
+        return on_card(d, target, body, submit, hands);
     }
+    // (Named by its session's address, in a shell of the user's own: the dialog that is open there.)
+    let named = sets.asked_since(target).map_or(target.to_string(), |(id, _)| id);
+    let target = named.as_str();
+    let mut body = if body.is_array() { json!({ "answers": body }) } else { body.clone() };
+    // (Only filled in, not sent: nothing is answered by that.)
+    let card = d.for_question(target).into_iter().next().filter(|_| submit);
+    let Some(card) = card else { return past_a_card(d, sets, target, &body, submit) };
+    body["shown"] = json!(target);
+    match on_card(d, &card, &body, submit, hands) {
+        // (What the set is called now: its dialog may have been read again.)
+        Ok(mut v) => {
+            let set = v["answered"][0]["question"].as_str().unwrap_or(target).to_string();
+            (v["id"], v["decision"]) = (json!(set), json!(card));
+            Ok(v)
+        }
+        // (One question was answered: only what is said of that one.)
+        Err(Refused::Questions(mut all)) => Err(Refused::Failed(all.pop().map(|(_, why)| why).unwrap_or_default())),
+        Err(e) => Err(e),
+    }
+}
+
+/// An answer as it came over the socket, with who gave it when it doesn't say:
+/// the Mac's window (`peers::PRESSED`), or the terminal its command ran in.
+pub fn signed(answers: Value, from: Option<&str>) -> Value {
+    let mut body = if answers.is_array() { json!({ "answers": answers }) } else { answers };
+    if let Some(o) = body.as_object_mut().filter(|o| !o.contains_key("by")) {
+        let by = match from {
+            _ if crate::peers::by_button(from) => "mac".into(),
+            Some(t) => format!("terminal:{t}"),
+            None => "cli".into(),
+        };
+        o.insert("by".into(), json!(by));
+    }
+    body
+}
+
+/// `given`, on the card `id`.
+fn on_card(d: &Decisions, id: &str, body: &Value, submit: bool, hands: Hands) -> Result<Value, Refused> {
+    let (carry, i, b) = (hands.carry.clone(), id.to_string(), body.clone());
+    let then = Then { answer: Box::new(move || carry(&i, &b)), ask: hands.ask };
+    match first(d, id, body, submit, hands.reads, then) {
+        Some(v) => Ok(v),
+        None => instead(d, id, body, submit, || (hands.carry)(id, body)),
+    }
+}
+
+/// `given`, to a set that no card stands for: typed there as it is. Nobody
+/// can have typed anything else on it.
+fn past_a_card(d: &Decisions, sets: &super::asks::Asks, target: &str, body: &Value, submit: bool) -> Result<Value, Refused> {
+    d.meant(target, body)?;
+    let answers: Vec<crate::questions::Answer> = serde_json::from_value(body["answers"].clone()).map_err(|e| Refused::Bad(format!("answers: {e}")))?;
+    match sets.answer(target, &answers, submit) {
+        Ok(set) => Ok(json!({ "ok": true, "id": set.id, "session": set.session, "status": set.status })),
+        Err(e) if e.downcast_ref::<super::asks::FirstThere>().is_some() => Err(Refused::Changed(format!("{e:#}"))),
+        Err(e) => Err(Refused::Failed(format!("{e:#}"))),
+    }
+}
+
+/// Whether `it` is open and takes the answer in `body`.
+fn takes(it: &Decision, body: &Value, submit: bool) -> bool {
+    it.closed_ms.is_none() && crate::decisions::act(it, body, submit).is_ok()
 }
 
 /// Has the words in `body` read, if they may ask something back: what its
 /// sender is told now. None: there is nothing to read, or it can't be
 /// answered so anyway; it is carried out (or refused) as ever.
 pub fn first(d: &Decisions, id: &str, body: &Value, submit: bool, reads: Reads, then: Then) -> Option<Value> {
-    let it = d.get(id).filter(|it| it.closed_ms.is_none() && crate::decisions::act(it, body, submit).is_ok())?;
+    let it = d.get(id).filter(|it| takes(it, body, submit))?;
     let words = asked_back::words(body).filter(|w| on_a_card(body) && asked_back::may_ask(w))?;
     let at = d.change(|b, now| b.read_words(id, &words, &asked_back::files(body), now))?;
     let (me, id2, words2, merge) = (d.clone(), id.to_string(), words, it.kind == Kind::Merge);
@@ -153,29 +226,13 @@ fn refused_as(e: &Refused, so: &dyn Fn(&str) -> bool) -> bool {
 /// each says something of its own. And a tower's answer isn't theirs: what
 /// they typed comes back to them when the card is over.)
 pub fn instead<T>(d: &Decisions, id: &str, body: &Value, submit: bool, answer: impl FnOnce() -> Result<T, Refused>) -> Result<T, Refused> {
-    let can = |it: Decision| it.closed_ms.is_none() && crate::decisions::act(&it, body, submit).is_ok();
-    if !on_a_card(body) || !d.get(id).is_some_and(can) {
+    if !on_a_card(body) || !d.get(id).is_some_and(|it| takes(&it, body, submit)) {
         return answer();
     }
-    in_their_place(d, id, answer, |e| refused_as(e, &first_has_it))
-}
-
-/// The same for an answer to the question set `set` that is given past its
-/// card (the phone's own page of it): the card that stands for it, if any.
-pub fn instead_of_its_card<T>(d: &Decisions, set: &str, body: &Value, submit: bool, answer: impl FnOnce() -> Result<T>) -> Result<T> {
-    let can = |it: &Decision| it.closed_ms.is_none() && crate::decisions::act(it, body, submit).is_ok();
-    match d.for_question(set).into_iter().find(|id| d.get(id).as_ref().is_some_and(can)) {
-        Some(id) if on_a_card(body) => in_their_place(d, &id, answer, |e| first_has_it(&format!("{e:#}"))),
-        _ => answer(),
-    }
-}
-
-/// `answer` is carried out in place of what the user typed on `id` before.
-/// (Refused as an earlier one of theirs has the question, `has_it`: that one has the place of the rest.)
-fn in_their_place<T, E>(d: &Decisions, id: &str, answer: impl FnOnce() -> Result<T, E>, has_it: impl Fn(&E) -> bool) -> Result<T, E> {
     d.change(|b, now| b.answers_else(id, now));
     let done = answer();
-    let theirs = done.as_ref().err().is_none_or(has_it);
+    // (Refused as an earlier one of theirs has the question: that one has the place of the rest.)
+    let theirs = done.as_ref().err().is_none_or(|e| refused_as(e, &first_has_it));
     d.change(|b, _| if theirs { b.answers_in(id) } else { b.answers_not_else(id) });
     done
 }
@@ -322,11 +379,15 @@ pub(crate) mod tests {
             id
         }
 
-        /// `Daemon::decide`.
+        /// `Daemon::decide`, on a card none of these tests has a question set of.
         fn decide(&self, id: &str, body: Value) -> Result<Value, Refused> {
-            let (d, sent, i, b) = (self.d.clone(), self.sent.clone(), id.to_string(), body.clone());
-            let now = move || {
-                let asks = crate::daemon::asks::tests::deciding(|| Level::Decisions).0;
+            self.give(&crate::daemon::asks::tests::deciding(|| Level::Decisions).0, id, body)
+        }
+
+        /// `Daemon::decide`, with the question sets `sets`.
+        fn give(&self, sets: &crate::daemon::asks::Asks, target: &str, body: Value) -> Result<Value, Refused> {
+            let (d, sent, asks) = (self.d.clone(), self.sent.clone(), sets.clone());
+            let carry = move |i: &str, b: &Value| {
                 let send = |session: &str, text: &str| -> Result<Value> {
                     if session == "t-gone" {
                         anyhow::bail!("no such session");
@@ -338,7 +399,7 @@ pub(crate) mod tests {
                 let reopen = |_: &crate::reopen::Pick| -> Result<Value> { anyhow::bail!("nothing to reopen here") };
                 let accounts = |_: bool| -> Result<Value> { anyhow::bail!("no accounts here") };
                 let plan = |_: &str, _: &str, _: &str| -> Result<Value> { anyhow::bail!("no plan here") };
-                d.answer_with(&i, &b, true, &Carry { asks: &asks, send: &send, agenda: &agenda, reopen: &reopen, accounts: &accounts, plan: &plan })
+                d.answer_with(i, b, true, &Carry { asks: &asks, send: &send, agenda: &agenda, reopen: &reopen, accounts: &accounts, plan: &plan })
             };
             let (notes, gone) = (self.notes.clone(), self.gone.clone());
             let ask: Asks = Box::new(move |space, note| {
@@ -348,7 +409,7 @@ pub(crate) mod tests {
                 notes.lock().unwrap().push(format!("{}: {note}", space.unwrap_or("-")));
                 Ok(())
             });
-            given(&self.d, id, &body, true, self.reads.clone(), Then { answer: Box::new(now.clone()), ask }, now)
+            given(&self.d, sets, target, &body, true, Hands { reads: self.reads.clone(), ask, carry: Arc::new(carry) })
         }
 
         fn state(&self, id: &str) -> State {
@@ -417,6 +478,133 @@ pub(crate) mod tests {
     }
 
     /// It can't be read: the card stays open. The tower can't be reached: the card says so.
+    /// The four ways to answer a question's words with `words`: on its card, on the question's own
+    /// page on the phone, in a window that knows no card of it, and by a command. What each names,
+    /// what it sends, and whose the answer is.
+    fn doors(set: &str, card: &str, words: &str) -> [(&'static str, String, Value, &'static str); 4] {
+        let answers = json!([{ "tab": 0, "choice": { "options": [], "other": words } }]);
+        [
+            ("its card", card.into(), json!({ "answers": answers, "shown": set, "by": "phone:d1" }), "phone:d1"),
+            ("its own page", set.into(), json!({ "answers": answers, "submit": true, "by": "phone:d1" }), "phone:d1"),
+            ("a window without its card", set.into(), signed(answers.clone(), Some(crate::peers::PRESSED)), "mac"),
+            ("a command", set.into(), signed(answers, Some("t9")), "terminal:t9"),
+        ]
+    }
+
+    /// One way in for every answer: whichever way it is given, words that may ask something back
+    /// are read first, one that is in has the place of what the user typed before, and one that
+    /// is refused gives that back. (A command's is not read, and what they typed stays theirs.)
+    #[test]
+    fn every_answer_comes_in_by_the_same_door() {
+        for n in 0..4 {
+            // A question with a card, and words of theirs on it that couldn't go in.
+            let question = |how: &str, words: &str| {
+                let (a, d, _) = crate::daemon::asks::tests::deciding(|| Level::Decisions);
+                let (set, card) = crate::daemon::asks::tests::open_question(&a, &d, &format!("tw-door-{how}-{n}"));
+                let r = rig_of(d);
+                r.d.change(|b, now| {
+                    let at = b.read_words(&card, WORDS, &[], now).unwrap();
+                    b.words_read(&card, at, true).unwrap();
+                    b.not_in(&card, at, "its dialog can't be read right now", now);
+                });
+                r.said.lock().unwrap().clear();
+                let door = doors(&set, &card, words)[n].clone();
+                (a, r, set, card, door)
+            };
+            let over = |r: &Rig, card: &str| {
+                r.d.change(|b, now| b.close(card, State::Stopped, now));
+                whole_in(r, WORDS)
+            };
+            let command = n == 3;
+            // They may ask something back.
+            let (a, r, _, card, (door, target, body, _)) = question("asks", "what is in it?");
+            let v = r.give(&a, &target, body);
+            if command {
+                assert!(v.is_err() && log(&r.notes).is_empty(), "{door}: typed at once, and nobody is there");
+            } else {
+                assert_eq!(v.unwrap()["reading"], true, "{door}");
+                r.says.send(Ok(false)).unwrap();
+                until(|| log(&r.notes).len() == 1);
+                let d = r.d.get(&card).unwrap();
+                assert_eq!((d.state, d.asked_back[0].words.as_str()), (State::Open, "what is in it?"), "{door}");
+            }
+            // It is in (their first answer is there after all, and this is the same).
+            let (a, r, set, card, (door, target, body, by)) = question("in", "Open it.");
+            a.first_came_late(&a.get(&set).unwrap(), "Open it.");
+            let v = r.give(&a, &target, body).unwrap();
+            assert_eq!((&v["id"], v["decision"].as_str()), (&json!(target), (n > 0).then_some(card.as_str())), "{door}");
+            let d = r.d.get(&card).unwrap();
+            assert_eq!((d.state, d.by.as_str()), (State::Answered, by), "{door}");
+            assert_eq!(over(&r, &card), usize::from(command), "{door}: {:?}", log(&r.said));
+            // It isn't in.
+            let (a, r, _, card, (door, target, body, _)) = question("no", "Leave it shut.");
+            assert!(r.give(&a, &target, body).is_err(), "{door}");
+            assert_eq!((r.state(&card), over(&r, &card)), (State::Open, 1), "{door}: {:?}", log(&r.said));
+        }
+    }
+
+    /// An answer that names a question goes to its card, with what it was given for: this question
+    /// and no other one on that card. One no card stands for, or only filled in, goes past it.
+    #[test]
+    fn an_answer_that_names_a_question_is_its_cards() {
+        let (a, d, _) = crate::daemon::asks::tests::deciding(|| Level::Decisions);
+        let (set, card) = crate::daemon::asks::tests::open_question(&a, &d, "tw-named-1");
+        let mut dialog = crate::daemon::asks::tests::gutter_sets().1;
+        dialog.session = "tw-named-2".into();
+        a.upsert(dialog.clone());
+        let _ = a.recommend(&dialog.id, &json!([]), Some("escalate"), "the user decides", false);
+        let dialogs = d.for_question(&dialog.id)[0].clone();
+        let words = json!({ "answers": [{ "tab": 0, "choice": { "options": [], "other": "Open it." } }], "by": "mac" });
+        let give = |target: &str, body: &Value, submit: bool, says: fn() -> Result<Value, Refused>| {
+            let to: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+            let t = to.clone();
+            let carry = move |id: &str, b: &Value| {
+                t.lock().unwrap().push((id.to_string(), b["shown"].clone()));
+                says()
+            };
+            let hands = Hands { reads: Arc::new(|_, _| panic!("nothing to read")), ask: Box::new(|_, _| panic!("nobody is asked")), carry: Arc::new(carry) };
+            let said = given(&d, &a, target, body, submit, hands);
+            let to = to.lock().unwrap().clone();
+            (said, to)
+        };
+        // By the question's id, or its session's address. (Its dialog was read again meanwhile: what it is called now.)
+        for (target, set, card) in [(set.as_str(), &set, &card), (dialog.id.as_str(), &dialog.id, &dialogs), ("tw-named-2", &dialog.id, &dialogs)] {
+            let (said, to) = give(target, &words, true, || Ok(json!({ "answered": [{ "question": "qnow" }] })));
+            assert_eq!(to, [(card.clone(), json!(set))], "{target}");
+            let said = said.unwrap();
+            assert_eq!((said["id"].as_str(), said["decision"].as_str()), (Some("qnow"), Some(card.as_str())), "{target}");
+        }
+        // The same answers as a window sends them, a bare list.
+        assert_eq!(give(&set, &words["answers"], true, || Ok(json!({}))).1, [(card.clone(), json!(set))]);
+        // What is said of the one question is said as it is.
+        let (said, _) = give(&set, &words, true, || Err(Refused::Questions(vec![("tw-named-1".into(), "stopped at 2 of 3".into())])));
+        assert!(matches!(said, Err(Refused::Failed(why)) if why == "stopped at 2 of 3"));
+        let (said, _) = give(&set, &words, true, || Err(Refused::Changed("it asks something else".into())));
+        assert!(matches!(said, Err(Refused::Changed(_))));
+        // Only filled in; then its card is over; and a question nobody knows.
+        assert!(give(&set, &words, false, || panic!("its card is answered")).1.is_empty());
+        d.change(|b, now| b.close(&card, State::Stopped, now));
+        assert!(give(&set, &words, true, || panic!("that card is over")).1.is_empty());
+        assert!(give("qnobody", &words, true, || panic!("there is no card")).0.is_err());
+        // Without its card the rules are the same: no tap on what just came up, and the first answer, there after all, says so.
+        let tap = |ms: u64| json!({ "answers": [{ "tab": 0, "choice": 0 }], "by": "phone:d1", "shown_ms": ms });
+        let past = |body: &Value| give(&set, body, true, || panic!("there is no card")).0;
+        assert!(matches!(past(&tap(100)), Err(Refused::Soon(_))), "{:?}", past(&tap(100)));
+        assert!(!matches!(past(&tap(900)), Err(Refused::Soon(_))));
+        a.first_came_late(&a.get(&set).unwrap(), "Leave it shut.");
+        assert!(matches!(past(&words), Err(Refused::Changed(why)) if why.contains("Leave it shut.")), "{:?}", past(&words));
+    }
+
+    /// Who gave an answer that came over the socket: as it says itself, else the window, the terminal, or a plain shell.
+    #[test]
+    fn an_answer_over_the_socket_is_signed() {
+        let list = json!([{ "tab": 0, "choice": 0 }]);
+        for (says, from, by) in [(None, Some(crate::peers::PRESSED), "mac"), (None, Some("t9"), "terminal:t9"), (None, None, "cli"), (Some("phone:d1"), Some("t9"), "phone:d1")] {
+            let body = says.map_or(list.clone(), |s| json!({ "answers": list, "by": s }));
+            assert_eq!(signed(body, from), json!({ "answers": list, "by": by }), "{says:?} {from:?}");
+        }
+    }
+
     #[test]
     fn in_doubt_the_card_stays_open_and_nothing_is_lost() {
         let r = rig();
@@ -1927,6 +2115,55 @@ pub(crate) mod tests {
             let r = rig();
             let id = r.raise();
             r.said.lock().unwrap().clear();
+    /// Another answer had the place of their words, and turns out not to be in: they have the words back, once.
+    /// Not when they dismissed the card, and not while one more is carried out: that has the place then, for as
+    /// long as it isn't refused.
+    #[test]
+    fn an_answer_that_is_lost_late_gives_the_words_back_by_how_its_card_is() {
+        const NEWER: &str = "yes, or is Monday better?";
+        let lost = "that one didn't reach shop app either";
+        for (how, back, lost_too) in [("open", 1, 1), ("over", 1, 1), ("dismissed", 0, 0), ("one more goes in", 0, 1), ("one more is refused", 1, 1), ("theirs is there already, one more is refused", 1, 1)] {
+            let r = rig();
+            let id = r.raise();
+            r.said.lock().unwrap().clear();
+            r.d.change(|b, now| b.read_words(&id, WORDS, &[], now));
+            if how.starts_with("theirs") {
+                // (Newer words settle it; while they go in another answer is given; theirs is refused, as the session has it already.)
+                let at = r.d.change(|b, now| b.read_words(&id, NEWER, &[], now)).unwrap();
+                r.d.change(|b, now| {
+                    b.words_read(&id, at, true).unwrap();
+                    b.answers_else(&id, now);
+                    b.answers_not_else(&id);
+                    b.went_in(&id, at);
+                });
+                assert_eq!(whole_in(&r, WORDS), 0, "{how}: not while the other is carried out");
+                r.d.change(|b, _| b.answers_not_else(&id));
+            } else {
+                r.d.change(|b, now| {
+                    b.answers_else(&id, now);
+                    b.answers_in(&id);
+                    match how {
+                        "over" => drop(b.close(&id, State::Stopped, now)),
+                        "dismissed" => drop(b.close(&id, State::Dismissed, now)),
+                        "open" => {}
+                        _ => b.answers_else(&id, now),
+                    }
+                });
+                assert_eq!(whole_in(&r, WORDS), 0, "{how}: it may be in");
+                r.d.change(|b, _| b.other_not_in(&id, lost));
+                if how.starts_with("one more") {
+                    assert_eq!(whole_in(&r, WORDS), 0, "{how}: not while that is carried out");
+                    r.d.change(|b, _| if how.ends_with("goes in") { b.answers_in(&id) } else { b.answers_not_else(&id) });
+                }
+            }
+            assert_eq!(whole_in(&r, WORDS), back, "{how}: {:?}", log(&r.said));
+            // The card is over, and what had the place last is lost too: once in all.
+            r.d.change(|b, now| b.close(&id, State::Stopped, now));
+            r.d.change(|b, _| b.other_not_in(&id, lost));
+            assert_eq!(whole_in(&r, WORDS), lost_too, "{how}, and the last is lost too: {:?}", log(&r.said));
+        }
+    }
+
             r.d.change(|b, now| {
                 b.read_words(&id, WORDS, &[], now);
                 b.answers_else(&id, now);

@@ -728,7 +728,10 @@ before.
 ## Answering
 
 `POST /v1/questions/{id}/answer` (phone), the panel through the daemon
-(`Request::Answer`), or `tower answer <id> --json '[…]'`:
+(`Request::Answer`), or `tower answer <id> --json '[…]'`. All of them, and an
+answer to the question's card, come in by one door (`askback::given`): it finds
+the card, has words read first that may ask something back, and says what
+becomes of what was typed there before (docs/answer-endings.md):
 
 ```json
 {"answers": [

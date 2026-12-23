@@ -760,27 +760,20 @@ mod tests {
         fn decision(&self, id: &str) -> Option<Value> {
             self.decisions.view(id)
         }
-        fn answer(&self, id: &str, body: &Value, submit: bool) -> Result<Value, Refused> {
+        fn answer(&self, target: &str, body: &Value, submit: bool) -> Result<Value, Refused> {
             use crate::daemon::askback;
             let (decisions, asks, sent) = (self.decisions.clone(), self.asks.clone(), self.sent.clone());
-            let (i, b) = (id.to_string(), body.clone());
-            let now = move || carry_out(&decisions, &asks, &sent, &i, &b, submit);
             let (settles, notes) = (self.settles.clone(), self.notes.clone());
             let reads: askback::Reads = Arc::new(move |_, _| settles.lock().unwrap().ok_or_else(|| anyhow::anyhow!("no model in tests")));
-            let then = askback::Then {
-                answer: Box::new(now.clone()),
+            let hands = askback::Hands {
+                carry: Arc::new(move |id, body| carry_out(&decisions, &asks, &sent, id, body, submit)),
                 ask: Box::new(move |space, note| {
                     notes.lock().unwrap().push((space.unwrap_or("").into(), note.into()));
                     Ok(())
                 }),
+                reads,
             };
-            askback::given(&self.decisions, id, body, submit, reads, then, now)
-        }
-        fn book(&self) -> &Decisions {
-            &self.decisions
-        }
-        fn card_of(&self, set: &str) -> Option<String> {
-            self.decisions.for_question(set).into_iter().next()
+            askback::given(&self.decisions, &self.asks, target, body, submit, hands)
         }
         fn take_back(&self, id: &str) -> Result<Value, Refused> {
             if !crate::decisions::is_id(id) {
@@ -1548,6 +1541,63 @@ mod tests {
         let ask = |ms: u64| code(&r.post(&format!("/v1/questions/{}/answer", set.id), &format!(r#"{{"answers":[{{"tab":0,"choice":0}}],"shown_ms":{ms}}}"#)).1).map(String::from);
         assert_eq!(ask(100).as_deref(), Some("too_soon"));
         assert_ne!(ask(900).as_deref(), Some("too_soon"));
+        // One with a card goes in as that. (Words are typed, not tapped: however short it was in view.)
+        let (set, card) = crate::daemon::asks::tests::open_question(&r.tower.asks, &r.tower.decisions, "tw-lan-quiet-q10");
+        r.tower.asks.first_came_late(&r.tower.asks.get(&set).unwrap(), "Open it.");
+        let ask = |choice: Value, ms: u64| r.post(&format!("/v1/questions/{set}/answer"), &json!({ "answers": [{ "tab": 0, "choice": choice }], "shown_ms": ms }).to_string());
+        let (st, v) = ask(json!(0), 100);
+        assert_eq!((st, code(&v), v["error"]["shown_ms"].as_u64()), (409, Some("too_soon"), Some(100)), "{v}");
+        assert_eq!(r.tower.decisions.get(&card).unwrap().state, crate::decisions::State::Open);
+        // (With a file: whoever chose one had it in view long enough.)
+        let with = |files: &[(&str, &str, &str, &[u8])]| {
+            let form = multipart::build("XB", &[("json", r#"{"answers":[{"tab":0,"choice":0}],"shown_ms":100}"#)], files);
+            let (_, v) = call_raw(r.addr, &r.fp, "POST", &format!("/v1/questions/{set}/answer"), &r.token, "multipart/form-data; boundary=XB", &form).unwrap();
+            code(&v).map(String::from)
+        };
+        assert_eq!(with(&[]).as_deref(), Some("too_soon"));
+        assert_ne!(with(&[("tab4", "a.png", "image/png", b"\x89PNG\r\n\x1a\n")]).as_deref(), Some("too_soon"));
+        let (st, v) = ask(json!({ "options": [], "other": "Open it." }), 100);
+        assert_eq!((st, v), (200, json!({ "ok": true, "id": set, "submitted": true })));
+        let d = r.tower.decisions.get(&card).unwrap();
+        assert!(d.state == crate::decisions::State::Answered && d.by.starts_with("phone:"), "{d:?}");
+    }
+
+    /// A question's own page goes the way of its card, and says what became of the answer as it
+    /// always did (docs/mobile-api.md): the apps that are out there go by it.
+    #[test]
+    fn a_questions_own_page_answers_as_it_always_did() {
+        use crate::daemon::askback;
+        let r = rig("page-says");
+        let (set, card) = crate::daemon::asks::tests::open_question(&r.tower.asks, &r.tower.decisions, "tw-lan-quiet-q11");
+        let body = json!({ "answers": [{ "tab": 0, "choice": { "options": [], "other": "Open it." } }], "by": "phone:p1", "shown_ms": 900 });
+        let one = |why: &str| Refused::Questions(vec![("tw-lan-quiet-q11".into(), why.into())]);
+        for (refused, says) in [
+            (one("stopped at 2 of 3: the dialog didn't move"), "stopped"),
+            (one("already answered: it is over"), "answered"),
+            (Refused::Closed { id: card.clone(), state: crate::decisions::State::Answered }, "answered"),
+            (one("the questions changed since they were shown"), "changed"),
+            (Refused::Changed("their first answer is there after all".into()), "changed"),
+            (Refused::Soon(crate::pressed::Soon { shown_ms: 100, need_ms: crate::pressed::STOOD_MS }), "too_soon"),
+            (one("the session is gone"), "cannot_answer"),
+            (Refused::Failed("it can't be typed right now".into()), "cannot_answer"),
+        ] {
+            let why = match &refused {
+                Refused::Questions(all) => all[0].1.clone(),
+                other => other.to_string(),
+            };
+            let no = refused.clone();
+            let hands = askback::Hands { reads: Arc::new(|_, _| panic!("nothing to read")), ask: Box::new(|_, _| panic!("nobody is asked")), carry: Arc::new(move |_, _| Err(no.clone())) };
+            let e = askback::given(&r.tower.decisions, &r.tower.asks, &set, &body, true, hands).unwrap_err();
+            let page = super::super::not_given(&e);
+            let v: Value = serde_json::from_slice(&page.body).unwrap();
+            assert_eq!((page.status, code(&v), v["error"]["message"].as_str()), (409, Some(says), Some(why.as_str())), "{refused:?}");
+        }
+        // Words that are read first: taken, and nothing else is said here.
+        let path = format!("/v1/questions/{set}/answer");
+        let (st, v) = r.post(&path, r#"{"answers":[{"tab":7,"choice":0}],"shown_ms":900}"#);
+        assert_eq!((st, code(&v)), (400, Some("bad_tab")), "{v}");
+        let (st, v) = r.post(&path, r#"{"answers":[{"tab":0,"choice":{"options":[],"other":"what is in it?"}}],"shown_ms":900}"#);
+        assert_eq!((st, v), (200, json!({ "ok": true, "id": set, "submitted": true })));
     }
 
     #[test]

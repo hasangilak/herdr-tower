@@ -6174,7 +6174,7 @@ pub(super) mod tests {
 
     /// t41's two-tab dialog: read from the screen only (tab 1 has no question
     /// yet), and read whole once the transcript has it.
-    fn gutter_sets() -> (QuestionSet, QuestionSet) {
+    pub fn gutter_sets() -> (QuestionSet, QuestionSet) {
         let screen = questions::parse_screen(&fixture("claude-ask-gutter-wrapped.txt")).unwrap();
         let opt = |l: &str, i: usize| questions::Opt { label: l.into(), description: String::new(), key: (i + 1).to_string() };
         let tabs = vec![

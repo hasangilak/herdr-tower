@@ -48,6 +48,7 @@ pub mod youtrack;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::Arc;
 use std::sync::mpsc::channel;
 use std::thread;
 use std::time::Duration;
@@ -1398,8 +1399,8 @@ impl Daemon {
                 self.decisions.refresh();
                 return Response { ok: true, error: None, state: Some(self.decisions.list(space.as_deref(), all)) };
             }
-            // A decision's id: its question sets, its sessions or its task get the answer.
-            Request::Answer { target, answers, submit, .. } if crate::decisions::is_id(&target) => return self.answer_decision(&target, &answers, submit),
+            // A decision's id (its question sets, its sessions or its task get the answer), a question set's, or a session's address.
+            Request::Answer { target, answers, submit, from, .. } => return self.answer_decision(&target, &askback::signed(answers, from.as_deref()), submit),
             Request::Dismiss { id, .. } if crate::decisions::is_id(&id) => return self.dismiss_decision(&id),
             // With a reason: a tower's own raise that is moot. Else an answer that is still on its way.
             Request::TakeBack { id, why, from, .. } if !why.trim().is_empty() => return self.take_back_raise(&id, &why, from.as_deref()),
@@ -1408,16 +1409,6 @@ impl Daemon {
                 return askback::explain(&self.decisions, &id, question, &text, &self.who_is(from.as_deref())).map_or_else(Response::err, |v| Response { ok: true, error: None, state: Some(v) });
             }
             Request::Hold { id, reason, unhold, by, from } => return self.hold(&id, &reason, unhold, &by, from.as_deref()),
-            Request::Answer { target, answers, submit, .. } => {
-                let answers: Vec<crate::questions::Answer> = match serde_json::from_value(answers) {
-                    Ok(a) => a,
-                    Err(e) => return Response::err(format!("answers: {e}")),
-                };
-                return match self.asks.answer(&target, &answers, submit) {
-                    Ok(set) => Response { ok: true, error: None, state: Some(serde_json::to_value(set).unwrap_or_default()) },
-                    Err(e) => Response::err(format!("{e:#}")),
-                };
-            }
             Request::BehaviorsChanged { by, change, from } => self.behaviors_changed(&by, &change, from.as_deref()),
             Request::PrMerged { pr, by } => {
                 // GitHub says whether it is merged; only then is anyone told.
@@ -1934,18 +1925,20 @@ impl Daemon {
     /// Mac's cards and the phone come through here alike.
     /// Words typed on a card that may ask something back are read first
     /// (`askback`): a question leaves it open and goes to its space's tower.
-    fn decide(&self, id: &str, body: &serde_json::Value, submit: bool) -> Result<serde_json::Value, decisions::Refused> {
-        let (me, i, b) = (self.clone(), id.to_string(), body.clone());
-        let then = askback::Then {
-            answer: Box::new(move || me.decide_now(&i, &b, submit)),
+    /// An answer to a question set (`target`) is its card's (`askback::given`).
+    fn decide(&self, target: &str, body: &serde_json::Value, submit: bool) -> Result<serde_json::Value, decisions::Refused> {
+        let me = self.clone();
+        let hands = askback::Hands {
+            reads: askback::model(),
             ask: Box::new(|space, text| brains::note(space, text, true)),
         };
-        askback::given(&self.decisions, id, body, submit, askback::model(), then, || self.decide_now(id, body, submit))
+        askback::given(&self.decisions, &self.asks, target, body, submit, hands)
     }
 
     /// Carries an answer out, as it stands.
     fn decide_now(&self, id: &str, body: &serde_json::Value, submit: bool) -> Result<serde_json::Value, decisions::Refused> {
         let send = |session: &str, text: &str| -> Result<serde_json::Value> {
+            carry: Arc::new(move |id, body| me.decide_now(id, body, submit)),
             let (added, address, name) = self.sendq.add(session, text, &[])?;
             let (queue_id, now) = match added {
                 sendq::Added::Sent { id } => (id, true),

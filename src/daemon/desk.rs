@@ -41,16 +41,8 @@ impl Tower for Daemon {
         self.decisions.view(id)
     }
 
-    fn answer(&self, id: &str, body: &Value, submit: bool) -> Result<Value, Refused> {
-        self.decide(id, body, submit)
-    }
-
-    fn book(&self) -> &super::decisions::Decisions {
-        &self.decisions
-    }
-
-    fn card_of(&self, set: &str) -> Option<String> {
-        self.decisions.for_question(set).into_iter().next()
+    fn answer(&self, target: &str, body: &Value, submit: bool) -> Result<Value, Refused> {
+        self.decide(target, body, submit)
     }
 
     fn take_back(&self, id: &str) -> Result<Value, Refused> {

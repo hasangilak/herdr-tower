@@ -1622,8 +1622,11 @@ is to show `asked_back` as a short exchange above the choices. When `answer`
 appears, notify it once: the user asked for it. The question going out isn't
 news. Don't say "answered" for a reply with `"reading": true`; it isn't known
 yet. Undo (`take-back`) works while it is read. `POST
-/v1/questions/{id}/answer` does the same for its card; its own reply is
-unchanged.
+/v1/questions/{id}/answer` is the same way in: the answer goes to the
+question's card, its words are read first when they may ask something, and it
+has the place of what was typed on the card before. Its own reply and its codes
+are unchanged: `200` with the set's `id` also for words that are read first, and
+what becomes of them is on the card.
 
 ### A mission
 
