@@ -2335,8 +2335,16 @@ pub fn is_wait(reason: &str) -> bool {
 /// the session's own terminal: theirs, as it is, with no note to the brain.
 pub const TYPED_THERE: &str = "asked at the end of a turn you typed in its terminal";
 
+/// `question`, on the card of a turn that ended with `message`, is in the session's own words: one that is
+/// taken from there (`text_set`, `wait_set`, `doubt_set`). Any other a tower worded, and its session never saw it.
+pub fn in_its_own_words(message: &str, question: &str) -> bool {
+    let asks = what_it_asks(question);
+    // (All a turn waits for is among what it may.)
+    std::iter::once(last_question(message)).chain(may_wait_all(message)).any(|q| what_it_asks(&q) == asks)
+}
+
 /// All a turn's end said, as far as it is kept.
-fn message_of(set: &QuestionSet) -> &str {
+pub fn message_of(set: &QuestionSet) -> &str {
     if set.message.is_empty() { &set.detail } else { &set.message }
 }
 
@@ -5211,6 +5219,24 @@ mod tests {
         let trust = " Quick safety check: Is this a project you created or one you trust?\n\n ❯ No, exit\n   Yes, I trust this folder\n\n enter to confirm · esc to cancel\n";
         assert_eq!(parse_screen(trust), None);
         assert_eq!(crate::brain::trust_keys(trust, true), Some(vec!["down", "enter"]));
+    }
+
+    /// A card's question is the session's when it was taken from its message, wherever it stood there.
+    #[test]
+    fn a_question_is_in_the_sessions_own_words_or_a_towers() {
+        let asks = "The wood is dry. Should I paint the gate, or oil it?";
+        let waits = "Please confirm how I paint the gate. The wood is dry, and both colours are here.";
+        let may = "You don't need to merge #12, but #13 waits for your yes. Its picture is in the folder.";
+        for (message, set) in [
+            (asks, text_set("t1", "gate", asks, "")),
+            (waits, wait_set("t1", "gate", waits, &waits_for_user(waits).unwrap(), "")),
+            (may, doubt_set("t1", "gate", may, &may_wait(may).unwrap(), "")),
+        ] {
+            let own = &set.tabs[0].question;
+            assert!(in_its_own_words(message, own), "{own}");
+            assert!(message == asks || last_question(message) != *own, "not its last words: {own}");
+            assert!(!in_its_own_words(message, "Paint the gate blue?"));
+        }
     }
 
     #[test]
