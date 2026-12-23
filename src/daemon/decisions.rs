@@ -1047,6 +1047,11 @@ fn rule_view(d: &Decision, answer: &str) -> Value {
 }
 
 /// Where an answer went that the queue took (`Carry::send`'s word).
+/// What whoever looks into an update reads: its card, and what the user wrote on it, which may say more than yes.
+fn to_look_into(d: &Decision, body: &Value, label: &str) -> String {
+    if body["choice"].is_u64() { d.read().to_string() } else { format!("{}\n\nThe user, on its card: {label}", d.read()) }
+}
+
 fn queued_to(sent: &Value) -> Option<decisions::Via> {
     let s = |k: &str| sent[k].as_str().unwrap_or("").to_string();
     Some(decisions::Via { session: s("session"), name: s("name"), question: None, queue: Some(sent["queue_id"].as_u64().filter(|n| *n > 0)?) })
@@ -1322,6 +1327,10 @@ impl Decisions {
                 Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label, "behavior": rule }))
             }
             Act::Noted { label } => {
+                // (Nothing is done for its own answer. What they write is for a tower to act on.)
+                if !body["choice"].is_u64() {
+                    self.change(|b, now| b.reached_nobody(id, &label, now));
+                }
                 self.answered(id, &label);
                 Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label }))
             }
@@ -1334,7 +1343,8 @@ impl Decisions {
                 let note = |text: &str| super::brains::note(None, text, true);
                 let book = crate::findings::path();
                 let s = crate::spaces::load();
-                let filed = match crate::claude_code::look_into_at(&book, &version, d.read(), crate::claude_code::own_repo(), |space| crate::findings::space_open(&s, space), &note, crate::history::now_ms()) {
+                let read = to_look_into(&d, body, &label);
+                let filed = match crate::claude_code::look_into_at(&book, &version, &read, crate::claude_code::own_repo(), |space| crate::findings::space_open(&s, space), &note, crate::history::now_ms()) {
                     Ok(v) => v,
                     Err(e) => return Err(Refused::Failed(format!("{e:#}"))),
                 };
@@ -1748,6 +1758,15 @@ pub(super) mod tests {
         let accounts = |_: bool| -> Result<Value> { panic!("no accounts") };
         let plan = |_: &str, _: &str, _: &str| -> Result<Value> { panic!("no plan") };
         d.answer_with(id, body, true, &Carry { asks, send, agenda: &agenda, reopen: &reopen, accounts: &accounts, plan: &plan }).unwrap()
+    }
+
+    /// "Look into it, but …": whoever looks into the update reads the rest as well.
+    #[test]
+    fn what_is_written_beside_a_yes_is_read_by_whoever_looks() {
+        let d = Decision { detail: "Two new switches.".into(), ..Default::default() };
+        assert_eq!(to_look_into(&d, &json!({ "choice": 0 }), "Look into it"), "Two new switches.");
+        let all = to_look_into(&d, &json!({ "other": "look into it, the second one first" }), "look into it, the second one first");
+        assert!(all.starts_with("Two new switches.") && all.ends_with("look into it, the second one first"), "{all}");
     }
 
     fn shared() -> Shared {

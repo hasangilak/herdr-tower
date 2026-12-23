@@ -4038,7 +4038,12 @@ pub fn act(d: &Decision, body: &Value, submit: bool) -> Result<Act> {
                 }
                 (None, Some(text)) => {
                     let l = text.to_lowercase();
-                    let stop = ["stop", "leave", "no", "don't", "forget"].iter().any(|w| l.split(|c: char| !c.is_alphanumeric() && c != '\'').any(|x| x == *w));
+                    let has = |all: &[&str]| l.split(|c: char| !c.is_alphanumeric() && c != '\'').any(|x| all.contains(&x));
+                    let stop = has(&["stop", "leave", "no", "don't", "forget"]);
+                    // (Both or neither: they mean more than one of the two, and nobody else reads it.)
+                    if stop == has(&["wait", "reset", "continue", "resume", "go", "yes", "ok", "okay"]) {
+                        bail!("{}: say \"wait\" or \"leave them stopped\" (tell the tower anything else)", d.id);
+                    }
                     (!stop, text.to_string())
                 }
                 (None, None) => bail!("give {{\"choice\": n}} or {{\"other\": \"wait\" or \"leave them stopped\"}}"),
@@ -6009,6 +6014,10 @@ mod tests {
         assert!(matches!(act(&d, &json!({ "choice": 1 }), true).unwrap(), Act::Accounts { wait: false, .. }));
         assert!(matches!(act(&d, &json!({ "other": "leave them, I'll do it" }), true).unwrap(), Act::Accounts { wait: false, .. }));
         assert!(matches!(act(&d, &json!({ "other": "wait for it" }), true).unwrap(), Act::Accounts { wait: true, .. }));
+        // More than one of the two, or neither: whoever wrote it reads so, and nothing is done.
+        for more in ["wait, but leave the boat shed stopped", "use the other one"] {
+            assert!(act(&d, &json!({ "other": more }), true).unwrap_err().to_string().contains("leave them stopped"), "{more}");
+        }
         assert_eq!(rule_for(Kind::Choice, ACCOUNTS_WHY, &d.title, None, "Go on at 15:00"), None, "never made a rule");
         // Nothing waits any more: it stops.
         assert_eq!(b.accounts_out(None, 3), None);
@@ -6563,21 +6572,12 @@ mod tests {
         assert_eq!(back.fresh, vec![id.clone()], "the same card");
         let d = b.find(&id).unwrap();
         assert!(d.again.as_ref().is_some_and(|a| a.why.starts_with("Asked again")) && d.told && d.count == 2);
+        assert!(d.first_ms < 2 * MIN && d.asked_ms() == 5 * MIN, "it asks since then: {} {}", d.first_ms, d.asked_ms());
         // Long after: a new card.
         b.sync_merges(&[], 6 * MIN);
         assert_ne!(b.sync_merges(&prs, 6 * MIN + AGAIN_MS).fresh[0], id);
     }
 
-    #[test]
-    fn a_long_title_shows_its_decision_and_the_rest_leads_its_detail() {
-        assert_eq!(short_title("Merge PR #1578 into dev (eyzhub/eyz-mediaroom-serverless)"), ("Merge PR #1578 into dev (eyzhub/eyz-mediaroom-serverless)".to_string(), String::new()));
-        let long = "Should the backend session turn the notification settings flag on in production for EYZMEDIA now? #1562 and the dashboard release are live, and with the flag off people keep getting every email.";
-        assert!(d.first_ms < 2 * MIN && d.asked_ms() == 5 * MIN, "it asks since then: {} {}", d.first_ms, d.asked_ms());
-        let (t, rest) = short_title(long);
-        assert_eq!(t, "Should the backend session turn the notification settings flag on in production for EYZMEDIA now?");
-        assert!(rest.starts_with("#1562 and the dashboard release are live"));
-        let flat = "a ".repeat(30) + &"word ".repeat(40);
-        let (t, rest) = short_title(&flat);
     /// What they typed is behind an answer that waits for its session: their card is kept until that can't come
     /// to nothing any more, however many are closed meanwhile. Any other goes as before.
     #[test]
@@ -6607,6 +6607,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_long_title_shows_its_decision_and_the_rest_leads_its_detail() {
+        assert_eq!(short_title("Merge PR #1578 into dev (eyzhub/eyz-mediaroom-serverless)"), ("Merge PR #1578 into dev (eyzhub/eyz-mediaroom-serverless)".to_string(), String::new()));
+        let long = "Should the backend session turn the notification settings flag on in production for EYZMEDIA now? #1562 and the dashboard release are live, and with the flag off people keep getting every email.";
+        let (t, rest) = short_title(long);
+        assert_eq!(t, "Should the backend session turn the notification settings flag on in production for EYZMEDIA now?");
+        assert!(rest.starts_with("#1562 and the dashboard release are live"));
+        let flat = "a ".repeat(30) + &"word ".repeat(40);
+        let (t, rest) = short_title(&flat);
         assert!(t.ends_with('…') && t.chars().count() <= TITLE_CHARS + 1 && rest.starts_with('…'), "{t} | {rest}");
         let d = Decision { title: long.into(), detail: "More below.".into(), ..Default::default() };
         let v = d.view(false);

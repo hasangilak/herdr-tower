@@ -1339,6 +1339,33 @@ pub(crate) mod tests {
         }
     }
 
+    /// A card that is only to be taken in (a full disk): nothing is done for its own answer. What the
+    /// user writes there is a tower's to act on, or it was written for nobody.
+    #[test]
+    fn words_on_a_card_that_is_only_taken_in_go_to_a_tower() {
+        for (body, heard) in [(json!({ "choice": 0, "by": "mac" }), false), (json!({ "other": "Clear the old photos of the boat shed first.", "by": "mac" }), true)] {
+            let r = rig();
+            let card = crate::failover::Card { title: "The Mac's disk is almost full".into(), detail: "4 GB left".into(), options: vec![("Noted".into(), String::new(), "noted".into(), false)] };
+            let (id, _) = r.d.offer_disk(Some(card)).unwrap();
+            let notes = r.notes.clone();
+            r.d.on_nobody(move |name, _, note| {
+                assert_eq!(name, None, "no tower raised it: the main one's");
+                notes.lock().unwrap().push(note.to_string());
+                Ok(())
+            });
+            r.said.lock().unwrap().clear();
+            r.decide(&id, body).unwrap();
+            assert_eq!(r.d.get(&id).unwrap().state, State::Answered);
+            if heard {
+                until(|| !log(&r.notes).is_empty());
+            }
+            thread::sleep(Duration::from_millis(30));
+            let notes = log(&r.notes);
+            assert_eq!((notes.len(), log(&r.said).len()), (usize::from(heard), 0), "{notes:?}");
+            assert!(notes.iter().all(|n| n.contains("old photos of the boat shed") && n.contains("yours to act on")), "{notes:?}");
+        }
+    }
+
     /// It names no session that is still there: the tower that raised it hears that the answer
     /// is its to act on, and the user nothing. Only when no tower can take it, they hear.
     #[test]
@@ -2088,33 +2115,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Words that couldn't go in are on the card; newer ones are tried, and can't either: both are
-    /// theirs again when the card is over by itself.
-    #[test]
-    fn a_refused_answer_takes_the_place_of_nothing() {
-        const NEWER: &str = "yes, on Monday then?";
-        let r = rig();
-        let id = r.raise();
-        r.said.lock().unwrap().clear();
-        for words in ["yes, or not?", NEWER] {
-            let at = r.d.change(|b, now| b.read_words(&id, words, &[], now)).unwrap();
-            r.d.change(|b, now| {
-                b.words_read(&id, at, true).unwrap();
-                b.not_in(&id, at, "no such session", now);
-            });
-        }
-        assert_eq!(log(&r.said).len(), 0, "{:?}", log(&r.said));
-        r.d.change(|b, now| b.close(&id, State::Stopped, now));
-        assert_eq!((whole_in(&r, "yes, or not?"), whole_in(&r, NEWER)), (1, 1), "{:?}", log(&r.said));
-    }
-
-    /// A double click: one of the two is refused while the other goes in. What was typed before is over all the same.
-    #[test]
-    fn a_second_click_that_is_refused_gives_nothing_back() {
-        for in_first in [true, false] {
-            let r = rig();
-            let id = r.raise();
-            r.said.lock().unwrap().clear();
     /// Another answer had the place of their words, and turns out not to be in: they have the words back, once.
     /// Not when they dismissed the card, and not while one more is carried out: that has the place then, for as
     /// long as it isn't refused.
@@ -2164,6 +2164,33 @@ pub(crate) mod tests {
         }
     }
 
+    /// Words that couldn't go in are on the card; newer ones are tried, and can't either: both are
+    /// theirs again when the card is over by itself.
+    #[test]
+    fn a_refused_answer_takes_the_place_of_nothing() {
+        const NEWER: &str = "yes, on Monday then?";
+        let r = rig();
+        let id = r.raise();
+        r.said.lock().unwrap().clear();
+        for words in ["yes, or not?", NEWER] {
+            let at = r.d.change(|b, now| b.read_words(&id, words, &[], now)).unwrap();
+            r.d.change(|b, now| {
+                b.words_read(&id, at, true).unwrap();
+                b.not_in(&id, at, "no such session", now);
+            });
+        }
+        assert_eq!(log(&r.said).len(), 0, "{:?}", log(&r.said));
+        r.d.change(|b, now| b.close(&id, State::Stopped, now));
+        assert_eq!((whole_in(&r, "yes, or not?"), whole_in(&r, NEWER)), (1, 1), "{:?}", log(&r.said));
+    }
+
+    /// A double click: one of the two is refused while the other goes in. What was typed before is over all the same.
+    #[test]
+    fn a_second_click_that_is_refused_gives_nothing_back() {
+        for in_first in [true, false] {
+            let r = rig();
+            let id = r.raise();
+            r.said.lock().unwrap().clear();
             r.d.change(|b, now| {
                 b.read_words(&id, WORDS, &[], now);
                 b.answers_else(&id, now);
