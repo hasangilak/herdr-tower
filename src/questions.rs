@@ -1615,6 +1615,28 @@ pub fn last_assistant_text(jsonl: &str) -> Option<String> {
     last
 }
 
+/// What the user did at Claude Code's prompt without a turn of its own
+/// (`/model`, a `!` command), as its transcript has it.
+const AT_ITS_PROMPT: [&str; 3] = ["<local-command", "<command-", "<bash-"];
+
+/// The words of a transcript's user entry.
+fn user_words(v: &Value) -> &str {
+    let c = &v["message"]["content"];
+    c.as_str().or_else(|| c.as_array().into_iter().flatten().find_map(|b| b["text"].as_str())).unwrap_or("").trim_start()
+}
+
+/// The last thing the assistant wrote, also with something done at its
+/// prompt since, if its end is on the `screen`: then the rest of it is what
+/// is above that. (Letters and digits only: the screen shows it set and wrapped.)
+pub fn text_shown(jsonl: &str, screen: &str) -> Option<String> {
+    let at_prompt = |l: &&str| serde_json::from_str::<Value>(l).is_ok_and(|v| v["type"] == "user" && AT_ITS_PROMPT.iter().any(|t| user_words(&v).starts_with(t)));
+    let text = last_assistant_text(&jsonl.lines().filter(|l| !at_prompt(l)).collect::<Vec<_>>().join("\n"))?;
+    let letters = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<Vec<char>>();
+    let all = letters(&text);
+    let end: String = all[all.len().checked_sub(40)?..].iter().collect();
+    letters(screen).into_iter().collect::<String>().contains(&end).then_some(text)
+}
+
 /// Whether the user stopped this turn themselves (Esc): Claude Code writes
 /// "[Request interrupted by user]" as the turn's last entry, and only what
 /// they typed at its prompt since (`/model`, a `!` command) after it.
@@ -1628,11 +1650,10 @@ pub fn stopped_by_user(jsonl: &str) -> bool {
         match v["type"].as_str() {
             Some("assistant") => stopped = false,
             Some("user") => {
-                let c = &v["message"]["content"];
-                let text = c.as_str().or_else(|| c.as_array().into_iter().flatten().find_map(|b| b["text"].as_str())).unwrap_or("").trim_start();
+                let text = user_words(&v);
                 if text.starts_with("[Request interrupted by user") {
                     stopped = true;
-                } else if !["<local-command", "<command-", "<bash-"].iter().any(|t| text.starts_with(t)) {
+                } else if !AT_ITS_PROMPT.iter().any(|t| text.starts_with(t)) {
                     stopped = false;
                 }
             }
@@ -1649,15 +1670,25 @@ fn says_stopped(line: &str) -> bool {
     l.starts_with("interrupted") && l.contains("what should claude do instead")
 }
 
+/// Where the input box begins on a screen: the last rule, or Codex's prompt line.
+fn input_at(lines: &[&str]) -> usize {
+    lines.iter().rposition(|l| is_rule(l) || l.trim_start().starts_with("› ")).unwrap_or(lines.len())
+}
+
+/// Whether the turn a screen ends with was stopped by the user.
+pub fn stopped_on_screen(screen: &str) -> bool {
+    let lines: Vec<&str> = screen.lines().map(|l| l.trim_end()).collect();
+    // Right above the box: only the prompt (empty), rules and empty lines between.
+    lines[..input_at(&lines)].iter().rev().find(|l| !matches!(l.trim(), "" | "❯") && !is_rule(l)).is_some_and(|l| says_stopped(l))
+}
+
 /// The last message on a Claude Code or Codex screen, without the
 /// interface around it (the prompt box, the status lines, tool calls).
 /// None on a turn the user stopped.
 pub fn message_from_screen(screen: &str) -> Option<String> {
     let lines: Vec<&str> = screen.lines().map(|l| l.trim_end()).collect();
-    // Where the input box begins: the last rule, or Codex's prompt line.
-    let end = lines.iter().rposition(|l| is_rule(l) || l.trim_start().starts_with("› ")).unwrap_or(lines.len());
-    // Right above it: only the prompt (empty), rules and empty lines between.
-    if lines[..end].iter().rev().find(|l| !matches!(l.trim(), "" | "❯") && !is_rule(l)).is_some_and(|l| says_stopped(l)) {
+    let end = input_at(&lines);
+    if stopped_on_screen(screen) {
         return None;
     }
     // The last message bullet above it (Claude ⏺, Codex •), skipping tool calls.
@@ -1675,6 +1706,20 @@ pub fn message_from_screen(screen: &str) -> Option<String> {
         .collect();
     let t = text.join("\n").trim().to_string();
     (!t.is_empty()).then_some(t)
+}
+
+/// The end of a message that is longer than the screen: a turn ended there
+/// ("✻ Worked for 2m 3s"), and nothing above that begins on this screen.
+pub fn end_of_message(screen: &str) -> Option<String> {
+    let lines: Vec<&str> = screen.lines().map(|l| l.trim_end()).collect();
+    let box_at = lines.iter().rposition(|l| is_rule(l))?;
+    let done = lines[..box_at].iter().rposition(|l| !matches!(l.trim(), "" | "❯") && !is_rule(l))?;
+    let above = &lines[..done];
+    if !lines[done].starts_with('✻') || above.iter().any(|l| l.trim_start().starts_with(['⏺', '•', '⎿', '✻', '❯', '›'])) {
+        return None;
+    }
+    let text = above.iter().map(|l| l.trim()).collect::<Vec<_>>().join("\n").trim().to_string();
+    (!text.is_empty()).then_some(text)
 }
 
 /// What the user chose in a dialog they answered in the session's own
@@ -6030,6 +6075,25 @@ mod tests {
         assert!(!t(&[typed("go"), user(esc), typed("continue"), said("Done. Shall I push it?")]));
         assert!(!t(&[typed("go"), said("Shall I push it?")]));
         assert!(!t(&[]));
+    }
+
+    /// The end of a long message is on the screen: the transcript has all of it, also with a `/model` after
+    /// it. Not of one whose end isn't there, nor of an earlier turn's.
+    #[test]
+    fn a_text_is_told_by_its_end_on_the_screen() {
+        let wrote = |t: &str| json!({"type": "assistant", "message": {"content": [{"type": "text", "text": t}]}}).to_string();
+        let user = |t: &str| json!({"type": "user", "message": {"content": t}}).to_string();
+        let long = "The list:\n\n- **Row 1** is sorted.\n- `Row 2` is sorted.\n\nWhich colour does the fence get, **blue** or green?";
+        let screen = "  - Row 2 is sorted.\n\n  Which colour does the fence\n  get, blue or green?\n\n✻ Worked for 2m 3s\n";
+        let t = |lines: &[String], screen: &str| text_shown(&lines.join("\n"), screen);
+        let model = user("<command-name>/model</command-name>");
+        assert_eq!(t(&[user("Sort."), wrote(long)], screen).as_deref(), Some(long));
+        assert_eq!(t(&[user("Sort."), wrote(long), model.clone(), user("<local-command-stdout>Set</local-command-stdout>")], screen).as_deref(), Some(long));
+        assert_eq!(last_assistant_text(&[wrote(long), model].join("\n")), None, "why it is asked for this way");
+        assert_eq!(t(&[user("Sort."), wrote("I sort the rows now, one after the other, and tell you when they are done.")], screen), None, "its last words aren't in yet");
+        assert_eq!(t(&[wrote(long), user("Blue."), wrote("Done.")], screen), None);
+        assert_eq!(t(&[wrote(long), user("Blue.")], screen), None, "a turn that said nothing");
+        assert_eq!(t(&[], screen), None);
     }
 
     #[test]
