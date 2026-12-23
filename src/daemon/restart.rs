@@ -1739,6 +1739,12 @@ mod tests {
             Bench::at_path(a, world, path)
         }
         fn at_path(a: &str, world: Arc<Fake>, path: PathBuf) -> Bench {
+            // What is held is one list for all tests, which run at the same
+            // time: no two of them may have a session of the same name.
+            static OWNERS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+            let me = std::thread::current().name().unwrap_or_default().to_string();
+            let owner = lock(&OWNERS).entry(a.into()).or_insert_with(|| me.clone()).clone();
+            assert_eq!(owner, me, "two tests have a session {a}");
             lock(&world.0).book = path.clone();
             Bench { a: a.into(), tower: Restarts::open(path.clone(), world.clone()), world, path }
         }
@@ -2639,7 +2645,7 @@ mod tests {
     #[test]
     fn nothing_is_ended_that_has_work_of_its_own() {
         for (i, work) in [Some(true), None].into_iter().enumerate() {
-            let b = into(Bench::new(&format!("rsw{i}")).with(|s| s.does = Does::LosesEffort), 1_550, move |s| s.work = work);
+            let b = into(Bench::new(&format!("rs-work{i}")).with(|s| s.does = Does::LosesEffort), 1_550, move |s| s.work = work);
             b.pass(5);
             assert_eq!((b.restarts(), b.see(|s| s.resumed.len())), (1, 0));
         }
@@ -2710,7 +2716,7 @@ mod tests {
     #[test]
     fn asked_whether_to_go_on_from_a_summary_it_takes_the_whole_conversation() {
         for (i, unfiled) in [false, true].into_iter().enumerate() {
-            let b = Bench::new(&format!("rsq{i}")).with(|s| (s.does, s.unfiled) = (Does::AsksHow, unfiled));
+            let b = Bench::new(&format!("rs-how{i}")).with(|s| (s.does, s.unfiled) = (Does::AsksHow, unfiled));
             b.pass(20);
             assert_eq!((b.see(|s| (s.took, s.ultra)), b.stage(), b.cards().len()), ((Some(1), true), Some(Stage::Done), 0));
         }
