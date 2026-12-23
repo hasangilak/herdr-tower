@@ -674,3 +674,28 @@ fn the_towers_own_answer_that_waited_goes_in_once() {
     short(60);
     assert_eq!(r.typed().len(), 1);
 }
+
+/// Asked anew before the stop, and the tower it was put to wrote there since:
+/// that is read again, whatever becomes of its own answer to what was asked before.
+#[test]
+fn what_a_tower_wrote_to_a_question_asked_anew_is_read_again() {
+    let dir = tmp("stop-anew-told");
+    let id = stopped_typing(&dir.0, Way::AtOnce, false);
+    short(3);
+    let path = dir.0.join("questions.json");
+    let mut saved = Saved::load(&path);
+    let set = &mut saved.sets[0].set;
+    set.at_ms = crate::history::now_ms();
+    set.asks_tower = "tower-harbour".into();
+    (set.status, set.decision) = ("open".into(), Some("deciding".into()));
+    saved.write(&path).unwrap();
+    let mut r = run(&dir.0, |_| ());
+    // (The first answer is still looked for all the while.)
+    r.a.arrivals.within = Duration::from_secs(60);
+    *r.is_there.lock().unwrap() = Some(false);
+    r.a.relays = Arc::new(|_: &str, _: &str, _: &str, _: &str| Ok(true));
+    r.a.wrote = Arc::new(|_: &str, _: &str, _: u64| vec!["A5, with the number.".into()]);
+    starts(&r, &dir.0, &live("working", 5));
+    until("it is read, and over", || r.a.get(&id).is_none());
+    assert!(r.typed().is_empty() && r.heard().is_empty(), "{:?}", r.heard());
+}
