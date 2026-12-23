@@ -421,6 +421,14 @@ impl Asks {
         self.keep_going(Going::new(address, Reply::to(&set, "Yes.", None, &SessionStatus::Idle, true, now), "Yes.".into(), now));
     }
 
+    /// The same: one that waited for `address` was taken out to be typed, and isn't noted as going in yet.
+    #[cfg(test)]
+    pub fn taken_out_test(&self, address: &str) {
+        let (now, set) = (crate::history::now_ms(), QuestionSet { id: "q-taken-out".into(), session: address.into(), ..Default::default() });
+        let r = Reply::to(&set, "Yes.", None, &SessionStatus::Idle, true, now);
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).taken.insert(address.into(), r);
+    }
+
     /// Types `typed` into `address`, unless a restart of it on an update began since that was looked at. (Each says
     /// first what it does and looks for the other then: the restart for an answer on its way, this for a restart.)
     fn types_in(&self, address: &str, typed: &str) -> Result<()> {
@@ -2449,7 +2457,11 @@ mod tests {
                 s.a.seen(&at, &t("idle", turn), &SessionStatus::Idle);
             }
             assert!(s.typed.lock().unwrap().is_empty() && s.a.answer_waits(&at), "{what}: it waits");
+            // (Nor is anything on its screen put away for it: that would be a key into the restart.)
+            let goes = || s.a.reply_goes(&at, &SessionStatus::Idle, Some(turn), Some(1), t("idle", turn)["status_ms"].as_u64(), crate::history::now_ms());
+            assert!(!goes(), "{what}: not while it is restarted");
             hold_in_test(&at, false);
+            assert!(goes(), "{what}: afterwards");
             for _ in 0..3 {
                 s.a.seen(&at, &t("idle", turn), &SessionStatus::Idle);
             }

@@ -1298,6 +1298,9 @@ mod tests {
         assert!(!w.known("tw-knows").answer);
         asks.goes_in_test("tw-knows");
         assert!(w.known("tw-knows").answer && !w.known("tw-knows-not").answer && !asks.answer_waits("tw-knows"));
+        // (Between the two: it waits no more, and isn't noted as going in yet.)
+        asks.taken_out_test("tw-knows-out");
+        assert!(w.known("tw-knows-out").answer && !asks.answer_waits("tw-knows-out"));
     }
 
     /// What `/restart` does in a made-up session.
