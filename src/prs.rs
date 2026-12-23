@@ -218,6 +218,10 @@ pub struct Pr {
     /// or agreed meanwhile, until they press for it again (`Prs::stop_merging`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stopped_ms: Option<u64>,
+    /// `stopped_ms`, and not by the user: this PR ("#12") came back to them, and that ended
+    /// the "Merge all" that had this one after it (`Prs::stop_behind`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub stopped_behind: String,
     /// Its session was told once to report how it validated it (a low-risk PR
     /// into dev that no plan predicted: `prscore::unvalidated_note`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -257,6 +261,14 @@ pub struct Pr {
 }
 
 impl Pr {
+    /// Why the tower doesn't merge it by itself, when it is stopped (`stopped_ms`).
+    pub fn stopped_line(&self) -> String {
+        match self.stopped_behind.as_str() {
+            "" => "you stopped its merge".into(),
+            n => format!("it was to go in after {n}, which came back to you"),
+        }
+    }
+
     /// What a merge card's step on it was taken against: its commit, its
     /// state, draft or not, whether it merges cleanly, its checks (and
     /// which fail) and its review. Any change and a step taken before it
@@ -1906,12 +1918,23 @@ impl Prs {
     /// itself until the user presses for it again (`press_again`). It
     /// stands over a restart. Their keys, as marked.
     pub fn stop_merging(&self, keys: &[String]) -> Vec<String> {
+        self.stop_for(keys, "")
+    }
+
+    /// The same for what a "Merge all" had after `number` ("#12"), which came
+    /// back to the user: the order was theirs, so nothing goes in past it by itself.
+    pub fn stop_behind(&self, keys: &[String], number: &str) -> Vec<String> {
+        self.stop_for(keys, number)
+    }
+
+    /// (The user's own stop is the newer word than a chain's end; never the other way round.)
+    fn stop_for(&self, keys: &[String], behind: &str) -> Vec<String> {
         let now = crate::history::now_ms();
         let stop = |pr: &mut Pr| {
-            if !pr.open() || pr.stopped_ms.is_some() {
+            if !pr.open() || pr.stopped_ms.is_some() && (pr.stopped_behind.is_empty() || !behind.is_empty()) {
                 return Change::None;
             }
-            pr.stopped_ms = Some(now);
+            (pr.stopped_ms, pr.stopped_behind) = (Some(now), behind.to_string());
             Change::Told("update")
         };
         keys.iter().filter(|k| self.change(k, stop).is_some()).cloned().collect()
@@ -1919,14 +1942,18 @@ impl Prs {
 
     /// The user pressed for `k` again: what they stopped before is over.
     pub fn press_again(&self, k: &str) {
-        self.change(k, |pr| if pr.stopped_ms.take().is_some() { Change::Told("update") } else { Change::None });
+        self.change(k, |pr| {
+            pr.stopped_behind.clear();
+            if pr.stopped_ms.take().is_some() { Change::Told("update") } else { Change::None }
+        });
     }
 
     /// Whether the user stopped its merge. Not known any more: as if they had.
     pub fn stopped(&self, k: &str) -> Result<(), String> {
         match self.get(k) {
             Some(pr) if pr.stopped_ms.is_none() => Ok(()),
-            Some(_) => Err("you stopped the merging".into()),
+            Some(pr) if pr.stopped_behind.is_empty() => Err("you stopped the merging".into()),
+            Some(pr) => Err(pr.stopped_line()),
             None => Err("it went from the store".into()),
         }
     }
@@ -2872,7 +2899,7 @@ fn keep_own(pr: &mut Pr, old: &Pr) {
     pr.review = old.review.clone();
     pr.score = old.score.clone();
     pr.auto = old.auto.clone();
-    pr.stopped_ms = old.stopped_ms;
+    (pr.stopped_ms, pr.stopped_behind) = (old.stopped_ms, old.stopped_behind.clone());
     pr.validation = old.validation.clone();
     pr.impact = old.impact.clone();
     pr.described = old.described.clone();

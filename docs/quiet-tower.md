@@ -2063,7 +2063,10 @@ each chain on a thread of its own with a look every 15 s:
   times, or a wait that ran out. The chain stops there; the PRs after it
   stay on the card, which says why ("Merging in order stopped: #1376 back
   to you: …"), and a line goes into the record (kind `merge`, status
-  `back`).
+  `back`). The order was yours, so the tower merges none of them past it by
+  itself, over a restart too, until you press again (`stopped_ms` and
+  `stopped_behind` in `prs.json`; the PR says "Yours to merge: it was to go in
+  after #1376, which came back to you").
 - Each merge is the repo's own method, pinned to the head commit looked
   at, never `--admin`; one that lands is reported as a merge from the Mac
   (`Prs::report_merged`): its chip moves, its session and the brain are told.

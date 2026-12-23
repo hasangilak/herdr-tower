@@ -203,6 +203,11 @@ impl Merges {
         loop {
             let Some(mut chain) = lock(&self.chains).iter().find(|c| c.id == id).cloned() else { return };
             let tick = merges::tick(&mut chain, &world, crate::history::now_ms());
+            // On the PRs first: once the chain is over the tower's own merges would take what came after.
+            if let Some((back, after)) = chain.behind().filter(|(_, after)| !after.is_empty()) {
+                self.prs.stop_behind(&after, &format!("#{}", back.number));
+                eprintln!("[merges] {id}: {} came back; {} after it stay the user's until the next press", back.key, after.join(", "));
+            }
             {
                 let mut l = lock(&self.chains);
                 if let Some(c) = l.iter_mut().find(|c| c.id == id) {
@@ -1337,6 +1342,47 @@ print("fake gh: " + " ".join(a), file=sys.stderr); sys.exit(1)
             assert_eq!(merged(&dir, &m), ["1", "2", "3"], "{hold}: {:?}", lock(&m.chains)[1].links);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// The second of a "Merge all" comes back to the user. The order was theirs: what comes after it isn't merged
+    /// past it by itself, over a restart too, and its card says why. The one that came back is as any other PR.
+    /// The next press merges both.
+    #[test]
+    fn what_comes_after_a_pr_that_came_back_stays_the_users() {
+        let (dir, m, keys, shown) = card_of_three("behind", [("seen1", "dev"), ("seen2", "dev"), ("seen3", "dev")]);
+        let f = dir.join("scenario.json");
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        let back = v["2"]["looks"][0].clone();
+        let mut main = back.clone();
+        main["baseRefName"] = "main".into();
+        v["2"]["looks"].as_array_mut().unwrap().extend([main, back]);
+        std::fs::write(&f, v.to_string()).unwrap();
+        // (On the PR before the chain is over: from then on the tower's own merges look at it.)
+        let (m2, at): (_, Arc<Mutex<Vec<bool>>>) = (m.clone(), Arc::default());
+        let seen = at.clone();
+        m.prs.on_change(Box::new(move |_, pr| {
+            if pr.stopped_ms.is_some() {
+                lock(&seen).push(m2.holds(&pr.key()));
+            }
+        }));
+        let press = Press { prs: &keys, shown: &shown, now: keys.clone() };
+        m.request("start", "", "d1", &press, "mac").unwrap();
+        assert_eq!(merged(&dir, &m), ["1"]);
+        assert!(matches!(lock(&m.chains)[0].links[1].step, Step::Back(_)));
+        assert_eq!(*lock(&at), [true], "once, while the chain still had it");
+        let again = Prs::at(dir.join("prs.json"), m.prs.gh().to_path_buf());
+        let of = |prs: &Prs, n: usize| prs.get(&keys[n]).map(|p| (p.stopped_ms.is_some(), p.stopped_behind)).unwrap();
+        assert_eq!([0, 1, 2].map(|n| of(&again, n)), [(false, String::new()), (false, String::new()), (true, "#2".into())]);
+        assert_eq!(crate::prscore::auto_path(&again.get(&keys[2]).unwrap(), true), crate::prscore::Path::Yours("it was to go in after #2, which came back to you".into()));
+        assert_eq!(again.stopped(&keys[2]), Err("it was to go in after #2, which came back to you".into()));
+        // Their own stop is the newer word, and no chain's end is newer than that.
+        again.stop_merging(&keys[2..]);
+        again.stop_behind(&keys[2..], "#2");
+        assert_eq!(of(&again, 2), (true, String::new()));
+        m.request("start", "", "d1", &Press { prs: &keys[1..], ..press }, "mac").unwrap();
+        assert_eq!(of(&m.prs, 2), (false, String::new()));
+        assert_eq!(merged(&dir, &m), ["1", "2", "3"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// "Stop merging" is on the PRs a moment before it is on their chain: that is enough.

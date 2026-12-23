@@ -353,6 +353,12 @@ impl Chain {
         Chain { id: id.into(), card: card.into(), space, by: by.into(), links, started_ms: now, stopped: false }
     }
 
+    /// The PR that came back to the user, and what was to be merged after it.
+    pub fn behind(&self) -> Option<(&Link, Vec<String>)> {
+        let i = self.links.iter().position(|l| matches!(l.step, Step::Back(_)))?;
+        Some((&self.links[i], self.links[i + 1..].iter().map(|l| l.key.clone()).collect()))
+    }
+
     /// Nothing more to do: all merged (or passed over), one back to the user, or stopped.
     pub fn over(&self) -> bool {
         self.stopped || self.links.iter().all(|l| l.step.done()) || self.links.iter().any(|l| matches!(l.step, Step::Back(_)))
