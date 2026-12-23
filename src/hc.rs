@@ -5,11 +5,13 @@
 //! goes one writer at a time (`typing`).
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -44,6 +46,73 @@ pub fn run_for(args: &[&str], limit: Duration) -> Result<Output> {
         .with_context(|| format!("running hc {}", args.join(" ")))
 }
 
+/// What terminal `address` shows now. Nothing in hc waits for this, and it
+/// waits for nothing: the tower's own looks need no more.
+pub fn screen(address: &str) -> Result<Output> {
+    run(&["read", address, "--lines", "0"])
+}
+
+/// How long a look at what is above a screen may take. Usually it is there in a second or two.
+const HISTORY_WITHIN: Duration = Duration::from_secs(5);
+/// A terminal where it took longer is asked only for its screen for this long.
+const SCREEN_ONLY: Duration = Duration::from_secs(3600);
+
+/// What terminal `address` shows, and up to `lines` from above it, for
+/// somebody who wants to read there; only the screen where that is all to be had.
+///
+/// hc scrolls a full-screen program for those lines (Claude Code's is one).
+/// In sessions with ultracode on that went on for a minute or so and had
+/// nothing more in the end (23 Dec; why there, isn't known; a made-up program
+/// with one colour that moves does the same). It goes on also when its caller
+/// has given up, and what is typed there waits behind it. So after one that
+/// took long, the terminal is left alone with it, and while one runs there is
+/// no second, from the window neither.
+pub fn history(address: &str, lines: u32) -> Result<Output> {
+    history_in(&crate::config::state_dir().join("history-reads"), address, lines, SystemTime::now(), &|args, limit| run_for(args, limit))
+}
+
+fn history_in(dir: &Path, address: &str, lines: u32, now: SystemTime, run: &dyn Fn(&[&str], Duration) -> Result<Output>) -> Result<Output> {
+    if let Some(mut mark) = (lines > 0).then(|| history_mark(dir, address, now)).flatten() {
+        match run(&["read", address, "--lines", &lines.to_string()], HISTORY_WITHIN) {
+            Err(e) if e.is::<TooLong>() => {
+                eprintln!("[hc] {address}: only its screen is read for the next hour ({e:#})");
+                let _ = mark.write_all(b"slow");
+            }
+            // (No answer at all says nothing about that terminal.)
+            out => return out,
+        }
+    }
+    let screen = ["read", address, "--lines", "0"];
+    run(&screen, deadline_for(&screen))
+}
+
+/// Terminal `address` for one look above its screen, until this is dropped.
+/// None: somebody else is at it, in this program or another, or it took too
+/// long there less than an hour ago (the file has a word in it since then).
+fn history_mark(dir: &Path, address: &str, now: SystemTime) -> Option<File> {
+    std::fs::create_dir_all(dir).ok()?;
+    let mark = File::options().create(true).truncate(false).write(true).open(dir.join(address.replace('/', "_"))).ok()?;
+    mark.try_lock().ok()?;
+    let had = mark.metadata().ok()?;
+    if had.len() > 0 && now.duration_since(had.modified().ok()?).is_ok_and(|ago| ago < SCREEN_ONLY) {
+        return None;
+    }
+    mark.set_len(0).ok()?;
+    Some(mark)
+}
+
+/// A program that was given up after its time.
+#[derive(Debug)]
+struct TooLong(String);
+
+impl std::fmt::Display for TooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TooLong {}
+
 /// Runs a program to its end, or kills it after `limit`.
 pub fn output_within(mut cmd: Command, what: &str, limit: Duration) -> Result<Output> {
     crate::prs::outside_a_step(what);
@@ -68,7 +137,7 @@ pub fn output_within(mut cmd: Command, what: &str, limit: Duration) -> Result<Ou
         if start.elapsed() > limit {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("{what} took longer than {}s", limit.as_secs());
+            return Err(TooLong(format!("{what} took longer than {}s", limit.as_secs())).into());
         }
         thread::sleep(Duration::from_millis(15));
     };
@@ -559,6 +628,60 @@ pub fn clean(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A look above the screen that takes long is given up, and the screen is there all the same. Then that
+    /// terminal is asked for nothing more for an hour, another one is; and while one runs, there is no second.
+    #[test]
+    fn a_terminals_history_is_asked_for_once_when_it_takes_long() {
+        use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+        const HANGS: u8 = 0;
+        const GONE: u8 = 1;
+        const THERE: u8 = 2;
+        let (asked, does) = (Mutex::new(vec![]), AtomicU8::new(HANGS));
+        let dir = crate::config::tests_own("history-reads-test").unwrap();
+        let now = SystemTime::now();
+        let out = |s: &str| Ok(Output { code: 0, stdout: s.into(), stderr: String::new() });
+        let run = |args: &[&str], limit: Duration| {
+            asked.lock().unwrap().push(format!("{} {}", args[1], args[3]));
+            if args[3] == "0" {
+                return out("screen");
+            }
+            assert_eq!(limit, HISTORY_WITHIN);
+            // Somebody else looks there meanwhile (the window has no more than the same file): the screen, at once.
+            let other = history_in(&dir, args[1], 40, now, &|args, _| {
+                assert_eq!(args[3], "0", "two at a time");
+                out("screen")
+            });
+            assert_eq!(other.unwrap().stdout, "screen");
+            match does.load(SeqCst) {
+                // As it comes from a real one.
+                HANGS => {
+                    let mut cmd = Command::new("sleep");
+                    cmd.arg("5");
+                    output_within(cmd, "hc read", Duration::from_millis(20)).with_context(|| "running hc read t5 --lines 40")
+                }
+                GONE => bail!("running hc read: No such file or directory"),
+                _ => out("history"),
+            }
+        };
+        let read = |a: &str, lines: u32, min: u64| {
+            let said = history_in(&dir, a, lines, now + Duration::from_secs(60 * min), &run).map_or_else(|e| format!("{e:#}"), |o| o.stdout);
+            (said, std::mem::take(&mut *asked.lock().unwrap()).join(", "))
+        };
+        let is = |said: &str, asked: &str| (said.to_string(), asked.to_string());
+        assert_eq!(read("t5", 40, 0), is("screen", "t5 40, t5 0"));
+        assert_eq!(read("t5", 40, 1), is("screen", "t5 0"));
+        assert_eq!(read("t5", 40, 59), is("screen", "t5 0"));
+        // hc isn't there for a moment (an update of it): that says nothing about the terminal.
+        does.store(GONE, SeqCst);
+        assert_eq!(read("mini/t6", 60, 1), is("running hc read: No such file or directory", "mini/t6 60"));
+        does.store(THERE, SeqCst);
+        assert_eq!(read("mini/t6", 60, 2), is("history", "mini/t6 60"));
+        assert_eq!(read("mini/t6", 60, 3), is("history", "mini/t6 60"), "one that has it is asked again");
+        assert_eq!(read("mini/t6", 0, 3), is("screen", "mini/t6 0"));
+        assert_eq!(read("t5", 40, 61), is("history", "t5 40"), "an hour later it may have it");
+        assert_eq!(read("t5", 40, 62), is("history", "t5 40"), "and what was is forgotten");
+    }
 
     /// A row of `hc ls` has nine things and no more; the rest is only in the whole record.
     #[test]

@@ -175,7 +175,7 @@ pub fn at_limit(address: &str) -> bool {
     if get().is_none() {
         return false;
     }
-    hc::run(&["read", address, "--lines", "15"]).is_ok_and(|o| o.code == 0 && limit_on_screen(&o.stdout))
+    hc::screen(address).is_ok_and(|o| o.code == 0 && limit_on_screen(&o.stdout))
 }
 
 /// The last lines of a screen show a usage limit (`failover::limit_of`);
@@ -1142,7 +1142,7 @@ impl Hands for Real {
     }
 
     fn screen(&self, address: &str) -> String {
-        hc::run(&["read", address, "--lines", "15"]).ok().filter(|o| o.code == 0).map(|o| o.stdout).unwrap_or_default()
+        hc::screen(address).ok().filter(|o| o.code == 0).map(|o| o.stdout).unwrap_or_default()
     }
 
     fn counted(&self, t: &Value) -> Option<failover::Counted> {
