@@ -4116,6 +4116,52 @@ remote:   https://github.com/acme/shop/pull/new/feat/titles", "2026-12-11T10:55:
         }
     }
 
+    /// Nothing in the store writes over a file that wasn't read, whoever asks; and who only reads it
+    /// (the window) has what it last held.
+    #[test]
+    fn what_wasnt_read_is_written_over_by_nobody() {
+        use crate::kept::tests::held;
+        let (prs, ui, _, bad) = unread_store("written-over", "cut off");
+        let new = Pr { repo: "o/app".into(), number: 2, state: "open".into(), ..Default::default() };
+        assert!(!prs.put_new(new, "new", |_| panic!("nobody hears of it")) && prs.list().is_empty());
+        prs.save(&BTreeMap::new());
+        assert_eq!(held(&path_in(&ui)), bad);
+        let (prs, ui) = {
+            let gh = fake_gh("last-held");
+            let ui = gh.with_file_name("ui");
+            std::fs::create_dir_all(&ui).unwrap();
+            serve(&gh, 1, "OPEN", passing(), "sha1");
+            (Prs::at(path_in(&ui), gh), ui)
+        };
+        prs.found(&[("o/app".into(), 1)], "t1", "cart", Some("Shop"), true);
+        assert_eq!(load_from(&ui).len(), 1);
+        std::fs::write(path_in(&ui), "{").unwrap();
+        assert_eq!(load_from(&ui).keys().collect::<Vec<_>>(), ["o/app#1"]);
+    }
+
+    /// A stop is the time of its first press, only for what can still be merged; and a PR the store
+    /// doesn't know (any more) isn't merged either.
+    #[test]
+    fn a_stop_is_told_once_and_only_of_what_is_open() {
+        let gh = fake_gh("stop-once");
+        serve(&gh, 1, "OPEN", passing(), "sha1");
+        let prs = Prs::at(gh.with_file_name("prs.json"), gh);
+        prs.found(&[("o/app".into(), 1)], "t1", "cart", Some("Shop"), true);
+        prs.put(Pr { repo: "o/app".into(), number: 2, state: "merged".into(), ..Default::default() }, "new");
+        let told: Arc<Mutex<Vec<String>>> = Arc::default();
+        let t2 = told.clone();
+        prs.on_change(Box::new(move |_, pr| t2.lock().unwrap().push(pr.key())));
+        let keys = ["o/app#1".to_string(), "o/app#2".into(), "o/app#3".into()];
+        assert_eq!(prs.stop_merging(&keys), keys[..1]);
+        let at = prs.get("o/app#1").unwrap().stopped_ms.unwrap();
+        std::thread::sleep(Duration::from_millis(3));
+        assert!(prs.stop_merging(&keys).is_empty());
+        assert_eq!((prs.get("o/app#1").unwrap().stopped_ms, prs.get("o/app#2").unwrap().stopped_ms, told.lock().unwrap().len()), (Some(at), None, 1));
+        assert_eq!(keys.each_ref().map(|k| prs.stopped(k).err()), [Some("you stopped the merging".into()), None, Some("it went from the store".into())]);
+        keys.iter().for_each(|k| prs.press_again(k));
+        assert_eq!((prs.stopped(&keys[0]), told.lock().unwrap().len()), (Ok(()), 2));
+    }
+
     /// Going on without it is the user's: put aside whole beside the folder. One that reads by then stands.
     #[test]
     fn going_on_without_the_prs_puts_the_file_aside_whole() {

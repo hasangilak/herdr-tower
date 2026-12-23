@@ -2210,6 +2210,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A PR a session names while none is known, or none is taken in: it hears which file it is, and
+    /// to say it again; not that GitHub knows no such PR. One that is known goes on.
+    #[test]
+    fn a_pr_named_while_none_is_taken_in_says_why() {
+        let dir = std::env::temp_dir().join(format!("tower-pr-named-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("prs.json");
+        std::fs::write(&file, "{").unwrap();
+        let blind = crate::prs::Prs::at(file.clone(), "/usr/bin/false".into());
+        for named in ["acme/web#7", "#7"] {
+            let e = pr_key(&blind, named, Some("tw-named")).unwrap_err().to_string();
+            assert!(e.contains("file of its PRs can't be read") && e.contains("say it again"), "{named}: {e}");
+        }
+        std::fs::write(&file, serde_json::json!({ "prs": [crate::prs::Pr { repo: "acme/web".into(), number: 7, state: "open".into(), ..Default::default() }] }).to_string()).unwrap();
+        assert!(blind.read_again());
+        blind.hold_new(Box::new(|| Some("the tower's file of its reviews can't be read".into())));
+        assert_eq!(pr_key(&blind, "#7", None).unwrap(), "acme/web#7");
+        let e = pr_key(&blind, "acme/web#8", None).unwrap_err().to_string();
+        assert!(e.contains("takes in no new PR now, acme/web#8 neither: the tower's file of its reviews can't be read"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `To menu: …` from a session of a space reaches the one called so
     /// there: its name is a label, which no row of `hc ls` has.
     #[test]

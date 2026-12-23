@@ -115,9 +115,8 @@ pub enum Want {
 pub struct Watch {
     /// Since when it can't be read, and why at first.
     since: Option<(u64, String)>,
+    /// Its card was up: answered or dismissed, it isn't raised again until the file has read once.
     raised: bool,
-    /// Answered or dismissed: not raised again until it has read once.
-    quiet: bool,
 }
 
 impl Watch {
@@ -129,11 +128,7 @@ impl Watch {
             return Want::None;
         };
         let (since_ms, why) = self.since.get_or_insert((now, why)).clone();
-        if self.quiet || now.saturating_sub(since_ms) < TELL_AFTER_MS {
-            return Want::Leave;
-        }
-        if self.raised && !open {
-            self.quiet = true;
+        if now.saturating_sub(since_ms) < TELL_AFTER_MS || self.raised && !open {
             return Want::Leave;
         }
         self.raised = true;

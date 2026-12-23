@@ -2088,6 +2088,8 @@ mod tests {
             }
             // The PR moves on meanwhile, its conversation goes on elsewhere, and its reviewer has gone.
             prs.report_merged("o/app#77", "mac");
+            prs.put(crate::prs::Pr { checked_ms: 7, ..prs.get("o/app#12").unwrap() }, "update");
+            reviews.save(&Book::default());
             lock(&hands.gone).insert("t9".into());
             assert!(reviews.sweep().is_empty() && reviews.carry_over("t3", "t30", None).is_empty() && !reviews.read_again(), "{how}");
             assert_eq!(reviews.fresh_push(&reviews::push_key("o/app#12"), "t9"), crate::daemon::sendq::Fresh::Keep);
@@ -2138,11 +2140,42 @@ mod tests {
         found(&prs, &first, "t3", "fix-login");
         let file = base.join("reviews.json");
         let bad = spoil(&file, "cut off");
+        // (One that is merged is over: what its review said stays.)
+        prs.put(crate::prs::Pr { number: 13, state: "merged".into(), ..prs.get("o/app#12").unwrap() }, "new");
         let reviews = Reviews::at(file.clone(), base.join("own"), prs.clone(), None, hands);
         let to = reviews.go_on_without().unwrap().unwrap();
         assert_eq!((std::fs::read(&to).unwrap(), reviews.waits(), reviews.go_on_without().unwrap()), (bad, None, None));
-        assert!(prs.get("o/app#12").unwrap().review.is_none());
+        assert!(prs.get("o/app#12").unwrap().review.is_none() && prs.get("o/app#13").unwrap().review.is_some());
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// What a PR says of its review is the reviews' to say: once either file reads again, it has their word.
+    #[test]
+    fn the_prs_have_their_reviews_word_once_both_read() {
+        use crate::daemon::unread::{Files, Watch};
+        use crate::kept::tests::{mend, spoil};
+        for blind in ["prs.json", "reviews.json"] {
+            let (first, hands, prs, base) = setup(&format!("word-{}", blind.len()));
+            found(&prs, &first, "t3", "fix-login");
+            first.request("agree", "o/app#12", None, "fine", Some("t9")).unwrap();
+            // (The PRs' file is from before that.)
+            let mut old: Value = serde_json::from_slice(&std::fs::read(base.join("prs.json")).unwrap()).unwrap();
+            old["prs"][0].as_object_mut().unwrap().remove("review").unwrap();
+            std::fs::write(base.join("prs.json"), old.to_string()).unwrap();
+            let good = std::fs::read(base.join(blind)).unwrap();
+            spoil(&base.join(blind), "cut off");
+            let prs = Prs::at(base.join("prs.json"), prs.gh().to_path_buf());
+            let reviews = Reviews::at(base.join("reviews.json"), base.join("own"), prs.clone(), None, hands);
+            let decisions = crate::daemon::decisions::Decisions::new(crate::daemon::state::Shared::new(crate::daemon::state::State::new("off", "test", "test")));
+            let files = Files { ui: base.join("ui"), prs: prs.clone(), reviews, decisions, known: Arc::new(|| ()) };
+            let mut watches: [Watch; 3] = Default::default();
+            files.look(&mut watches, 0);
+            assert!(prs.get("o/app#12").is_none_or(|p| p.review.is_none()), "{blind}");
+            mend(&base.join(blind), &good);
+            files.look(&mut watches, 5_000);
+            assert_eq!(prs.get("o/app#12").unwrap().review.map(|r| r.status).as_deref(), Some("agreed"), "{blind}");
+            let _ = std::fs::remove_dir_all(base);
+        }
     }
 
     /// A write that failed is made again: an agreement would be gone at the next start.

@@ -628,6 +628,17 @@ print("fake gh: " + " ".join(a), file=sys.stderr); sys.exit(1)
         assert_eq!([0, 1].map(|n| m.prs.get(&keys[n]).unwrap().fix), [None, of(8)]);
     }
 
+    /// Every chain's thread has ended.
+    fn ended(m: &Merges) {
+        for _ in 0..1_000 {
+            if Arc::strong_count(&m.chains) == 1 {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("a chain's thread goes on");
+    }
+
     /// The numbers merged once the chain is over, in order.
     fn merged(dir: &std::path::Path, m: &Merges) -> Vec<String> {
         for _ in 0..400 {
@@ -1084,6 +1095,7 @@ print("fake gh: " + " ".join(a), file=sys.stderr); sys.exit(1)
                 // Pressed again before GitHub answered: the new chain merges each, once; the stopped one none.
                 m.request("start", "", "d1", &press, "mac").unwrap();
                 std::fs::remove_file(dir.join("hold")).unwrap();
+                ended(&m);
                 assert_eq!(merged(&dir, &m), ["1", "2", "3"], "{hold}");
                 let first = lock(&m.chains)[0].clone();
                 assert!(first.stopped && first.links.iter().all(|l| l.step != Step::Merged), "{hold}: {:?}", first.links);
@@ -1091,6 +1103,8 @@ print("fake gh: " + " ".join(a), file=sys.stderr); sys.exit(1)
                 continue;
             }
             std::fs::remove_file(dir.join("hold")).unwrap();
+            // (A stopped chain is over at once; what counts is what its thread did till its end.)
+            ended(&m);
             assert_eq!(merged(&dir, &m), Vec::<String>::new(), "{hold}");
             let calls = std::fs::read_to_string(dir.join("calls.log")).unwrap();
             // (The press asked for #2 once; its turn never came.)
@@ -1108,6 +1122,32 @@ print("fake gh: " + " ".join(a), file=sys.stderr); sys.exit(1)
             assert_eq!(merged(&dir, &m), ["1", "2", "3"], "{hold}: {:?}", lock(&m.chains)[1].links);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// "Stop merging" is on the PRs a moment before it is on their chain: that is enough.
+    #[test]
+    fn a_stop_on_the_pr_alone_holds_its_merge() {
+        let (dir, m, keys, _) = card_of_three("stop-pr", [("seen1", "dev"), ("seen2", "dev"), ("seen3", "dev")]);
+        let known: Vec<Pr> = keys.iter().filter_map(|k| m.prs.get(k)).collect();
+        lock(&m.chains).push(Chain::new("m1", "d1", None, "mac", &known, 0));
+        m.prs.stop_merging(&keys[..1]);
+        let world = Real { chain: "m1".into(), ..m.world() };
+        assert_eq!(world.merge(&known[0], "seen1"), Err(crate::prs::Refusal::Changed("you stopped the merging".into())));
+        assert!(!std::fs::read_to_string(dir.join("calls.log")).unwrap().contains("pr merge"));
+        assert_eq!(world.merge(&known[1], "seen2").map(|p| p.state), Ok("merged".into()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A press while the PRs can't be read says so, and starts nothing.
+    #[test]
+    fn a_press_while_the_prs_cant_be_read_says_so() {
+        let (dir, m, keys, shown) = card_of_three("blind", [("seen1", "dev"), ("seen2", "dev"), ("seen3", "dev")]);
+        std::fs::write(dir.join("prs.json"), "{").unwrap();
+        let blind = Merges::new(shared(), Prs::at(dir.join("prs.json"), m.prs.gh().to_path_buf()), SendQueue::at(dir.join("queue.json")), Decisions::new(shared()));
+        let e = blind.request("start", "", "d1", &Press { prs: &keys, shown: &shown, now: keys.clone() }, "mac").unwrap_err().to_string();
+        assert!(e.starts_with("Not merged: ") && e.contains("file of its PRs can't be read"), "{e}");
+        assert!(lock(&blind.chains).is_empty() && !dir.join("calls.log").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// What a chain has merged already isn't stopped any more; a chain nobody knows stops nothing.

@@ -1422,6 +1422,18 @@ fn the_planners_own_space_is_never_a_space_to_open_in() {
         std::fs::create_dir_all(path_in(&ui)).unwrap();
         // (A folder in the file's place: it can't be read either; so written straight.)
         assert!(save_to(&ui, &Spaces::default()).is_err());
+        // One that reads, and can't be written: it is as it was, and nothing lies beside it.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::remove_dir(path_in(&ui)).unwrap();
+        update_in(&ui, |s| s.focus = Some("Docs".into())).unwrap();
+        let beside = || std::fs::read_dir(&dir).unwrap().count();
+        let (was, files) = (std::fs::read(path_in(&ui)).unwrap(), beside());
+        std::fs::set_permissions(&ui, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let e = update_in(&ui, |s| s.focus = Some("Shop".into())).unwrap_err().to_string();
+        assert!(e.contains("nothing was changed: spaces.json can't be written"), "{e}");
+        assert!(update_in(&ui, |_| ()).is_ok(), "nothing to write");
+        std::fs::set_permissions(&ui, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!((std::fs::read(path_in(&ui)).unwrap(), beside()), (was, files));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -810,6 +810,8 @@ mod tests {
         landed: BTreeMap<&'static str, &'static str>,
         /// Stopped while this PR is looked at.
         stop_at: u64,
+        /// Stopped while GitHub is asked to merge this PR: it wasn't.
+        stop_in: u64,
         looked: std::cell::Cell<u64>,
     }
 
@@ -862,7 +864,7 @@ mod tests {
             Ok(self.landed.get(pr.base.as_str()).filter(|_| !below).map(|to| to.to_string()))
         }
         fn stopped(&self, _: &Chain) -> bool {
-            self.stop_at != 0 && self.looked.get() == self.stop_at
+            self.stop_at != 0 && self.looked.get() == self.stop_at || self.stop_in != 0 && self.did.borrow().iter().any(|d| *d == format!("merge #{} stopped", self.stop_in))
         }
         fn brings(&self, _: &Chain, _: &Link, pr: &Pr) -> anyhow::Result<Brings> {
             self.weighed.set(self.weighed.get() + 1);
@@ -872,6 +874,10 @@ mod tests {
             self.brings.borrow().get(&pr.head_sha).cloned().ok_or_else(|| anyhow::anyhow!("no answer"))
         }
         fn merge(&self, pr: &Pr, sha: &str) -> Result<Pr, Refusal> {
+            if pr.number == self.stop_in {
+                self.did.borrow_mut().push(format!("merge #{} stopped", pr.number));
+                return Err(Refusal::Changed("you stopped the merging".into()));
+            }
             self.did.borrow_mut().push(format!("merge #{} at {sha}", pr.number));
             // After it, GitHub says merged.
             let merged = Pr { state: "merged".into(), merge_commit: format!("m{}", pr.number), ..pr.clone() };
@@ -1354,6 +1360,23 @@ mod tests {
             assert_eq!(did, ["merge #1 at a1", "landed #1 by mac"], "{merge_state}");
             assert!(chain.stopped && chain.over());
         }
+    }
+
+    /// Stopped while GitHub was asked right before the merge: the chain is over in that same look,
+    /// and says of that PR what it said before, not that it merges.
+    #[test]
+    fn a_stop_right_before_the_merge_ends_the_chain_there() {
+        let w = Fake { stop_in: 1, ..Default::default() };
+        w.script(1, vec![into(1, "dev", "a1")]);
+        w.script(2, vec![into(2, "dev", "b1")]);
+        let mut chain = Chain::new("m6", "d1", None, "mac", &[into(1, "dev", "a1"), into(2, "dev", "b1")], 0);
+        for l in &mut chain.links {
+            (l.seen, l.agreed) = (if l.number == 1 { "a1" } else { "b1" }.into(), true);
+        }
+        let before = chain.links[0].step.clone();
+        assert_eq!(tick(&mut chain, &w, 0), Tick::Over);
+        assert_eq!((chain.stopped, &chain.links[0].step), (true, &before));
+        assert_eq!(*w.did.borrow(), ["merge #1 stopped"]);
     }
 
     /// PR 1 as its card showed it (head `a1`, agreed there or not), and what comes after the press.
