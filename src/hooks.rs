@@ -256,6 +256,8 @@ pub fn agent(app: &str) {
 /// An agent hook's input as the tower's event (None: one it doesn't follow).
 pub fn agent_event(app: &str, terminal: &str, v: &Value) -> Option<crate::daemon::sessions::AgentEvent> {
     let event = match v["hook_event_name"].as_str().unwrap_or("") {
+        // The same conversation goes on, mostly in the middle of a turn.
+        "SessionStart" if v["source"] == "compact" => "compact",
         "SessionStart" => "start",
         "UserPromptSubmit" => "prompt",
         "PermissionRequest" => "permission",
@@ -606,6 +608,9 @@ mod tests {
             .unwrap();
         assert_eq!(e.text, "permission to use Bash: npm test");
         assert!(agent_event("claude", "t5", &json!({"hook_event_name":"PreToolUse"})).is_none());
+        for (source, event) in [("startup", "start"), ("resume", "start"), ("clear", "start"), ("compact", "compact")] {
+            assert_eq!(agent_event("claude", "t5", &json!({"hook_event_name":"SessionStart","source":source})).unwrap().event, event);
+        }
         // A browser tool's call: shown at once, with the site it names.
         let b = agent_event("claude", "t5", &json!({"hook_event_name":"PreToolUse","tool_name":"mcp__claude-in-chrome__navigate","tool_input":{"tabId":1,"url":"https://www.sooner.de/de"}})).unwrap();
         assert_eq!((b.event.as_str(), b.text.as_str()), ("browser", "mcp__claude-in-chrome__navigate\tsooner.de"));

@@ -148,8 +148,11 @@ At level `decisions` or `results`:
 - "X is done" alerts are record entries, not chat items and not spoken.
   So are the other finishes: a watch's report unless the session is
   blocked or hit an error, a `tower job done` line, a question the tower
-  answered by itself. What needs the user (`blocked`, `error`, `failed`)
-  is shown at every level.
+  answered by itself. What needs the user (`error`, `failed`) is shown at
+  every level. A session of this Mac that is `blocked` at a prompt is shown
+  as the tower's own card; the plain line about it is written down, and told
+  only when the session still stands there after two and a half minutes and
+  no card asks about it.
 - Every note the brain gets at these levels ends with one sentence saying
   it is for the record and how to answer it (`tell::NOTE_TAIL`), since the
   notes' own words still say "tell me what happened".
@@ -755,6 +758,14 @@ is asked for, and `state.json` carries them marked `muted: true`.
   levels the tower says it itself, the plain "<name> is waiting for you"
   beside it is only written down, and the brain's `[watch]` note says the
   tower has put it to the user and not to raise it again.
+- A watched session of this Mac that stops at a prompt: the tower answers it
+  itself, or shows it as a card in its own words, so at the quiet levels that
+  plain line is only written down, too. When the session still stands there
+  two and a half minutes later and no open card asks about that prompt, the line is told
+  then, once (`Stand` in `src/daemon/book.rs`, kept in `watches.json`). The
+  merge card of its PR, or a question from the end of an earlier turn, is
+  about something else. A session on another machine is told of at once: the
+  tower doesn't read its prompts.
 - A merge decision made beside a wait for something else (a session asks
   for a review of its PR) is in the queue without a sentence of its own.
 - What is open when the daemon starts was told by the run before: nothing
