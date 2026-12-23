@@ -1718,6 +1718,8 @@ impl Asks {
             }
         };
         self.save();
+        // (Before it is typed, too: from here on nobody can take it back.)
+        self.refresh_waiting();
         if let Some((r, why)) = dropped {
             self.not_in(address, &r, why);
         }
@@ -2822,6 +2824,7 @@ impl Asks {
         });
         if let Some(r) = held {
             self.save();
+            self.refresh_waiting();
             eprintln!("[questions] {address}: the waiting reply to {} is not sent: the user answered in the terminal", r.set);
             (self.record)(crate::history::Entry {
                 kind: "queue".into(),
@@ -7649,6 +7652,47 @@ pub(super) mod tests {
         let done = a.reply_to(&a.get(&q.id).unwrap(), &answer, by_user, Some(at_work(4))).unwrap();
         assert_eq!(done.state.phase, Phase::Queued);
         done
+    }
+
+    /// An answer waits on every screen exactly as long as it waits: whatever way it
+    /// goes, the list the Mac and the phone show it from has it no more at once.
+    /// (They offer to take it back for as long as it is there.)
+    #[test]
+    fn an_answer_that_waits_no_more_is_on_no_screen() {
+        let look = |created: u64, turn: u64, status: &str| {
+            let state = if status == "gone" { "exited" } else { "live" };
+            (json!({ "terminal_id": "x", "state": state, "status": { "state": status }, "turn": turn, "created_ms": created }), SessionStatus::parse(status))
+        };
+        let mut still = vec![];
+        for (what, (t, status), types) in [
+            ("it went in", look(1, 4, "done"), true),
+            ("it couldn't be typed", look(1, 4, "done"), false),
+            ("its session is gone", look(1, 4, "gone"), true),
+            ("another session is there", look(2, 1, "working"), true),
+            ("its session went on without it", look(1, 6, "done"), true),
+            ("the user said it in its terminal", look(1, 4, "working"), true),
+            ("it was taken back", look(1, 4, "working"), true),
+        ] {
+            for by_user in [true, false] {
+                let (mut a, _, _) = deciding(|| crate::tell::Level::Decisions);
+                a.types = Arc::new(move |_: &str, _: &str| if types { Ok(()) } else { bail!("no terminal") });
+                let q = answered_at_work(&a, "t5", "Open it.", by_user);
+                // (Its card is over once its session is seen at work.)
+                a.seen("t5", &at_work(4), &SessionStatus::Working);
+                let waits = || a.shared.with(|s| s.answers_waiting.clone());
+                assert_eq!((waits().len(), a.waiting_answers().len()), (1, 1), "{what}, by the user {by_user}");
+                match what {
+                    "the user said it in its terminal" => assert!(a.typed_there("t5", "open it.", crate::history::now_ms())),
+                    "it was taken back" => drop(a.take_back(&q.id, &Word::Tap).unwrap()),
+                    _ => a.seen("t5", &t, &status),
+                }
+                assert!(a.waiting_answers().is_empty(), "{what}, by the user {by_user}");
+                if !waits().is_empty() {
+                    still.push(format!("{what}, by the user {by_user}"));
+                }
+            }
+        }
+        assert!(still.is_empty(), "still on the screens: {still:?}");
     }
 
     /// 22 Dec: a tap that may have been a slip waited half an hour for a
