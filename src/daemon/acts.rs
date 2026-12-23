@@ -283,7 +283,7 @@ impl Hands for Real<'_> {
     fn forget(&self, s: &Opened) {
         // Its task is dropped before its session ends: nothing is told as stalled or failed.
         if let Some(task) = &s.task {
-            let r = self.agendas.request(&crate::agenda::Cmd { action: "abandon".into(), target: task.clone(), text: "undone".into(), ..Default::default() });
+            let r = self.agendas.by_the_user(&crate::agenda::Cmd { action: "abandon".into(), target: task.clone(), text: "undone".into(), ..Default::default() });
             if !r.ok {
                 eprintln!("[acts] {task} stays as it is: {}", r.error.unwrap_or_default());
             }

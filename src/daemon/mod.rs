@@ -1982,7 +1982,7 @@ impl Daemon {
             self.ledger(queue_id, &address, &name, text, None);
             Ok(serde_json::json!({ "session": address, "name": name, "queue_id": queue_id, "sent": now }))
         };
-        let agenda = |c: &crate::agenda::Cmd| self.agendas.request(c);
+        let agenda = |c: &crate::agenda::Cmd| self.agendas.by_the_user(c);
         let reopen = |p: &crate::reopen::Pick| -> anyhow::Result<serde_json::Value> {
             match reopen::get() {
                 Some(r) => r.answer(p),

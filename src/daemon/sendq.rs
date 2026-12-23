@@ -313,7 +313,7 @@ impl Item {
     fn may_be_moved(&self) -> Result<()> {
         match &self.card {
             Some(card) if self.parked.is_none() => {
-                bail!("#{} is the user's word on card {card}, and goes in by itself: only they take it back (Undo on its card, or `tower take-back {card} --said \"<what they said>\"`)", self.id)
+                bail!("#{} is the user's word on card {card}, and goes in by itself: only they take it back, with Undo on its card. (A session does it on their word: `tower take-back {card} --user-said \"<what they said>\"`)", self.id)
             }
             _ => Ok(()),
         }
@@ -992,6 +992,27 @@ pub struct SendQueue {
     wake: Arc<(Mutex<bool>, Condvar)>,
 }
 
+impl Book {
+    /// Which of those that go into its session `item` is (1: the next). One sent again keeps its number, not its place.
+    fn place(&self, item: &Item) -> usize {
+        1 + self.items.iter().take_while(|i| i.id != item.id).filter(|i| i.session == item.session && i.parked.is_none()).count()
+    }
+
+    /// The item `id` starts anew for the session `s`, behind what already waits for it. What its transcript has
+    /// from before `since_ms` isn't this one.
+    fn send_again(&mut self, id: u64, s: &Session, since_ms: u64) -> Result<Item> {
+        let Some(i) = self.items.iter_mut().find(|i| i.id == id) else { bail!("nothing queued with id {id}") };
+        if let Err(e) = i.apply(ItemEv::Retarget { session: s.address.clone(), name: s.name.clone(), created_ms: s.created_ms }) {
+            bail!("#{id}: {e}");
+        }
+        i.first_ms = i.first_ms.map(|t| t.max(since_ms));
+        let item = i.clone();
+        self.items.retain(|i| i.id != id);
+        self.items.push(item.clone());
+        Ok(item)
+    }
+}
+
 impl SendQueue {
     pub fn open() -> SendQueue {
         Self::at(config::state_dir().join("queue.json"))
@@ -1186,6 +1207,16 @@ impl SendQueue {
         Ok((Added::Queued { id: item.id, position: 1, status: s.status.word().to_string() }, s.address, s.name))
     }
 
+    /// The user's answer to `card` waits for its session, as `text`. (No card: a tower's own instruction.)
+    #[cfg(test)]
+    pub fn waits_for(&self, session: &str, text: &str, card: &str) -> u64 {
+        let s = Session { address: session.into(), ..Default::default() };
+        let mut b = self.lock();
+        let id = b.push(&s, text, &[], crate::history::now_ms()).id;
+        b.items.last_mut().unwrap().card = Some(card.to_string()).filter(|c| !c.is_empty());
+        id
+    }
+
     fn add_with(&self, h: &dyn Sessions, session: &str, text: &str, after: &[u64], from: Option<&crate::peers::Sender>) -> Result<(Added, String, String)> {
         self.add_as(h, session, text, after, from, None, false, None)
     }
@@ -1241,9 +1272,8 @@ impl SendQueue {
             // A retry of what's already queued, or went in a moment ago: the same item. (Another card's answer isn't one,
             // nor one from before its card asked again.)
             let (card, asked_ms) = (card.map(|c| c.0), card.map_or(0, |c| c.1));
-            if let Some(i) = b.items.iter().find(|i| i.session == s.address && i.text == text && i.card.as_deref() == card) {
-                let position = b.items.iter().filter(|j| j.session == s.address && j.parked.is_none() && j.id <= i.id).count();
-                return Ok((Added::Queued { id: i.id, position, status: s.status.word().to_string() }, s.address, s.name));
+            if let Some(i) = b.items.iter().find(|i| i.session == s.address && i.text == text && i.card.as_deref() == card && !(i.parked.is_some() && card.is_some())) {
+                return Ok((Added::Queued { id: i.id, position: b.place(i), status: s.status.word().to_string() }, s.address, s.name));
             }
             let same = |d: &Delivered| d.session == s.address && d.text == text && d.card.as_deref() == card && d.at_ms >= asked_ms;
             if let Some(d) = b.delivered.iter().rev().find(|d| !again && same(d) && now.saturating_sub(d.at_ms) < RETRY_MS) {
@@ -1254,15 +1284,24 @@ impl SendQueue {
                     bail!("nothing queued or delivered with id {id} to wait for");
                 }
             }
-            let pos = b.items.len();
-            let mut item = b.push(&s, &text, after, now);
-            item.from = from.cloned();
-            item.by = tower.map(String::from);
-            item.card = card.map(String::from);
-            b.items[pos] = item.clone();
+            let before = b.items.clone();
+            // The user's answer, given again, and the first one is parked: that one goes nowhere by itself, so it is
+            // sent again. (What came of it before its card asked again isn't this answer.)
+            let parked = b.items.iter().find(|i| card.is_some() && i.parked.is_some() && i.session == s.address && i.text == text && i.card.as_deref() == card).map(|i| i.id);
+            let item = if let Some(id) = parked {
+                b.send_again(id, &s, asked_ms)?
+            } else {
+                let pos = b.items.len();
+                let mut item = b.push(&s, &text, after, now);
+                item.from = from.cloned();
+                item.by = tower.map(String::from);
+                item.card = card.map(String::from);
+                b.items[pos] = item.clone();
+                item
+            };
             // On disk before the answer: a queued instruction survives anything after this.
             if let Err(e) = self.save(&b) {
-                b.items.retain(|i| i.id != item.id);
+                b.items = before;
                 return Err(e);
             }
             item
@@ -1278,8 +1317,7 @@ impl SendQueue {
         if b.delivered.iter().any(|d| d.id == item.id) {
             return Ok((Added::Sent { id: item.id }, s.address, s.name));
         }
-        let position = b.items.iter().filter(|j| j.session == s.address && j.parked.is_none() && j.id <= item.id).count();
-        Ok((Added::Queued { id: item.id, position: position.max(1), status: s.status.word().to_string() }, s.address, s.name))
+        Ok((Added::Queued { id: item.id, position: b.place(&item), status: s.status.word().to_string() }, s.address, s.name))
     }
 
     /// The user typed `words` in `session`'s own terminal (at `at_ms`): the
@@ -1710,14 +1748,7 @@ impl SendQueue {
                 let i = b.expired.remove(pos);
                 b.items.push(i);
             }
-            let Some(i) = b.items.iter_mut().find(|i| i.id == id) else { bail!("nothing queued with id {id}") };
-            if let Err(e) = i.apply(ItemEv::Retarget { session: s.address.clone(), name: s.name.clone(), created_ms: s.created_ms }) {
-                bail!("#{id}: {e}");
-            }
-            let item = i.clone();
-            // Behind what already waits for that session.
-            b.items.retain(|i| i.id != id);
-            b.items.push(item.clone());
+            let item = b.send_again(id, &s, 0)?;
             self.save(&b)?;
             item
         };
@@ -3599,6 +3630,67 @@ mod tests {
         assert_eq!(q.items().iter().map(|i| i.card.as_deref().unwrap()).collect::<Vec<_>>(), ["d1", "d2"]);
     }
 
+    /// An answer that is parked goes nowhere by itself. The user gives it again, in the same words: it goes in, once,
+    /// also when it had come late before its card asked again. (Late since then, it is this answer: not typed again.)
+    #[test]
+    fn a_parked_answer_given_again_goes_in() {
+        let now = crate::history::now_ms();
+        let [before, asked, since] = [now + 60_000, now + 120_000, now + 180_000];
+        for (why, came, typed) in [(ParkWhy::Gone, None, 1), (ParkWhy::NotTaken, None, 4), (ParkWhy::NotTaken, Some(before), 4), (ParkWhy::NotTaken, Some(since), 3)] {
+            let what = format!("{why:?}, came {came:?}");
+            let (q, _d) = queue();
+            let h = Fake::default();
+            h.set("t5", if why == ParkWhy::Gone { "working" } else { "idle" });
+            h.swallow("t5", 3, false);
+            let answer = |asked_ms: u64| q.add_as(&h, "t5", "Paint it blue.", &[], None, None, false, Some(("d1", asked_ms))).unwrap().0;
+            let Added::Queued { id, .. } = answer(1) else { panic!("{what}") };
+            if why == ParkWhy::Gone {
+                q.lock().items[0].parked = Some(why.clone());
+                h.swallow("t5", 0, false);
+                h.set("t5", "idle");
+            }
+            for _ in 0..5 {
+                later(&q);
+                q.tick(&h);
+            }
+            assert_eq!((h.sent().len(), q.items()[0].parked.clone()), (if why == ParkWhy::Gone { 0 } else { 3 }, Some(why.clone())), "{what}: it waits for nobody");
+            h.reached.lock().unwrap().get_mut("t5").unwrap().extend(came.map(|at| (at, "Paint it blue.".to_string())));
+            // Another card's in these words is another answer, and leaves it where it is.
+            h.set("t5", "working");
+            q.add_as(&h, "t5", "Paint it blue.", &[], None, None, false, Some(("d2", asked))).unwrap();
+            assert_eq!(q.items().iter().map(|i| (i.card.clone().unwrap(), i.parked.is_some())).collect::<Vec<_>>(), [("d1".to_string(), true), ("d2".into(), false)], "{what}");
+            q.cancel(q.items()[1].id).unwrap();
+            assert_eq!(answer(asked), Added::Queued { id, position: 1, status: "working".into() }, "{what}: the same one, first in line");
+            assert_eq!(SendQueue::at(q.path.clone()).items().iter().map(|i| (i.id, i.parked.clone())).collect::<Vec<_>>(), [(id, None)], "{what}: in the file");
+            answer(asked);
+            h.set("t5", "idle");
+            for _ in 0..3 {
+                later(&q);
+                q.tick(&h);
+            }
+            assert_eq!((h.sent().len(), q.items().len()), (typed, 0), "{what}");
+        }
+        // Another one waits for that session by then: behind it.
+        let (q, d) = queue();
+        let h = Fake::default();
+        h.set("t5", "working");
+        let answer = || q.add_as(&h, "t5", "Paint it blue.", &[], None, None, false, Some(("d1", 1)));
+        answer().unwrap();
+        q.lock().items[0].parked = Some(ParkWhy::Gone);
+        q.add_as(&h, "t5", "Two coats.", &[], None, None, false, Some(("d2", 1))).unwrap();
+        let first = q.items()[0].id;
+        assert_eq!(answer().unwrap().0, Added::Queued { id: first, position: 2, status: "working".into() });
+        assert_eq!(q.items().iter().map(|i| i.card.as_deref().unwrap()).collect::<Vec<_>>(), ["d2", "d1"]);
+        // It can't be kept: refused, and it stays as it was.
+        q.lock().items[1].parked = Some(ParkWhy::Gone);
+        let was = q.items();
+        std::fs::remove_dir_all(&d.0).unwrap();
+        std::fs::write(&d.0, "no folder").unwrap();
+        assert!(answer().is_err());
+        assert_eq!(q.items(), was);
+        std::fs::remove_file(&d.0).unwrap();
+    }
+
     /// The user's answer that goes in by itself is taken out by them alone. One that is parked goes nowhere by
     /// itself: whoever saw to it takes it out. What isn't an answer, anybody does.
     #[test]
@@ -3613,7 +3705,7 @@ mod tests {
         let (mine, theirs, parked) = (add("sort the oars", None), add("Paint it blue.", Some("d1")), add("Paint it red.", Some("d2")));
         q.lock().items[2].parked = Some(ParkWhy::Gone);
         let no = q.cancel_by(theirs, true).unwrap_err().to_string();
-        assert!(no.contains("the user's word on card d1") && no.contains("tower take-back d1"), "{no}");
+        assert!(no.contains("the user's word on card d1") && no.contains("with Undo on its card") && no.contains("tower take-back d1 --user-said"), "{no}");
         assert_eq!(q.items().len(), 3);
         // Nor does one send it to another session. (Where the parked one goes is a tower's to say.)
         f.set("t6", "working");

@@ -18,6 +18,9 @@
 //! - An answer for more than one session that one of them didn't get: a note
 //!   says which (`missed`). Not for a question set: a session that wasn't
 //!   answered has its own card still.
+//! - A task is dropped, and the user's answer to its card ("try again, but …")
+//!   waits for its session: a note says that it isn't sent (`dropped`). Not
+//!   when they dropped it themselves.
 //! - An answer to a card that names no session that is still there: the tower
 //!   that raised it last hears (`reached_nobody`), and the user only when no tower
 //!   can take it.
@@ -87,8 +90,24 @@ impl Decisions {
             });
             return;
         }
-        self.words_back(&d, &o.of, &o.why);
+        if o.pressed {
+            self.press_back(&d, &o.of.words, &o.why);
+        } else {
+            self.words_back(&d, &o.of, &o.why);
+        }
         self.change(|b, _| b.said(&o));
+    }
+
+    /// The user's answer to `card` (`sent`, as it waited in the queue) isn't sent: its task was dropped.
+    pub fn dropped(&self, card: &str, sent: &str) {
+        self.change(|b, now| b.dropped(card, sent, now));
+    }
+
+    /// `words_back`, for a button they pressed.
+    fn press_back(&self, d: &Decision, label: &str, why: &str) {
+        eprintln!("[decisions] {}: the user's \"{label}\" didn't go in: {why}", d.id);
+        self.write_down(not_sent(d, &format!("your answer to \"{}\", \"{label}\": {why}", title(d))));
+        self.tell_anyway(d, format!("Your answer to \"{}\" didn't go in: {why}.\n\nYour answer: \"{label}\"", title(d)));
     }
 
     /// Nobody gets the words `n` that the user typed on `d` any more (`why`):
