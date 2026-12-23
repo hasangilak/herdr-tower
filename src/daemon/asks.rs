@@ -571,8 +571,8 @@ struct Inner {
     sets: Vec<QuestionSet>,
     /// Replies to text questions waiting for their session to stop working, by session.
     replies: HashMap<String, Reply>,
-    /// The user's of them that are taken out to be typed, by session, until
-    /// each is noted as going in (`going`).
+    /// The user's of them that are taken out, by session, until each is
+    /// noted as going in (`going`), or they heard that it can't.
     taken: HashMap<String, Reply>,
     /// The questions whose replies went in lately, and when.
     went_in: Vec<(String, u64)>,
@@ -1761,21 +1761,24 @@ impl Asks {
             } else {
                 r.stale(now_ms, turn, status, since)
             };
+            if why.is_none() && (!status.ready() || r.unsure(now_ms, since)) {
+                return None;
+            }
+            let r = i.replies.remove(address)?;
+            if !r.own {
+                i.taken.insert(address.to_string(), r.clone());
+            }
             match why {
-                Some(why) => (None, i.replies.remove(address).map(|r| (r, why))),
-                None if status.ready() && !r.unsure(now_ms, since) => {
-                    let r = i.replies.remove(address);
-                    if let Some(r) = r.as_ref().filter(|r| !r.own) {
-                        i.taken.insert(address.to_string(), r.clone());
-                    }
-                    (r, None)
-                }
-                None => return None,
+                Some(why) => (None, Some((r, why))),
+                None => (Some(r), None),
             }
         };
         self.save();
         if let Some((r, why)) = dropped {
             self.not_in(address, &r, why);
+            // (Until now it was in the file: a tower that stops before they heard of it says it at its start.)
+            self.inner.lock().unwrap_or_else(|e| e.into_inner()).taken.remove(address);
+            self.save();
         }
         taken
     }

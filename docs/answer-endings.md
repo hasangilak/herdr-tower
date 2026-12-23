@@ -37,7 +37,7 @@ history; "note" is said to the user (`tower history` keeps it too).
 | | How it ends | Who hears | Test |
 |---|---|---|---|
 | C1 | Taken back | The card says so | `another_answer_that_waits_can_be_undone` |
-| C2 | Too old, or its session went on without it, ended or is another | The words come back in a note; a tower's own goes back to the tower | `a_reply_that_cant_go_in_comes_back_to_whose_it_was` |
+| C2 | Too old, or its session went on without it, ended or is another | The words come back in a note, and the answer is in the file until then: a tower that stops in between says it at its start. A tower's own goes back to the tower | `a_reply_that_cant_go_in_comes_back_to_whose_it_was`, `a_waiting_answer_is_in_the_file_until_they_heard_that_it_is_lost` |
 | C3 | The user typed the same in the terminal, or what a reader says answers it too | Record only, on purpose: the session has an answer of theirs | questions.md |
 | C4 | An answer to the session's next question takes its place | The words come back in a note; a tower's own: that tower | `an_answer_that_loses_its_place_comes_back_in_words`, `a_towers_own_answer_that_loses_its_place_is_its_own_to_hear` |
 | C5 | The tower starts again | It waits on; when its session is gone, the words come back in a note | `a_restart_picks_the_cards_up_where_they_were` |
@@ -83,7 +83,7 @@ at each moment, and what a stop of the tower right there does:
 | Two answers of the user's are being carried out at once (one read first and one pressed, a double click) | As the row above, until the last of them is known | One of them is in: that has the place. Neither is, whichever is refused first: the user has it all back | As refused |
 | Another answer of the user's is in, given on the card or on its question's own page (the phone's question screen) | Nobody, on purpose: they answered it otherwise | Nothing is said | Nothing is said |
 | That other answer isn't in after all, and its card comes back (B4, E3) | The card. What was still being read is said at once. Taken back by themselves (Undo), nothing is said, and the card has all of it | The user has them back | The card has them still |
-| That other answer isn't in after all, and no card comes back (B5, B6, C2, C4, D2, E4) | The user: a note of their own beside that answer's | It is over | The other answer is looked for again at the start (D2), and both are said then. Stopped between the two notes, or after both and before the questions file has it: said at the start, that other answer's twice at worst |
+| That other answer isn't in after all, and no card comes back (B5, B6, C2, C4, D2, E4) | The user: a note of their own beside that answer's | It is over | The other answer is looked for again at the start (D2), and both are said then. One that waited (C2) is in the file until both are said. Stopped between the two notes, or before the file has them: the other answer's is said at the start, twice at worst; what was typed before, once |
 | The very same words are typed once more (in any letters, with every file the first came with) | The newer ones are those words: the first are the card's no more, whoever still reads them. Not once a tower has the question, or they are being carried out | Once, as the newer ones stand | Once, as the newer ones stand |
 
 | | How it ends | Who hears | Test |

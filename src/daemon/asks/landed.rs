@@ -1251,6 +1251,36 @@ mod tests {
         }
     }
 
+    /// An answer that waited and can't go in any more is in the file until they heard so: a tower
+    /// that stops in between says it at its start, with what it took the place of.
+    #[test]
+    fn a_waiting_answer_is_in_the_file_until_they_heard_that_it_is_lost() {
+        let mut s = shed(&says(&[Some(false)]));
+        let file = std::env::temp_dir().join(format!("tower-lost-waiting-{}.json", std::process::id()));
+        s.a.store = Some(Arc::new((file.clone(), Mutex::new(()))));
+        let (q, card) = s.asked("tw-land182");
+        let kept: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (k, f) = (kept.clone(), file.clone());
+        s.d.on_back(move |_, _| k.lock().unwrap().push(std::fs::read_to_string(&f).unwrap()));
+        s.d.change(|b, now| {
+            let at = b.read_words(&card, OLDER, &[], now).unwrap();
+            b.words_read(&card, at, true).unwrap();
+            b.not_in(&card, at, "its dialog can't be read right now", now);
+        });
+        let at_work = json!({ "terminal_id": "x", "state": "live", "status": { "state": "working" }, "turn": 4, "created_ms": 1 });
+        crate::daemon::askback::instead(&s.d, &card, &json!({ "other": NO, "by": "mac" }), true, || s.answer_in(&q, NO, at_work).map_err(|e| crate::daemon::decisions::Refused::Changed(format!("{e:#}")))).unwrap();
+        s.d.change(|b, now| b.answered(&card, NO, now));
+        s.a.seen("tw-land182", &json!({ "turn": 4, "created_ms": 1 }), &SessionStatus::Gone);
+        assert_eq!((s.told(), kept.lock().unwrap().len()), (1, 1));
+        let waits = |text: &str| serde_json::from_str::<Saved>(text).unwrap().replies.len();
+        assert_eq!((waits(&kept.lock().unwrap()[0]), waits(&std::fs::read_to_string(&file).unwrap())), (1, 0));
+        // Stopped right there: said at the start.
+        let next = shed(&says(&[Some(false)]));
+        next.a.restore_from(serde_json::from_str(&kept.lock().unwrap()[0]).unwrap(), &mut |_: &str| Terminal::Gone, &|_| false, crate::history::now_ms());
+        assert!(matches!(&next.user.lock().unwrap()[..], [one] if one.contains(&format!("You wrote: \"{NO}\""))), "{:?}", next.user.lock().unwrap());
+        let _ = std::fs::remove_file(file);
+    }
+
     /// The same when the tower stopped while that answer was looked for, and its session is gone at
     /// the next start. The start after that says nothing any more.
     #[test]
