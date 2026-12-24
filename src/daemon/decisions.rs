@@ -1505,6 +1505,12 @@ impl Decisions {
         self.offer_own(&key, card, "restart", "a session's Claude Code update didn't go as it should", |b, c, now| b.restarted_wrong(conversation, c, now))
     }
 
+    /// The card for the towers and planners that don't start (`super::brains`;
+    /// None: they all run, and an open one stops).
+    pub fn offer_brains(&self, card: Option<crate::failover::Card>) -> Option<(String, bool)> {
+        self.offer_own(decisions::BRAINS_KEY, card, "brains", "a tower doesn't start", |b, c, now| b.brains_down(c, now))
+    }
+
     /// "Always do this?" (`crate::standing`) for a kind of question: its
     /// card's id. Shown in the queue; nothing is said about it.
     pub fn offer_always(&self, kind: &str, card: crate::failover::Card) -> Option<String> {

@@ -100,6 +100,9 @@ pub const UNREAD_WHY: &str = "unread";
 /// (`crate::restart`): a card per conversation (`restart:<id>`), and its `why`.
 pub const RESTART_KEY: &str = "restart:";
 pub const RESTART_WHY: &str = "restart";
+/// The towers and planners that don't start (`crate::brains::down_card`): one card, and its `why`.
+pub const BRAINS_KEY: &str = "brains";
+pub const BRAINS_WHY: &str = "brains";
 /// "Always do this?" (`crate::standing`): a card per kind of question
 /// (`always:<kind>`), and its `why`.
 pub const ALWAYS_KEY: &str = "always:";
@@ -1108,7 +1111,7 @@ impl Decision {
 /// The tower's own cards, by their `why`: an answer there is something the
 /// tower does itself (or the user), and no session is sent words.
 fn towers_own(why: &str) -> bool {
-    [REOPEN_WHY, ACCOUNTS_WHY, PLAN_WHY, HERDR_WHY, DISK_WHY, UNREAD_WHY, RESTART_WHY, ALWAYS_WHY, CLAUDE_CODE_WHY].contains(&why)
+    [REOPEN_WHY, ACCOUNTS_WHY, PLAN_WHY, HERDR_WHY, DISK_WHY, UNREAD_WHY, RESTART_WHY, BRAINS_WHY, ALWAYS_WHY, CLAUDE_CODE_WHY].contains(&why)
 }
 
 /// What the session of a failed task hears when it is to try again (`text`:
@@ -3420,6 +3423,11 @@ impl Book {
         self.own_card(&format!("{RESTART_KEY}{conversation}"), RESTART_WHY, card, now)
     }
 
+    /// The card for the towers and planners that don't start (None: they all run).
+    pub fn brains_down(&mut self, card: Option<crate::failover::Card>, now: u64) -> Option<Raised> {
+        self.own_card(BRAINS_KEY, BRAINS_WHY, card, now)
+    }
+
     /// "Always do this?" for the kind of question `kind`.
     pub fn always(&mut self, kind: &str, card: crate::failover::Card, now: u64) -> Option<Raised> {
         self.own_card(&format!("{ALWAYS_KEY}{kind}"), ALWAYS_WHY, Some(card), now)
@@ -4286,8 +4294,8 @@ pub fn act(d: &Decision, body: &Value, submit: bool) -> Result<Act> {
             };
             Ok(Act::ClaudeCode { version, look, label })
         }
-        // Herdr not answering, a disk almost full, a session not as it was after its update: the user sees to it; nothing is sent, nothing done.
-        Kind::Choice if d.why == HERDR_WHY || d.why == DISK_WHY || d.why == RESTART_WHY => {
+        // Herdr not answering, a disk almost full, a session not as it was after its update, a tower that doesn't start: the user sees to it; nothing is sent, nothing done.
+        Kind::Choice if d.why == HERDR_WHY || d.why == DISK_WHY || d.why == RESTART_WHY || d.why == BRAINS_WHY => {
             let label = match (choice, other) {
                 (Some(n), _) => option(n)?.label.trim().to_string(),
                 (None, Some(text)) => text.to_string(),
