@@ -2144,7 +2144,16 @@ fn outside(name: &str) -> bool {
         "PAGER", "BROWSER", "LANG", "TERM", "TTY", "UID", "EUID", "GID", "EGID", "PPID", "SHLVL", "IFS", "HISTFILE", "MAIL", "MAILPATH", "mailpath", "RANDOM", "SECONDS", "LINENO", "REPLY", "reply", "MATCH", "match", "OPTARG", "OPTIND", "OPTERR",
         "COLUMNS", "LINES", "ZSH", "ZDOTDIR", "BASH", "GOPATH", "GOROOT", "CI", "status", "pipestatus", "argv", "dirstack", "DIRSTACK", "_",
     ];
-    NAMES.contains(&name) || name.ends_with("_HOME") || ["ZSH_", "BASH_", "XDG_", "HOMEBREW_", "NVM_", "CLAUDE_", "SSH_", "npm_"].iter().any(|p| name.starts_with(p)) || std::env::var_os(name).is_some()
+    NAMES.contains(&name) || name.ends_with("_HOME") || ["ZSH_", "BASH_", "XDG_", "HOMEBREW_", "NVM_", "CLAUDE_", "SSH_", "npm_"].iter().any(|p| name.starts_with(p)) || set_here(name)
+}
+
+/// The tower's own environment has `name`, so the session's may have it too.
+fn set_here(name: &str) -> bool {
+    #[cfg(test)]
+    if let Some(names) = tests::ENV.with_borrow(|e| e.clone()) {
+        return names.contains(&name);
+    }
+    std::env::var_os(name).is_some()
 }
 
 /// The names from outside that `text` may give another value, in whatever way
@@ -2419,6 +2428,12 @@ fn shown(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// The names set in the tower's environment, for a test: none, unless it says so. What the shell or the script that
+        /// started the tests has set is no part of them. None: that real one is asked, as the program does.
+        pub static ENV: std::cell::RefCell<Option<Vec<&'static str>>> = const { std::cell::RefCell::new(Some(vec![])) };
+    }
 
     /// Which removals of a command stay in what is its session's own, and what is left of it.
     #[test]
@@ -2918,6 +2933,25 @@ mod tests {
         ] {
             m.clear(&own(c));
         }
+    }
+
+    /// A name that is set where the tower runs may be set for the session too: then a value the command gives it isn't sure.
+    #[test]
+    fn a_name_set_where_the_tower_runs_is_one_from_outside() {
+        let m = Mac::new("own-environment");
+        let (s, t) = ("mkdir -p /tmp/q-out; S=/tmp/q-out; rm -r $S/src", "mkdir -p /tmp/q-out; T=/tmp/q-out; rm -r $T/src");
+        m.clear(s);
+        ENV.set(Some(vec!["S"]));
+        m.doubted(s);
+        m.clear(t);
+        // The program asks the environment it has. (`cargo test` always sets a few names of its own.)
+        ENV.set(None);
+        for name in std::env::vars_os().filter_map(|(name, _)| name.into_string().ok()) {
+            assert!(outside(&name), "{name}");
+        }
+        assert!(!outside("A_NAME_NOBODY_SETS"));
+        // (With one thread for all tests, the next one is run in it.)
+        ENV.set(Some(vec![]));
     }
 
     /// Another shell has only the names it is handed: one the command gives a
