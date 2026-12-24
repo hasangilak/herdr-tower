@@ -2022,10 +2022,15 @@ impl Prs {
         }
         let folder = self.path.parent().and_then(Path::parent).unwrap_or(Path::new("."));
         let to = crate::kept::aside(&self.path, folder)?;
-        // (Before any is taken in: what the user stopped was in that file.)
-        self.anew_ms.store(crate::history::now_ms(), Ordering::SeqCst);
+        // (Before any is taken in: what the user stopped was in that file. With no room to write that down, nothing is
+        // changed: a new start would take each PR for one that nobody stopped.)
+        let was = self.anew_ms.swap(crate::history::now_ms(), Ordering::SeqCst);
+        if let Err(e) = self.write(&BTreeMap::new()) {
+            self.anew_ms.store(was, Ordering::SeqCst);
+            std::fs::rename(&to, &self.path)?;
+            return Err(e);
+        }
         self.read_again();
-        self.save(&self.lock());
         Ok(Some(to))
     }
 
@@ -4537,6 +4542,11 @@ remote:   https://github.com/acme/shop/pull/new/feat/titles", "2026-12-11T10:55:
         mend(&path_in(&ui), &good);
         assert_eq!(prs.go_on_without().unwrap(), None);
         assert!(prs.get("o/app#1").unwrap().stopped_ms.is_some() && std::fs::read(path_in(&ui)).unwrap() == good);
+        // No room to write that they went on without it: nothing is changed, and a new start knows as little.
+        let (prs, ui, _, bad) = unread_store("without-room", "cut off");
+        assert!(crate::save::tests::with_room(0, || prs.go_on_without()).is_err() && prs.unread().is_some());
+        assert_eq!((std::fs::read(path_in(&ui)).unwrap(), std::fs::read_dir(ui.parent().unwrap()).unwrap().filter(|f| f.as_ref().unwrap().file_name().to_string_lossy().contains(".bad-")).count()), (bad, 0));
+        assert!(prs.go_on_without().unwrap().is_some() && prs.unread().is_none());
         // It can't be put aside: nothing is begun.
         let (prs, ui, _, bad) = unread_store("without-stuck", "cut off");
         use std::os::unix::fs::PermissionsExt;

@@ -53,19 +53,35 @@ pub fn bytes<T: Serialize>(what: &T) -> std::io::Result<Vec<u8>> {
 /// "prs.bad-1798000000000.json". Where it is now. It can't be read, so it is
 /// moved, not copied; when it can't be moved, it stays.
 pub fn aside(path: &Path, folder: &Path) -> std::io::Result<PathBuf> {
+    let to = free_name(path, folder);
+    std::fs::rename(path, &to)?;
+    Ok(to)
+}
+
+/// `aside`, and it stays where it is too until another one is moved into its place (never written into it: that would be
+/// in both). With no room for that one, the next start finds it as this one did, and not "no file: nothing was kept yet".
+fn aside_until_written(path: &Path, folder: &Path) -> std::io::Result<PathBuf> {
+    let to = free_name(path, folder);
+    match std::fs::hard_link(path, &to) {
+        Ok(()) => Ok(to),
+        // (A folder in its place, or a disk without such names.)
+        Err(_) => aside(path, folder),
+    }
+}
+
+/// A name for the file at `path` in `folder` that nothing has yet.
+fn free_name(path: &Path, folder: &Path) -> PathBuf {
     let part = |p: Option<&std::ffi::OsStr>| p.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let (stem, ext) = (part(path.file_stem()), part(path.extension()));
     let mut at = crate::history::now_ms();
-    let to = loop {
+    loop {
         let to = folder.join(format!("{stem}.bad-{at}.{ext}"));
         // (A name that is taken holds something: never moved onto.)
         if std::fs::symlink_metadata(&to).is_err() {
             break to;
         }
         at += 1;
-    };
-    std::fs::rename(path, &to)?;
-    Ok(to)
+    }
 }
 
 /// What the user is still to hear of files put aside at this start (`or_aside`).
@@ -78,7 +94,7 @@ static ASIDE: Mutex<Vec<String>> = Mutex::new(vec![]);
 /// Whether it was so.
 pub fn or_aside<T: DeserializeOwned + Default>(path: &Path, held: &str) -> bool {
     let Err(why) = read_patiently::<T>(path) else { return false };
-    let kept = match aside(path, path.parent().unwrap_or(Path::new("."))) {
+    let kept = match aside_until_written(path, path.parent().unwrap_or(Path::new("."))) {
         Ok(to) => format!("Nothing of it is deleted: it is kept as {}.", to.display()),
         Err(e) => format!("It couldn't be put aside either ({}): {}.", said(&e), path.display()),
     };
@@ -168,8 +184,9 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// A file that is read once, at the start: whatever is wrong with it, it is whole beside its place, nothing is
-    /// left there to be written over, and the user hears of it. One that reads, or isn't there, is left alone.
+    /// A file that is read once, at the start: whatever is wrong with it, it is whole beside its place, also once another
+    /// is written there, and the user hears of it. Until that is written it is found again, never "none was kept yet".
+    /// One that reads, or isn't there, is left alone.
     #[test]
     fn a_file_that_is_read_at_the_start_only_is_put_aside_and_told() {
         for how in WAYS {
@@ -181,9 +198,11 @@ pub(crate) mod tests {
             assert!(p.exists() && std::fs::read_dir(&d).unwrap().count() == 1, "{how}");
             let was = spoil(&p, how);
             or_aside::<Book>(&p, "the words");
-            assert!(!p.exists(), "{how}");
-            let kept = std::fs::read_dir(&d).unwrap().next().unwrap().unwrap().path();
-            assert_eq!(held(&kept), was, "{how}");
+            assert!(read::<Book>(&p).is_err(), "{how}: still there");
+            std::fs::write(d.join("new"), r#"{"words": ["go"]}"#).unwrap();
+            std::fs::rename(d.join("new"), &p).unwrap();
+            let kept = std::fs::read_dir(&d).unwrap().map(|f| f.unwrap().path()).find(|f| *f != p).unwrap();
+            assert_eq!((held(&kept), read::<Book>(&p)), (was, Ok(Book { words: vec!["go".into()] })), "{how}");
             let told: Vec<String> = ASIDE.lock().unwrap().iter().filter(|l| l.contains(&*d.to_string_lossy())).cloned().collect();
             assert_eq!(told.len(), 1, "{how}: {told:?}");
             assert!(told[0].starts_with("The tower couldn't read the words as it started (") && told[0].ends_with(&format!("it is kept as {}.", kept.display())), "{told:?}");

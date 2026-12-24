@@ -2799,8 +2799,16 @@ pub(super) mod tests {
                 Some(t) => std::fs::write(&other, t).unwrap(),
                 None => {}
             }
-            for _ in 0..2 {
-                assert_eq!(Decisions::or_aside(shared(), other.clone()).holds_lost(), text.is_some(), "{what}");
+            // (With no room to write another in its place, too.)
+            let beside = other.with_extension(format!("json.{}.tmp", std::process::id()));
+            for full in [what != "not text", false, false] {
+                if full {
+                    std::fs::create_dir(&beside).unwrap();
+                }
+                assert_eq!(Decisions::or_aside(shared(), other.clone()).holds_lost(), text.is_some(), "{what}, full {full}");
+                if full {
+                    std::fs::remove_dir(&beside).unwrap();
+                }
             }
             if what == "cut off" {
                 // Something else is written before the PRs are marked, and it stops there.
