@@ -494,7 +494,7 @@ fn last_prompt(path: &str) -> Option<(String, Option<String>)> {
     let mut last = None;
     for line in data.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-        if v["type"] != "user" || v["isMeta"] == true || crate::questions::own_command(&v) {
+        if v["type"] != "user" || v["isMeta"] == true || v["isCompactSummary"] == true || crate::questions::own_command(&v) {
             continue;
         }
         let c = &v["message"]["content"];
@@ -571,6 +571,11 @@ mod tests {
         // `/goal …` is written the same way, and is one.
         std::fs::write(&f, [rows, crate::questions::tests::rows_of_a_goal()].concat().join("\n")).unwrap();
         assert!(last_prompt(&path).is_some_and(|p| p.0.contains("all tests pass")));
+        // Its summary of what was said so far is none: the prompt is the one before it, by its line.
+        let asked = json!({"type": "user", "uuid": "u1", "message": {"content": "[voice] is it done?"}});
+        let sums_up = json!({"type": "user", "uuid": "u2", "isCompactSummary": true, "message": {"content": "This session is being continued.\n[watch] t5 is done"}});
+        std::fs::write(&f, format!("{asked}\n{sums_up}")).unwrap();
+        assert_eq!(last_prompt(&path), Some(("[voice] is it done?".into(), Some("u1".into()))));
         let _ = std::fs::remove_file(&f);
     }
 

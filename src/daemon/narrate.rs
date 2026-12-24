@@ -192,7 +192,8 @@ impl Narrator {
     /// One line of the transcript of trail `i`: a prompt begins that brain's
     /// turn, and what it writes is spoken as that turn allows.
     fn line(&self, inner: &mut Inner, i: usize, v: &Value) {
-        if v["isSidechain"] == true || v["isMeta"] == true {
+        // (Its own summary of what was said so far begins no turn: the one it is on goes on.)
+        if v["isSidechain"] == true || v["isMeta"] == true || v["isCompactSummary"] == true {
             return;
         }
         let who = inner.trails[i].brain.clone();
@@ -390,6 +391,13 @@ mod tests {
         assert!(!turn().took, "nobody handed that on as theirs");
         n.line(&mut inner, 0, &waited(serde_json::json!([{ "type": "text", "text": "[voice] drop it" }])));
         assert!(turn().took);
+        // It sums up what was said so far, and goes on: the turn is the one it was, whatever stands in that.
+        let sums_up = |text: &str| serde_json::json!({ "type": "user", "isCompactSummary": true, "message": { "content": text } });
+        n.line(&mut inner, 0, &sums_up("This session is being continued.\n[watch] t3 (api) is now done."));
+        assert!(turn().took && turn().note);
+        n.line(&mut inner, 0, &user("[watch] t3 (api) is now done."));
+        n.line(&mut inner, 0, &sums_up("This session is being continued.\n[voice] yes, the second one [phone]"));
+        assert!(!turn().took && turn().note && turn().user == Some(false));
         crate::brain::forget_turn("tower-midturn");
     }
 
