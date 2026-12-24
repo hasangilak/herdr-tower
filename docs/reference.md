@@ -669,8 +669,12 @@ tower "…"`).
   shell in it, under the name it had. That is no tower: nothing is typed
   there, and `tower status` says `absent`. The voice starts the program
   again in that same terminal, the main tower first, then the spaces' own
-  and the planners that have something to do (a planner goes on with its
-  conversation). It starts none twice, and none over what you run in that
+  and the planners that have something to do, wait for your word or have
+  something in their queue, your answers for instance. A planner goes on
+  with its own conversation, the whole of it (not a summary); if Claude
+  Code doesn't have that any more, a new one starts there with the plan as
+  it stands, and the main tower hears so. What waits in its queue goes in
+  either way. It starts none twice, and none over what you run in that
   shell, a stopped program (ctrl+z) included. Notes, reports and your own
   words meant for it meanwhile are kept, and go in once it runs, in their
   order, once; your words say when you said them, and can be taken back
