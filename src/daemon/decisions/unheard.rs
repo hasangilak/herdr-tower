@@ -48,9 +48,10 @@ pub(super) struct Unheard {
     written: Arc<Mutex<Vec<crate::history::Entry>>>,
 }
 
-/// The user's words, with the files that came with them.
+/// The user's words, with the files that came with them. (Behind them, as `history::compose` has it: at the beginning
+/// of a line it would go into the tower as no mark, `brain::one_mark`.)
 fn whole(n: &Nobodys) -> String {
-    let files = if n.files.is_empty() { String::new() } else { format!("\n[attached: {}]", n.files.join(" | ")) };
+    let files = if n.files.is_empty() { String::new() } else { format!(" [attached: {}]", n.files.join(" | ")) };
     format!("\"{}\"{files}", n.words.trim())
 }
 
@@ -216,5 +217,14 @@ mod tests {
         let e = entry(&d, &Nobodys { words: words.clone(), ..Default::default() }, crate::decisions::OVER);
         assert_eq!((e.kind.as_str(), e.status.as_deref(), e.id.as_deref(), e.space.as_deref(), e.source, e.why, e.record), ("queue", Some("not-sent"), Some("d1"), Some("Shop"), None, None, true));
         assert_eq!(e.text, format!("Not sent: what you wrote on \"Shall I put it online?\" didn't go in: the card was over by then. You wrote: \"{words}\""));
+    }
+
+    /// The files' mark reaches the tower as it is, also behind words of several lines.
+    #[test]
+    fn the_files_go_with_the_words() {
+        let n = Nobodys { words: "Look at this:\nthe pier".into(), files: vec!["/w/a.png".into(), "/w/b.png".into()], ..Default::default() };
+        assert_eq!(whole(&n), "\"Look at this:\nthe pier\" [attached: /w/a.png | /w/b.png]");
+        let note = format!("[card] What the user wrote didn't go in: {}", whole(&n));
+        assert_eq!(crate::brain::one_mark(&note), note);
     }
 }

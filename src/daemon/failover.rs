@@ -1137,7 +1137,7 @@ impl Hands for Real {
             }
             thread::sleep(Duration::from_millis(500));
         }
-        crate::brain::note_to(&to, text, false)
+        crate::brain::again(&to, text)
     }
 
     fn tell(&self, entry: crate::history::Entry) {

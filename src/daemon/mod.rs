@@ -1402,6 +1402,10 @@ impl Daemon {
                 return Response { ok: true, error: None, state: None };
             }
             Request::Limited { hit } => {
+                // Whose words it was on: they are typed in again once it can go on.
+                if let Some(tower) = &hit.tower {
+                    brain::handed::stopped_on(tower, &hit.prompt);
+                }
                 let v = self.failover.limited(hit);
                 return Response { ok: true, error: None, state: Some(v) };
             }
@@ -1672,6 +1676,8 @@ impl Daemon {
                         self.sendq.add_from(session, &text, after, from)
                     }
                     crate::peers::Route::Instruction { text } => {
+                        // In a brain's terminal no line of it stands as the user's, or as the tower's own.
+                        let text = &if receiver.as_ref().is_some_and(|t| brain::brain_of(t).is_some()) { brain::unmarked(text) } else { text.clone() };
                         let added = self.sendq.add_by(session, text, after, caller.as_ref().and_then(brain::brain_of));
                         // A brain passing something on after the user spoke to it: maybe their answer to the session's question.
                         if let (Ok((_, address, _)), Some(brain)) = (&added, caller.as_ref().and_then(brain::brain_of)) {

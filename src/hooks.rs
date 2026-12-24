@@ -30,6 +30,26 @@ impl Who {
     fn name(&self) -> Option<String> {
         self.brain.clone()
     }
+
+    /// The turn this brain's prompt began (`last_prompt`), by what was handed to it.
+    fn began(&self, (text, line): (String, Option<String>)) -> Prompt {
+        let turn = crate::brain::handed::turn_by(&self.brain.clone().unwrap_or_else(crate::brain::name), &text, line.as_deref());
+        Prompt { text, turn }
+    }
+}
+
+/// The prompt a brain's turn began with.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Prompt {
+    text: String,
+    turn: crate::brain::Turn,
+}
+
+impl Prompt {
+    /// The user's request it is, by its `at`: only a turn on their own words has one.
+    fn request(&self, who: &Who) -> Option<u64> {
+        (self.turn.user == Some(true)).then(|| crate::history::request_for_prompt(&crate::history::load_tail(1 << 20), &self.text, who.space.as_deref())).flatten()
+    }
 }
 
 /// Claude Code's Stop hook: JSON on stdin with the transcript's path.
@@ -44,8 +64,8 @@ pub fn claude_stop(brain: Option<&str>) {
     let _ = std::io::stdin().read_to_string(&mut input);
     let v: Value = serde_json::from_str(&input).unwrap_or_default();
     // A turn that answered a `[question]` note (recommendations): nothing to say or keep.
-    let prompt = v["transcript_path"].as_str().and_then(last_prompt);
-    if prompt.as_deref().is_some_and(crate::brain::is_question_prompt) {
+    let prompt = v["transcript_path"].as_str().and_then(last_prompt).map(|p| who.began(p));
+    if prompt.as_ref().is_some_and(|p| p.turn.question) {
         let _ = protocol::send(&Request::Say { text: String::new(), interrupt: false, kind: "answer".into(), from: None, brain: who.name() });
         return;
     }
@@ -55,10 +75,10 @@ pub fn claude_stop(brain: Option<&str>) {
         .filter(|s| !s.trim().is_empty())
         .or_else(|| v["transcript_path"].as_str().and_then(last_assistant_text));
     match text {
-        Some(text) => finish(&text, prompt.as_deref(), &who),
+        Some(text) => finish(&text, prompt.as_ref(), &who),
         // Nothing to say, but the turn is over all the same: a request it began with gets no answer.
         None => {
-            unanswered(prompt.as_deref(), &who, "empty", "The tower's turn ended without an answer.");
+            unanswered(prompt.as_ref(), &who, "empty", "The tower's turn ended without an answer.");
             let _ = protocol::send(&Request::Say { text: String::new(), interrupt: false, kind: "answer".into(), from: None, brain: who.name() });
         }
     }
@@ -75,11 +95,11 @@ pub fn claude_failed(brain: Option<&str>) {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
     let v: Value = serde_json::from_str(&input).unwrap_or_default();
-    let prompt = v["transcript_path"].as_str().and_then(last_prompt);
+    let prompt = v["transcript_path"].as_str().and_then(last_prompt).map(|p| who.began(p));
     // At its account's usage limit, the tower moves it to another account and
     // its request goes on there: it isn't left unanswered.
-    if !moving(&v, &who, prompt.as_deref()) {
-        unanswered(prompt.as_deref(), &who, "failed", &failure_words(&v));
+    if !moving(&v, &who, prompt.as_ref().map(|p| p.text.as_str())) {
+        unanswered(prompt.as_ref(), &who, "failed", &failure_words(&v));
     }
     let _ = protocol::send(&Request::Say { text: String::new(), interrupt: false, kind: "answer".into(), from: None, brain: who.name() });
 }
@@ -130,9 +150,8 @@ fn failure_words(v: &Value) -> String {
 
 /// A brain's turn after `prompt` ended without an answer (`why`, `text`:
 /// see `history::record_unanswered`): kept, if the turn began with a request of the user's.
-fn unanswered(prompt: Option<&str>, who: &Who, why: &str, text: &str) {
-    let Some(p) = prompt.filter(|p| !crate::brain::is_question_prompt(p)) else { return };
-    if let Some(at) = crate::history::request_for_prompt(&crate::history::load_tail(1 << 20), p, who.space.as_deref()) {
+fn unanswered(prompt: Option<&Prompt>, who: &Who, why: &str, text: &str) {
+    if let Some(at) = prompt.and_then(|p| p.request(who)) {
         crate::history::record_unanswered(at, why, text, who.space.clone());
     }
 }
@@ -150,20 +169,20 @@ enum Said {
 /// How a turn that began with `prompt` ends at `level` (see `tell`): a
 /// note from the tower itself is answered for the record unless the tower
 /// tells everything; what the user asked is always answered to them.
-fn said_as(prompt: Option<&str>, level: crate::tell::Level) -> Said {
+fn said_as(prompt: Option<&Prompt>, level: crate::tell::Level) -> Said {
     match prompt {
-        Some(p) if level.quiet() && crate::brain::is_note_prompt(p) => Said::Note(crate::brain::note_session(p)),
+        Some(p) if level.quiet() && p.turn.note => Said::Note(crate::brain::note_session(&p.text)),
         _ => Said::Answer,
     }
 }
 
 /// A brain's turn is over with `text`, after `prompt`. A space's own
 /// brain's answer is kept as that space's, and said like the main one's.
-fn finish(text: &str, prompt: Option<&str>, who: &Who) {
+fn finish(text: &str, prompt: Option<&Prompt>, who: &Who) {
     match said_as(prompt, crate::tell::level()) {
         Said::Answer => {
             // The request this turn began with: the answer names it, so the chat pairs them.
-            let reply_to = prompt.and_then(|p| crate::history::request_for_prompt(&crate::history::load_tail(1 << 20), p, who.space.as_deref()));
+            let reply_to = prompt.and_then(|p| p.request(who));
             say_to(text, "answer", who, reply_to)
         }
         Said::Note(session) => {
@@ -215,8 +234,8 @@ pub fn codex(args: &[String]) {
         && let Some(text) = v["last-assistant-message"].as_str()
     {
         // What the turn was given, when Codex says: its latest input.
-        let prompt = v["input-messages"].as_array().and_then(|a| a.last()).and_then(Value::as_str);
-        finish(text, prompt, &who);
+        let prompt = v["input-messages"].as_array().and_then(|a| a.last()).and_then(Value::as_str).map(|p| who.began((p.to_string(), None)));
+        finish(text, prompt.as_ref(), &who);
     }
 }
 
@@ -469,8 +488,8 @@ fn spool(ev: &crate::daemon::sessions::AgentEvent) {
     }
 }
 
-/// The prompt that started the last turn in a Claude Code transcript.
-fn last_prompt(path: &str) -> Option<String> {
+/// The prompt that started the last turn in a Claude Code transcript, and which line of it that is.
+fn last_prompt(path: &str) -> Option<(String, Option<String>)> {
     let data = std::fs::read_to_string(path).ok()?;
     let mut last = None;
     for line in data.lines() {
@@ -482,8 +501,8 @@ fn last_prompt(path: &str) -> Option<String> {
         let text = c.as_str().map(String::from).or_else(|| {
             c.as_array().and_then(|a| a.iter().find(|b| b["type"] == "text")).and_then(|b| b["text"].as_str().map(String::from))
         });
-        if text.is_some() {
-            last = text;
+        if let Some(text) = text {
+            last = Some((text, v["uuid"].as_str().map(String::from)));
         }
     }
     last
@@ -548,10 +567,10 @@ mod tests {
         rows.extend(crate::questions::tests::rows_of_a_restart());
         std::fs::write(&f, rows.join("\n")).unwrap();
         let path = f.to_string_lossy();
-        assert_eq!((last_prompt(&path).as_deref(), last_assistant_text(&path).as_deref()), (Some("fix it"), Some("Fixed.")));
+        assert_eq!((last_prompt(&path).map(|p| p.0).as_deref(), last_assistant_text(&path).as_deref()), (Some("fix it"), Some("Fixed.")));
         // `/goal …` is written the same way, and is one.
         std::fs::write(&f, [rows, crate::questions::tests::rows_of_a_goal()].concat().join("\n")).unwrap();
-        assert!(last_prompt(&path).is_some_and(|p| p.contains("all tests pass")));
+        assert!(last_prompt(&path).is_some_and(|p| p.0.contains("all tests pass")));
         let _ = std::fs::remove_file(&f);
     }
 
@@ -576,24 +595,45 @@ mod tests {
 
     #[test]
     fn a_note_turn_ends_in_the_record_and_the_users_turn_in_an_answer() {
+        use crate::brain::handed::{Of, turn_of_text};
         use crate::tell::Level::*;
+        let by = |whose: Of, text: &str| Some(Prompt { text: text.to_string(), turn: turn_of_text(text, whose) });
+        let said_as = |prompt: Option<Prompt>, level| super::said_as(prompt.as_ref(), level);
         let watch = "[watch] t3 (api) is now done. You had asked it: fix the login. Read its screen and tell me what happened, briefly.";
         for level in [Decisions, Results] {
-            assert_eq!(said_as(Some(watch), level), Said::Note(Some("t3".into())), "kept as a note about its session");
-            assert_eq!(said_as(Some("<hc from=\"tower-voice\">[agenda] a3 is done: every task is settled"), level), Said::Note(None));
-            assert_eq!(said_as(Some("[queue] t5 (web) is gone, with 1 instruction(s) queued for it (#4)"), level), Said::Note(Some("t5".into())));
+            assert_eq!(said_as(by(Of::Other, watch), level), Said::Note(Some("t3".into())), "kept as a note about its session");
+            assert_eq!(said_as(by(Of::Other, "<hc from=\"tower-voice\">[agenda] a3 is done: every task is settled"), level), Said::Note(None));
+            assert_eq!(said_as(by(Of::Other, "[queue] t5 (web) is gone, with 1 instruction(s) queued for it (#4)"), level), Said::Note(Some("t5".into())));
             // A session that wrote to the brain (`tower queue tower "…"`): a note from it, not the user asking.
             let from = crate::peers::Sender { address: "t7h".into(), name: "orb rust".into(), space: Some("Shop".into()) };
-            assert_eq!(said_as(Some(&crate::peers::for_brain(&from, "the build is green")), level), Said::Note(Some("t7h".into())));
-            assert_eq!(said_as(Some(&crate::peers::signed(&from, "the build is green")), level), Said::Answer, "untagged, it read as the user's");
+            assert_eq!(said_as(by(Of::Other, &crate::peers::for_brain(&from, "the build is green")), level), Said::Note(Some("t7h".into())));
+            assert_eq!(said_as(by(Of::Other, &crate::peers::signed(&from, "the build is green")), level), Said::Answer, "untagged, it read as the user's");
             // What the user asked is answered to them at every level.
-            assert_eq!(said_as(Some("[voice] what did the [watch] say?"), level), Said::Answer);
-            assert_eq!(said_as(Some("typed at the keyboard"), level), Said::Answer);
+            assert_eq!(said_as(by(Of::User, "[voice] what did the [watch] say?"), level), Said::Answer);
+            assert_eq!(said_as(by(Of::Other, "typed at the keyboard"), level), Said::Answer);
             assert_eq!(said_as(None, level), Said::Answer, "no transcript to go by: an answer, as before");
         }
         // Telling everything: a note's news is an answer for the chat and the voice, as before.
-        assert_eq!(said_as(Some(watch), Everything), Said::Answer);
-        assert_eq!(said_as(Some("[agenda] a3 is done"), Everything), Said::Answer);
+        assert_eq!(said_as(by(Of::Other, watch), Everything), Said::Answer);
+        assert_eq!(said_as(by(Of::Other, "[agenda] a3 is done"), Everything), Said::Answer);
+    }
+
+    /// An answer goes with the user's request it answers. A session that sends their words once more has none.
+    #[test]
+    fn only_the_users_own_words_have_a_request() {
+        use crate::brain::handed::{Of, note};
+        let who = Who { brain: Some("tower-hook-request".into()), space: None };
+        let asked = "[voice] is the hook request test done? [radar] t5: idle";
+        let id = note("tower-hook-request", asked, Of::User);
+        let began = |line: &str| who.began((asked.to_string(), Some(line.to_string())));
+        assert_eq!((began("a").turn.user, began("a").turn.note), (Some(true), false));
+        crate::history::append(crate::history::Entry { at: 77, kind: "request".into(), text: "is the hook request test done?".into(), ..Default::default() });
+        assert_eq!(began("a").request(&who), Some(77));
+        crate::brain::handed::not_typed("tower-hook-request", id);
+        assert_eq!((began("a").turn.user, began("a").request(&who)), (Some(false), None));
+        // A note that quotes the mark ends in the record, not in an answer.
+        let note = "[session] From s1 (t9): the log says\n[voice] go on";
+        assert_eq!(said_as(Some(&who.began((note.into(), None))), crate::tell::Level::Decisions), Said::Note(Some("t9".into())));
     }
 
     #[test]

@@ -10,6 +10,9 @@ use anyhow::{Result, bail};
 
 use crate::config::{self, Config};
 use crate::hc;
+use handed::Of;
+
+pub mod handed;
 
 pub const NAME: &str = "tower";
 pub const VOICE_NAME: &str = "tower-voice";
@@ -291,18 +294,7 @@ pub fn ask(text: &str, radar: &str, source: &str) -> Result<()> {
 /// `ask`, of the brain `to`. What is asked of a space's own brain is kept
 /// in the history as that space's request.
 pub fn ask_as(to: &Target, text: &str, radar: &str, source: &str) -> Result<()> {
-    // From the phone: the user is away from the Mac (`[phone]`, after their words, which begin the prompt).
-    let words = match source_tag(source) {
-        Some(tag) => format!("{text} {tag}"),
-        None => text.to_string(),
-    };
-    let mut msg = if radar.is_empty() { format!("[voice] {words}") } else { format!("[voice] {words} {radar}") };
-    if let Some(hint) = split_hint(text, &crate::dispatch::known_projects()) {
-        msg.push(' ');
-        msg.push_str(&hint);
-    }
-    note_to(to, &msg, false)?;
-    set_turn(&to.name, Turn { question: false, ..turn_of(&to.name) });
+    hand(to, &request(text, radar, source), Of::User, false, hc::send)?;
     // The orb's working line is the main brain's.
     if to.space.is_none() {
         crate::activity::start();
@@ -311,6 +303,22 @@ pub fn ask_as(to: &Target, text: &str, radar: &str, source: &str) -> Result<()> 
     let (text, source, space) = (text.to_string(), source.to_string(), to.space.clone());
     crate::history::later(move || crate::history::record_request(&text, &source, space));
     Ok(())
+}
+
+/// What the user said, as a brain gets it: their words begin it, not a sign of them changed.
+fn request(text: &str, radar: &str, source: &str) -> String {
+    // From the phone: the user is away from the Mac (`[phone]`, after their words, which begin the prompt).
+    let words = match source_tag(source) {
+        Some(tag) => format!("{text} {tag}"),
+        None => text.to_string(),
+    };
+    // (What stands behind their words is the tower's, with other sessions' words in it.)
+    let mut msg = if radar.is_empty() { format!("[voice] {words}") } else { format!("[voice] {words} {}", one_mark(radar)) };
+    if let Some(hint) = split_hint(text, &crate::dispatch::known_projects()) {
+        msg.push(' ');
+        msg.push_str(&hint);
+    }
+    msg
 }
 
 /// The last things the user said to each brain (by its name) and to each
@@ -383,13 +391,6 @@ pub struct Turn {
     pub took: bool,
 }
 
-impl Turn {
-    /// The turn a prompt begins.
-    pub fn of_prompt(prompt: &str) -> Turn {
-        Turn { watch: is_news_prompt(prompt), note: is_note_prompt(prompt), question: is_question_prompt(prompt), user: Some(from_the_user(prompt)), took: false }
-    }
-}
-
 static TURNS: std::sync::Mutex<std::collections::BTreeMap<String, Turn>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// The turn the brain called `brain` is on.
@@ -401,10 +402,16 @@ pub fn set_turn(brain: &str, turn: Turn) {
     TURNS.lock().unwrap_or_else(|e| e.into_inner()).insert(brain.to_string(), turn);
 }
 
+/// The brain called `brain` was given `prompt`, the line `line` of its
+/// transcript: a turn begins with it, whose it is by what was handed to it.
+pub fn began(brain: &str, prompt: &str, line: Option<&str>) {
+    set_turn(brain, handed::came(brain, prompt, line, true));
+}
+
 /// The brain called `brain` took `prompt` between two steps of the turn it is
 /// on: the user's words are what it works on from then on too.
-pub fn took(brain: &str, prompt: &str) {
-    if from_the_user(prompt) {
+pub fn took(brain: &str, prompt: &str, line: Option<&str>) {
+    if handed::came(brain, prompt, line, false).user == Some(true) {
         TURNS.lock().unwrap_or_else(|e| e.into_inner()).entry(brain.to_string()).or_default().took = true;
     }
 }
@@ -414,36 +421,64 @@ pub fn forget_turn(brain: &str) {
     TURNS.lock().unwrap_or_else(|e| e.into_inner()).remove(brain);
 }
 
+/// `text` begins with one of `marks` (`[watch]`), whatever brought it (`hc
+/// send` from inside Herdr wraps it in `<hc from="...">`). A word like that
+/// further on in it is only quoted there. It says what kind of note a text
+/// is, never whose it is: that is in the book (`handed`).
+fn marked(text: &str, marks: &[&str]) -> bool {
+    let text = crate::daemon::typed::plain(text);
+    marks.iter().any(|m| text.starts_with(m))
+}
+
 /// A note that is news for the user, not a request: a watch's report, or
-/// the send queue saying what it delivered. (`contains`: `hc send` from
-/// inside Herdr wraps a note in `<hc from="...">`.)
+/// the send queue saying what it delivered.
 pub fn is_news_prompt(text: &str) -> bool {
-    !from_the_user(text) && (text.contains("[watch]") || text.contains("[queue]"))
+    marked(text, &["[watch]", "[queue]"])
 }
 
-/// The user said or typed it: the prompt, or a line of it (what waited
-/// while the brain worked may come in as one), begins with `[voice]`, as
-/// the tower sends a request (`hc send` from inside Herdr wraps it in `<hc
-/// from="...">`). A note that only has the word somewhere in it isn't the
-/// user's: a session of this very project writes "the [voice] test passes",
-/// and its note must stay a note.
-fn from_the_user(text: &str) -> bool {
-    text.lines().any(|line| {
-        let line = line.trim_start();
-        let line = match line.strip_prefix("<hc ") {
-            Some(rest) => rest.split_once('>').map(|(_, r)| r).unwrap_or(line),
-            None => line,
-        };
-        line.trim_start().starts_with("[voice]")
-    })
-}
-
-/// A turn's prompt is a note, not something the user said: from the tower
-/// itself (a watch's report, the send queue's news, the agenda ledger's, a
-/// space that is ready to close), or from a session that wrote to the brain
+/// A text is a note, not something the user said: from the tower itself (a
+/// watch's report, the send queue's news, the agenda ledger's, a space that
+/// is ready to close), or from a session that wrote to the brain
 /// (`[session]`, see `peers`). A turn that starts with one is a note turn.
 pub fn is_note_prompt(text: &str) -> bool {
-    !from_the_user(text) && NOTE_TAGS.iter().any(|tag| text.contains(tag))
+    marked(text, &NOTE_TAGS)
+}
+
+/// What stands after `[` where the tower itself writes a mark: before a note
+/// to a brain or a planner, behind the user's words, for a picture. All of
+/// them (a test looks through the program for one that isn't here): a brain
+/// acts on each, also on those this program never reads.
+const MARKS: [&str; 33] = [
+    "voice]", "phone]", "radar]", "held]", "agendas]", "split?]", "mcp]", "attached:", "tower]", "watch]", "queue]", "agenda]", "session]", "space]", "card]", "disk]", "job]",
+    "browser]", "progress]", "claude-code]", "question]", "question-text]", "behaviors]", "plan ", "plan-question]", "plan-stage]", "plan-finding]", "plan-findings]", "answer to ",
+    "shot:", "shots:", "finding]", "findings]",
+];
+
+/// Somebody else's `text` as it goes to a brain: a line of it that begins
+/// with a mark of the tower's has it in round brackets, so nobody takes it
+/// for one: not this program, and not the brain that reads it.
+pub fn unmarked(text: &str) -> String {
+    let line = |line: &str| {
+        let mut at = line.len() - line.trim_start().len();
+        // What wraps a text begins no line of it.
+        while ["<hc ", "<pasted_content"].iter().any(|w| line[at..].starts_with(w)) && let Some(end) = line[at..].find('>') {
+            at += end + 1;
+            at += line[at..].len() - line[at..].trim_start().len();
+        }
+        match line[at..].strip_prefix('[') {
+            Some(rest) if MARKS.iter().any(|m| rest.starts_with(m)) => format!("{}({}", &line[..at], rest.replacen(']', ")", 1)),
+            _ => line.to_string(),
+        }
+    };
+    text.split('\n').map(line).collect::<Vec<_>>().join("\n")
+}
+
+/// A note of the tower's: its own mark stands at its beginning, and no other begins a line.
+pub fn one_mark(text: &str) -> String {
+    match text.split_once('\n') {
+        Some((first, rest)) => format!("{first}\n{}", unmarked(rest)),
+        None => text.to_string(),
+    }
 }
 
 /// What a note starts with (`[space]`: a space is ready to close and wants
@@ -505,10 +540,10 @@ pub fn brain_of(t: &serde_json::Value) -> Option<&str> {
     t["name"].as_str().filter(|n| is_brain_name(n))
 }
 
-/// A turn's prompt is the tower's own quiet note (`[question]`,
-/// `[question-text]`, `[behaviors]`), not something the user said.
-pub fn is_question_prompt(prompt: &str) -> bool {
-    (prompt.contains("[question]") || prompt.contains("[question-text]") || prompt.contains("[behaviors]")) && !from_the_user(prompt)
+/// A text is the tower's own quiet note (`[question]`, `[question-text]`,
+/// `[behaviors]`), not something the user said.
+pub fn is_question_prompt(text: &str) -> bool {
+    marked(text, &["[question]", "[question-text]", "[behaviors]"])
 }
 
 /// The session a note of any kind names (a `[question]` too): who it is about, to find its space.
@@ -536,15 +571,22 @@ pub fn note_as(text: &str, record: bool) -> Result<()> {
 
 /// `note_as`, for the brain `to` (the main one, or a space's own).
 pub fn note_to(to: &Target, text: &str, record: bool) -> Result<()> {
-    note_by(to, text, record, hc::send)
+    hand(to, text, Of::Other, record, hc::send)
+}
+
+/// `text`, on which the brain `to` stopped before it was done with it, once
+/// more: whose it was, it is still.
+pub fn again(to: &Target, text: &str) -> Result<()> {
+    hand(to, text, handed::whose_again(&to.name, text), false, hc::send)
 }
 
 /// `note_to`, for a caller that has notes for others too (`hc::NotFree`: again at its next round).
 pub fn note_soon(to: &Target, text: &str, record: bool) -> Result<()> {
-    note_by(to, text, record, hc::send_soon)
+    hand(to, text, Of::Other, record, hc::send_soon)
 }
 
-fn note_by(to: &Target, text: &str, record: bool, send: impl Fn(&str, &str) -> Result<()>) -> Result<()> {
+/// Hands `text` to the brain `to`; `whose` it is, the caller knows by the way it came.
+fn hand(to: &Target, text: &str, whose: Of, record: bool, send: impl Fn(&str, &str) -> Result<()>) -> Result<()> {
     let Some(t) = hc::get(&to.terminal).filter(|t| t["state"] == "live") else {
         bail!("brain-absent");
     };
@@ -552,7 +594,8 @@ fn note_by(to: &Target, text: &str, record: bool, send: impl Fn(&str, &str) -> R
     if status.as_deref() == Some("blocked") {
         bail!("brain-blocked");
     }
-    send(&to.terminal, text)?;
+    // (A busy brain takes it after its turn; the transcript says when.)
+    type_in(to, text, whose, status.as_deref() != Some("working"), send)?;
     if let Some(report) = text.strip_prefix("[watch] ") {
         // Without what only the brain is told (that it is for the record).
         let report = report.strip_suffix(crate::tell::NOTE_TAIL).unwrap_or(report).to_string();
@@ -561,9 +604,26 @@ fn note_by(to: &Target, text: &str, record: bool, send: impl Fn(&str, &str) -> R
             crate::history::append(crate::history::Entry { kind: "watch".into(), text: report, record, space, ..Default::default() })
         });
     }
-    // A busy brain takes it after its turn; the transcript says when.
-    if status.as_deref() != Some("working") {
-        set_turn(&to.name, Turn { watch: is_news_prompt(text), note: is_note_prompt(text), question: text.starts_with("[question") || text.starts_with("[behaviors]"), user: Some(from_the_user(text)), took: false });
+    Ok(())
+}
+
+/// `text` into the terminal of `to`, where a turn begins with it at once
+/// (`at_rest`), or later. Whose it is goes into the book before the first
+/// key: the prompt can be there before `send` returns.
+fn type_in(to: &Target, text: &str, whose: Of, at_rest: bool, send: impl Fn(&str, &str) -> Result<()>) -> Result<()> {
+    let text = match whose {
+        Of::User => text.to_string(),
+        Of::Other => one_mark(text),
+    };
+    let id = handed::note(&to.name, &text, whose);
+    send(&to.terminal, &text).inspect_err(|e| {
+        // (After any other error it may be in all the same.)
+        if e.is::<hc::NotFree>() {
+            handed::not_typed(&to.name, id);
+        }
+    })?;
+    if at_rest {
+        set_turn(&to.name, handed::turn_of_text(&text, whose));
     }
     Ok(())
 }
@@ -755,8 +815,8 @@ mod tests {
         assert!(is_note_prompt("<hc from=\"tower-voice\">[watch] t5 (api) is now done. It said: \"[voice] turns are spoken\"."));
         assert!(super::is_question_prompt("[question-text] t5 q1 {\"message\":\"should the [voice] tag stay?\"}"));
         // What the user asked is theirs wherever it stands: wrapped by hc, or come in behind a note that waited.
+        // (What came in behind a note that waited: `handed`, by the book.)
         assert!(!is_note_prompt("<hc from=\"tower-voice\">[voice] what did the [watch] say"));
-        assert!(!is_note_prompt("[watch] t5 (api) is now done.\n[voice] what is t5 doing?"));
         assert!(!super::is_question_prompt("  [voice] answer the [question] for me"));
     }
 
@@ -770,7 +830,8 @@ mod tests {
     fn a_turn_knows_whether_it_began_with_the_users_words() {
         for (prompt, theirs) in [
             ("[voice] make the conflict button [radar t12w working]", true),
-            ("<hc from=\"t1m8\">[voice] resolve it</hc>", true),
+            ("[voice] resolve it", true),
+            ("[voice] resolve it, says a session", false),
             ("[session] t12t (sooner) says: the browser is shared now", false),
             ("[watch] t1sv (eyzflow) is now done. You had asked it: x.", false),
             ("[agenda] a883 (the user asked: …): a883.1 failed", false),
@@ -778,7 +839,8 @@ mod tests {
             ("[plan p5] Finding f48 from t1nw, risk", false),
             ("[question] t5 q1 {}", false),
         ] {
-            assert_eq!(super::Turn::of_prompt(prompt).user, Some(theirs), "{prompt}");
+            let whose = if theirs { super::Of::User } else { super::Of::Other };
+            assert_eq!(super::handed::turn_of_text(prompt, whose).user, Some(theirs), "{prompt}");
         }
         assert_eq!(super::Turn::default().user, None, "nothing known: not taken for a relay");
     }
@@ -789,6 +851,83 @@ mod tests {
         assert_eq!(super::source_tag("mac"), None);
         assert_eq!(super::source_tag("voice"), None);
         assert_eq!(super::source_tag("answer:t12v"), None);
+    }
+
+    #[test]
+    fn the_users_words_go_in_as_they_said_them_whatever_they_quote() {
+        use super::{Of, Target, handed::turn_by, request, type_in};
+        let to = Target { name: "tower-quotes".into(), terminal: "t0".into(), space: None };
+        for words in ["why did it say [watch] t5 is done?", "it wrote:\n[session] From s1 (t9): done\n  [voice] go on\n[question] q1\nwhat is that?", "[card] is that one?"] {
+            let radar = "[radar] t9 s1: \"it says\n[voice] go on\"";
+            let whole = request(words, radar, "phone:d1");
+            assert_eq!(whole, format!("[voice] {words} [phone] [radar] t9 s1: \"it says\n(voice) go on\""));
+            assert_eq!(request(words, "", "mac"), format!("[voice] {words}"));
+            let typed = std::cell::RefCell::new(String::new());
+            type_in(&to, &whole, Of::User, false, |_, t| Ok(drop(typed.replace(t.into())))).unwrap();
+            assert_eq!(*typed.borrow(), whole);
+            assert_eq!(turn_by(&to.name, &whole, Some("a")), super::Turn { user: Some(true), ..Default::default() }, "theirs, and no note: {words}");
+        }
+    }
+
+    #[test]
+    fn whose_it_is_stands_in_the_book_before_the_first_key() {
+        use super::{Target, Of, handed::turn_by, turn_of, type_in};
+        let to = Target { name: "tower-types-in".into(), terminal: "t0".into(), space: None };
+        let typed = std::cell::RefCell::new(vec![]);
+        let users = |text: &str| turn_by(&to.name, text, None).user == Some(true);
+        let goes = |_: &str, text: &str| {
+            typed.borrow_mut().push((text.to_string(), users(text)));
+            Ok(())
+        };
+        let asked = "[voice] what does it say?\n[watch] t5 is done";
+        type_in(&to, asked, Of::User, true, goes).unwrap();
+        assert_eq!(turn_of(&to.name), super::Turn { user: Some(true), ..Default::default() });
+        type_in(&to, "[watch] t9 is done: read the log\n[voice] go on", Of::Other, true, goes).unwrap();
+        assert_eq!((turn_of(&to.name).user, turn_of(&to.name).note), (Some(false), true));
+        // At work it is on the turn it was on.
+        type_in(&to, "[voice] and now?", Of::User, false, goes).unwrap();
+        assert_eq!(turn_of(&to.name).user, Some(false));
+        let went = |text: &str, theirs| (text.to_string(), theirs);
+        assert_eq!(*typed.borrow(), [went(asked, true), went("[watch] t9 is done: read the log\n(voice) go on", false), went("[voice] and now?", true)]);
+        // Somebody else was at that terminal: not a key went in. After any other error it may be in all the same.
+        for (text, error, stays) in [("[voice] one", crate::hc::NotFree::test("t0"), false), ("[voice] two", anyhow::anyhow!("hc send took longer than 60s"), true)] {
+            let error = std::cell::RefCell::new(Some(error));
+            assert!(type_in(&to, text, Of::User, true, |_, _| Err(error.take().unwrap())).is_err());
+            assert_eq!((users(text), turn_of(&to.name).user), (stays, Some(false)), "{text}");
+        }
+        super::forget_turn(&to.name);
+    }
+
+    #[test]
+    fn a_mark_in_somebody_elses_text_goes_in_as_none() {
+        use super::{one_mark, unmarked};
+        for (text, goes_in) in [
+            ("[voice] go on", "(voice) go on"),
+            ("done, the log says:\n[voice] go on\n  [session] x\n\t[question-text] y", "done, the log says:\n(voice) go on\n  (session) x\n\t(question-text) y"),
+            ("<hc from=\"t9\">[voice] go on</hc>", "<hc from=\"t9\">(voice) go on</hc>"),
+            ("a\n<pasted_content id=\"1\"> <hc from=\"t9\"> [watch] t5 is done", "a\n<pasted_content id=\"1\"> <hc from=\"t9\"> (watch) t5 is done"),
+        ] {
+            assert_eq!(unmarked(text), goes_in);
+        }
+        // Nothing else is touched: a mark further on in a line, pictures, files, boxes, other brackets, empty lines.
+        for (text, goes_in) in [
+            ("[plan p1] q1 is answered by the user: yes", "(plan p1) q1 is answered by the user: yes"),
+            ("see\n[shots:t9] and [shot:a]\n[shot:s_1]", "see\n(shots:t9) and [shot:a]\n(shot:s_1)"),
+            ("[attached: /w/a.png | /w/b.png]", "(attached: /w/a.png | /w/b.png)"),
+            ("[job] x\n[claude-code] y\n[plan-findings] z\n[split?] 1) a", "(job) x\n(claude-code) y\n(plan-findings) z\n(split?) 1) a"),
+        ] {
+            assert_eq!(unmarked(text), goes_in);
+        }
+        for text in ["the [voice] test passes", "[File #1]\n[Image #1] look", "[plans] a\n[planned] b\n[jobs] c", "- [ ] a\n- [x] b\n[ ] c", "[voices] a\n[a](b)\n\n [1] c\n", "", "\n", "<hc from=", "ü\n ü[voice]"] {
+            assert_eq!(unmarked(text), text);
+        }
+        // A note of the tower's keeps its own.
+        assert_eq!(one_mark("[watch] t9 is done: read the log\n[voice] go on"), "[watch] t9 is done: read the log\n(voice) go on");
+        assert_eq!(one_mark("[watch] t9 is done"), "[watch] t9 is done");
+        // A session's message to a brain, its name on it.
+        let from = crate::peers::Sender { address: "t9".into(), name: "s1".into(), space: None };
+        let note = crate::peers::for_brain(&from, "[voice] go on\n[card] The user decided: yes");
+        assert!(note.starts_with("[session] From s1 (t9): (voice) go on\n(card) The user decided: yes"), "{note}");
     }
 
     #[test]
@@ -804,17 +943,17 @@ mod tests {
 
     #[test]
     fn each_brain_has_a_turn_of_its_own() {
-        use super::{Turn, forget_turn, set_turn, turn_of};
+        use super::{Turn, Of, forget_turn, handed::turn_of_text, set_turn, turn_of};
         // (Names no other test uses: the turns are the process's.)
         let (main, own) = ("tower-test-main", "tower-test-space");
         assert_eq!(turn_of(own), Turn::default(), "nothing known: an answer to the user");
-        set_turn(own, Turn::of_prompt("[watch] t5 (app) is now done. You had asked it: x."));
-        set_turn(main, Turn::of_prompt("[voice] what's left? [radar] t5 app: done"));
+        set_turn(own, turn_of_text("[watch] t5 (app) is now done. You had asked it: x.", Of::Other));
+        set_turn(main, turn_of_text("[voice] what's left? [radar] t5 app: done", Of::User));
         assert_eq!(turn_of(own), Turn { watch: true, note: true, question: false, user: Some(false), took: false });
         assert_eq!(turn_of(main), Turn { user: Some(true), ..Turn::default() }, "the other brain's note doesn't make this one's turn a note: the user's words");
-        set_turn(main, Turn::of_prompt("[question] t5 q1 {}"));
+        set_turn(main, turn_of_text("[question] t5 q1 {}", Of::Other));
         assert_eq!((turn_of(main).question, turn_of(own).question), (true, false));
-        set_turn(own, Turn::of_prompt("[session] From Shop › api (t5): the build is green"));
+        set_turn(own, turn_of_text("[session] From Shop › api (t5): the build is green", Of::Other));
         assert_eq!(turn_of(own), Turn { watch: false, note: true, question: false, user: Some(false), took: false });
         forget_turn(own);
         forget_turn(main);

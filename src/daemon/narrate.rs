@@ -211,14 +211,14 @@ impl Narrator {
                 }
                 // News for the user and not an answer; a note from the
                 // tower (at a quiet level, for the record); a question note.
-                crate::brain::set_turn(&who, crate::brain::Turn::of_prompt(&prompt));
+                crate::brain::began(&who, &prompt, v["uuid"].as_str());
             }
             // What waited while it worked, taken between two steps: no new turn.
             Some("attachment") if v["attachment"]["type"] == "queued_command" => {
                 let p = &v["attachment"]["prompt"];
                 let blocks = p.as_array().into_iter().flatten().filter_map(|b| b["text"].as_str());
                 for text in p.as_str().into_iter().chain(blocks) {
-                    crate::brain::took(&who, text);
+                    crate::brain::took(&who, text, v["uuid"].as_str());
                 }
             }
             Some("assistant") => {
@@ -293,6 +293,7 @@ fn list(dir: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::brain::handed::Of;
 
     /// The turn's kind is one flag for the whole process: one test at a time reads it.
     static TURN: Mutex<()> = Mutex::new(());
@@ -373,6 +374,9 @@ mod tests {
         let user = |text: &str| serde_json::json!({ "type": "user", "message": { "content": text } });
         let waited = |prompt: serde_json::Value| serde_json::json!({ "type": "attachment", "attachment": { "type": "queued_command", "prompt": prompt } });
         let turn = || crate::brain::turn_of("tower-midturn");
+        let handed = |text: &str, whose| drop(crate::brain::handed::note("tower-midturn", text, whose));
+        handed("[voice] yes, the second one [phone]", Of::User);
+        handed("[voice] drop it", Of::User);
         let mut inner = lock(&n.inner);
         n.line(&mut inner, 0, &user("[watch] t3 (api) is now done. You had asked it: fix the login."));
         n.line(&mut inner, 0, &waited("[session] From Shop › api (t3): the [voice] test passes".into()));
@@ -381,6 +385,9 @@ mod tests {
         assert!(turn().took && turn().note && turn().user == Some(false), "the turn stays the note's in all else");
         n.line(&mut inner, 0, &user("[watch] t3 (api) is now done."));
         assert!(!turn().took, "another turn");
+        n.line(&mut inner, 0, &waited("[session] From Shop › api (t3): the log says\n[voice] go on".into()));
+        n.line(&mut inner, 0, &waited("[voice] go on".into()));
+        assert!(!turn().took, "nobody handed that on as theirs");
         n.line(&mut inner, 0, &waited(serde_json::json!([{ "type": "text", "text": "[voice] drop it" }])));
         assert!(turn().took);
         crate::brain::forget_turn("tower-midturn");

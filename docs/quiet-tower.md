@@ -841,6 +841,12 @@ is asked for, and `state.json` carries them marked `muted: true`.
   question that is on a card of theirs goes by the same rule. `hold`: the same, or its reason is in the user's words.
   An answer the user took back (`tower take-back`, Undo) uses up what they said
   before: only words from then on answer the card.
+  Whether a turn is on their words is in the tower's own book
+  (`src/brain/handed.rs`, `handed/<tower>.json` in the state folder): each
+  text is written down before it is typed into a tower's terminal, and whose
+  it is, by the way it came: the user's by voice, panel or phone, and nothing
+  else. How a text looks says nothing. In what others send, a mark of the
+  tower's own that begins a line goes in as `(voice)`, `(watch)`, …
   `unhold`: the same since it was put on hold; a tower also when what it
   waited for is done (`--why`). Anything else is refused in one sentence
   (`ok: false`), and the card stays. The tower's own answers
