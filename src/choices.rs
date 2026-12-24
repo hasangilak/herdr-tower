@@ -36,8 +36,8 @@ use crate::questions::Rec;
 /// The generic buttons, when nothing more fitting is known.
 pub fn generic() -> Vec<Rec> {
     vec![
-        Rec { label: "Go ahead".into(), why: String::new(), choice: json!({ "other": "Go ahead with what you proposed." }) },
-        Rec { label: "Not yet".into(), why: String::new(), choice: json!({ "other": "Not yet: hold off and wait for me." }) },
+        Rec { label: "Go ahead".into(), why: String::new(), choice: json!({ "other": "Go ahead with what you proposed." }), ..Default::default() },
+        Rec { label: "Not yet".into(), why: String::new(), choice: json!({ "other": "Not yet: hold off and wait for me." }), ..Default::default() },
     ]
 }
 
@@ -61,7 +61,7 @@ pub fn labelled(recs: Vec<Rec>, question: Option<&str>) -> Vec<Rec> {
                 Some(c) if c.is_alphanumeric() => format!("{asked}: {label}"),
                 Some(_) => format!("{asked} {label}"),
             };
-            Rec { choice: json!({ "other": sends }), label, why: r.why }
+            Rec { choice: json!({ "other": sends }), label, why: r.why, was: r.was }
         }
         _ => r,
     };
@@ -130,7 +130,7 @@ fn parse(out: &str) -> Result<Vec<Rec>> {
             continue;
         }
         let why = if i == 0 { o["why"].as_str().unwrap_or("").trim() } else { "" };
-        recs.push(Rec { label: label.into(), why: why.into(), choice: json!({ "other": label }) });
+        recs.push(Rec { label: label.into(), why: why.into(), choice: json!({ "other": label }), ..Default::default() });
         if recs.len() == 3 {
             break;
         }

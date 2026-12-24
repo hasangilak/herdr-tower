@@ -37,6 +37,11 @@ pub struct Withdrawn {
     pub at_ms: u64,
 }
 
+/// Why `set` is the user's when nobody recommended anything in time.
+pub(super) fn no_word(set: &QuestionSet) -> String {
+    if set.asks_tower.is_empty() { "no recommendation came in time".to_string() } else { super::after_all(set, questions::NO_WORD) }
+}
+
 impl Withdrawn {
     /// `set` asks for the same removal again: the same command, or one that
     /// deletes one of the same places (`own`).
@@ -143,13 +148,15 @@ impl Asks {
     /// What nobody has decided goes to the user after `wait` ms; a dialog
     /// that is taken back by itself only when it still stands there then.
     pub(super) fn left_undecided(&self, set: &QuestionSet, wait: u64) {
-        let (me, id, mut until) = (self.clone(), set.id.clone(), self.clock.now() + wait);
+        let (me, id, asking, mut until) = (self.clone(), set.id.clone(), set.asking, self.clock.now() + wait);
         let counts = questions::passes(set).is_some();
-        let why = if set.asks_tower.is_empty() { "no recommendation came in time".to_string() } else { super::after_all(set, questions::NO_WORD) };
+        let why = no_word(set);
         std::thread::spawn(move || {
             loop {
                 me.clock.wait(until);
-                let Some(set) = me.get(&id).filter(|s| s.state == card::SetState::default()) else { return };
+                // (Asked again since, it has its own wait; so has one whose words the brain was asked to put another way.)
+                let open = |s: &QuestionSet| s.state == card::SetState::default() && s.first.is_none() && s.asking == asking;
+                let Some(set) = me.get(&id).filter(open) else { return };
                 match me.passing(&set) {
                     Some(at) => until = me.clock.now() + at.saturating_sub(crate::history::now_ms()) + 1,
                     // (Its countdown may be gone by now, too.)
@@ -545,5 +552,37 @@ mod tests {
         let (sets, context, _, none) = ends(None, report, &[]);
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(sets.is_empty() && context == "Sort the photos" && asked.lock().unwrap().is_empty() && none.lock().unwrap().is_empty());
+    }
+
+    /// Where the prompt's command isn't known, its card shows the prompt as it is, with the time that is left. That
+    /// time is no news: what the user put on hold stays there until it asks something else.
+    #[test]
+    fn a_prompt_on_hold_stays_there_while_its_countdown_runs() {
+        let (a, _, _, user, _) = keeper();
+        let dir = super::super::tests::tmp("counts-on-hold");
+        let d = super::super::super::decisions::Decisions::at(a.shared.clone(), dir.0.join("decisions.json"));
+        let a = a.with_decisions(d.clone());
+        let at = now();
+        let shown = |secs: u64| QuestionSet { command: String::new(), ..counting("t1", "sudo rm -rf /srv/gate", at, secs) };
+        let set = a.upsert(shown(116));
+        a.escalate(&set.id, "it is the user's");
+        let id = d.list(None, false)["decisions"][0]["id"].as_str().unwrap().to_string();
+        assert!(d.list(None, false)["decisions"][0]["detail"].as_str().unwrap().contains("in 1:56"));
+        d.hold_with(&id, "after lunch", false, "mac").unwrap();
+        let held = || d.list(None, false)["on_hold"].as_array().unwrap().len();
+        let over = QuestionSet { detail: questions::steady(&shown(110).detail), ..shown(110) };
+        for (what, set) in [("three seconds on", shown(113)), ("its countdown is over", over.clone())] {
+            a.upsert(set);
+            assert_eq!((held(), user.lock().unwrap().len()), (1, 1), "{what}");
+        }
+        // Another line in it, and one more on top as its countdown goes: that can be the next prompt, which ends the same.
+        let more = shown(107);
+        for (what, detail) in [("under", format!("{}\n│ and the fence", more.detail)), ("on top", format!("│ cd /srv/yard\n{}", over.detail))] {
+            a.upsert(QuestionSet { detail, ..more.clone() });
+            let back = d.list(None, false)["decisions"][0].clone();
+            assert_eq!((held(), &back["id"], &back["back"]["why"]), (0, &json!(id), &json!("it has more to read")), "{what}");
+            a.upsert(shown(104));
+            d.hold_with(&id, "after lunch", false, "mac").unwrap();
+        }
     }
 }

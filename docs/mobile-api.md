@@ -1168,7 +1168,7 @@ of them run with `curl` against a tower, with what came back.
 | `POST /v1/decisions/{id}/hold` | `{"reason": "wait for the ingest filters, then we go for prod"}` (optional: the user's words) | Puts it on hold: `200 {"decision": Decision}` with its `hold`. Held again, the reason is the new one. A merge card that is over counts too while a PR of it is open: it is back, on hold. `says` beside `decision`, when it is there, is what the user has to know of it ("GitHub is merging PR #12 at this moment: …"): show it as it is. `404 no_decision`, `409 closed` (it is over already; of a merge card, and of what asked for a merge, the `message` says what became of its PRs and which wait: show it). |
 | `POST /v1/decisions/{id}/unhold` | `{"why": "…"}` (optional; none: "you let it go from hold") | Back in the queue: `200 {"decision": Decision}` with `hold: null` and its `back`. A merge waits for the user's press from then on: the tower doesn't merge it by itself. `409 not_on_hold`, `404 no_decision`, `409 closed`. |
 | `POST /v1/decisions/{id}/take-back` | | The answer never goes in and the card waits again: `200 {"state": "open", "taken_back": [session], "went_in": [session], "decision": Decision}`. `409 went_in` with `at_ms` (when, or null) when it is in its session already, `404 no_decision`. `POST /v1/questions/{id}/take-back` is the same for a question set's id. |
-| `DELETE /v1/decisions/{id}` | | Dismisses it: out of the queue, nothing sent (a question's sets are dismissed with it). `200 {"dismissed": id, "state": "dismissed"}`; for one that is over already, `200` with the `state` it ended in. `404 no_decision`; `409 cannot_dismiss` (it can't go now: its answer is going in, say). |
+| `DELETE /v1/decisions/{id}` | | Dismisses it: out of the queue, nothing sent (a question's sets are dismissed with it). The PRs of a merge aren't merged by the tower itself from then on: each is a new card once its commit, its checks or its review changes. `200 {"dismissed": id, "state": "dismissed"}`, with `says` when there is something to say of it (what GitHub was merging already); for one that is over already, `200` with the `state` it ended in. `404 no_decision`; `409 cannot_dismiss` (it can't go now: its answer is going in, say). |
 | `POST /v1/decisions/{id}/interpret` | `{"tab": 0, "text": "the second one"}` | A spoken answer as a choice, to show before sending (below). |
 | `POST /v1/decisions/{id}/voice?tab=N` | a WAV take | The same from a recording, with `heard`. |
 | `GET /v1/missions` | | `{"spaces": [Mission], "quiet": [name], "closed_today": [name]}` |
@@ -1211,6 +1211,7 @@ of one repo waiting for a merge in one space are one decision.
   "waiting": 2,                      // how many of them are blocked on it now
   "title": "Tabs or a sidebar for the settings?",
   "title_full": "Tabs or a sidebar for the settings?", // the question as it was asked, however long
+  "asked": "",                       // its first words, word for word, when the title is anything else; "" when it is just that
   "summary": "",                     // what it is about in a sentence or two: show it whole, under the title
   "full": "",                        // all there is to read, when the card shows less of it: offer it ("Full message")
   "detail": "",                      // more to read before deciding: the command, the plan; "" when none
@@ -1326,10 +1327,34 @@ On a `merge` card, offer a text field under its PRs ("Ask for a change to this P
   options say, or a dialog to follow.
 - `title`: short enough for a headline (110 characters). A longer question
   gets a short line of its own a few seconds after it opens; until then it is
-  cut at a sentence, or ends with "…": show `title_full` then, never the cut
-  one.
+  cut at a sentence, or ends with "…". One that merges, deploys, deletes, spends
+  or handles a secret stays so: it is read in its own words (whole up to 170
+  characters). With `asked` there,
+  the whole question stands right under it (the first line of `summary`), so
+  show the title as it is; without it, show `title_full` for one that ends with
+  "…", never the cut one.
+- `asked`: what was asked first, word for word, whenever `title` is anything
+  else: other words, or only the first of them. `""` when they are the same,
+  and for a command. It is in `summary` already (next line), so an app needs
+  it only to show it in a place of its own.
+- `was` on an option: what that answer was called first, when `label` says it in
+  other words (left out otherwise). It is in `why` already, as its first line
+  ("First called: (b)", with "…" when it is long: `was` and `summary` have all of
+  it); the reason comes after a line break. The answer's
+  label can also be its own words with the new ones there ("In the tower's
+  words: …"): one that merges, deploys or deletes. Show both lines, never cut the
+  first. Send `label` as it stands now: an open card's answers keep their names, so
+  the first one was never on a card, and an answer sent with it is `409 changed`.
+- `also`: the tower's words for the question, when `title` keeps its own
+  because it merges, deploys or deletes, or because a name is gone from the
+  new ones ("Delete (d) now?" with "Delete the old price list (d) now?"). `""`
+  otherwise. It is in `summary` already ("In the tower's words: …"), under
+  `asked` when there is one.
 - `summary`: what a `question`, `choice` or `raised` is about, in plain words
-  (no markdown, at most 320 characters): show it whole, never cut. It is
+  (no markdown), in one to several lines: keep its line breaks and show it whole,
+  never cut. Its first line is `asked` ("As asked: …", as long as the question
+  is), when there is one; then `also` ("In the tower's words: …"); then come at most 320 characters of what it is about; then an answer's first words that are too long
+  for two lines under it. What it is about is
   whole sentences of the text itself until the tower's own summary takes
   their place, in place (a `decisions` event). `""` when there is nothing
   more than the title, and for a plan or an edit (`permission`): show that as
@@ -1351,6 +1376,15 @@ On a `merge` card, offer a text field under its PRs ("Ask for a change to this P
   So don't answer from a notification: let it open the card, whatever `does`
   says. A word the app doesn't know: show nothing, and open the card. A tower
   from before this has no `does`: open the card.
+- `cut` (left out when it isn't so): as its question set has it. A `question`
+  with it can only be answered in its session: the tower knows all it asks (its
+  set, by `question_id`), but not the look of its dialog, so it presses nothing
+  there, and `why` says that. Show `why` under the title, every question with
+  its options as text, and the way to the session; nothing to tap or type, and
+  no wait for `recommendations`: none come. An answer sent all the same is
+  refused, with nothing typed. When `cut` is gone it is a card like any other,
+  under the same id. A `permission` with it shows only a part of what it would
+  run, as before, and takes an answer.
 - `full`: the whole text in markdown (up to 6000 characters), when the card
   shows less of it: a message or a command behind a `summary`, or a command
   whose `detail` is cut. Show it on request, under `title_full` when that is longer than the
@@ -1498,14 +1532,15 @@ done. Each of the decision's `prs` has what the app needs:
  "note": "checks passing",         // the checks in words ("1 check failing: lint")
  "session": "t58",
  "merge": {"can": true, "blocked": null, "needs_override": null, "warnings": []},
- "held": true}                     // its merge was on hold: only the user's press merges it since then (left out when not)
+ "held": true}                     // its merge was on hold, or its card dismissed: only the user's press merges it since then (left out when not)
 ```
 
 `repo` is `owner/name`: call `POST /v1/prs/{owner}/{name}/{number}/confirm`,
 show its answer, then `…/merge` with the token (see "PRs"). `merge` is what
 a PR chip has. When its PRs are merged or closed the decision closes by
 itself (`answered` when one merged); `DELETE` takes it out of the queue
-without merging, and those PRs make no decision again while they wait.
+without merging, and the tower merges those PRs by itself no more: each
+makes no decision again until its commit, its checks or its review changes.
 
 **A spoken answer** (`…/interpret` with text from `/v1/transcribe`, or
 `…/voice` with a WAV take) is read against the decision before anything is
@@ -1602,6 +1637,9 @@ saying so to a tower in chat (the tower holds it with their words).
   back. It means nothing else. The card is open and not on hold, also when it
   was answered from there. An app that shows both lines shows this one once.
 - It can still be answered, merged or dismissed while held, as any other.
+- One PR the user doesn't want merged yet (said to a tower: `tower pr hold`) is
+  a merge card on hold too, with that PR alone. It may never have been in the
+  queue, and its PR may be a draft or under review (`prs[].merge` says so).
 - A merge on hold is never merged by the tower itself, and one that is back in
   the queue neither: from the hold on only the user's press merges it.
 

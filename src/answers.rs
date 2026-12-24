@@ -41,9 +41,9 @@ pub fn dismiss_shown(id: &str, shown: Vec<String>) -> Result<bool> {
     Ok(r.state.is_none_or(|v| v["state"] != "open"))
 }
 
-/// `dismiss`, given by `from`, on what the user `said`.
-pub fn dismiss_as(id: &str, from: Option<String>, said: &str) -> Result<()> {
-    send_dismiss(Request::Dismiss { id: id.into(), from, said: said.trim().into(), shown: vec![] }).map(drop)
+/// `dismiss`, given by `from`, on what the user `said`. What is to be said of it (mostly nothing).
+pub fn dismiss_as(id: &str, from: Option<String>, said: &str) -> Result<String> {
+    send_dismiss(Request::Dismiss { id: id.into(), from, said: said.trim().into(), shown: vec![] }).map(|r| r.says())
 }
 
 fn send_dismiss(req: Request) -> Result<protocol::Response> {

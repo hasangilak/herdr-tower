@@ -204,6 +204,15 @@ pub struct Decision {
     /// The whole of it, as it was asked (`headline`).
     #[serde(deserialize_with = "or_default")]
     pub title_full: String,
+    /// The question's first words, word for word, when the title is anything else: `summary` has them too, as its first line.
+    #[serde(deserialize_with = "or_default")]
+    pub asked: String,
+    /// The tower's words for it, when `title` keeps its own: `summary` has them too.
+    #[serde(deserialize_with = "or_default")]
+    pub also: String,
+    /// What an answer does for good (`crate::stakes`); `unsure` when no word says so, empty from an older tower.
+    #[serde(deserialize_with = "or_default")]
+    pub does: Vec<String>,
     /// What it is about in a sentence or two (`crate::gist`): shown whole.
     /// "" for a command or a plan, which `detail` shows as it is.
     #[serde(deserialize_with = "or_default")]
@@ -419,15 +428,21 @@ impl Decision {
         }
     }
 
-    /// The question as the card's headline: never one cut short ("…"), which is shown whole.
+    /// The question as the card's headline: never one cut short ("…")
+    /// without the whole: that stands right under it (`asked`), or here.
     pub fn headline(&self) -> &str {
-        if self.title.ends_with('…') && !self.title_full.is_empty() { &self.title_full } else { &self.title }
+        if self.title.ends_with('…') && self.asked.is_empty() && !self.title_full.is_empty() { &self.title_full } else { &self.title }
+    }
+
+    /// Its words say that an answer merges, deploys, deletes or the like: they are shown as they are.
+    pub fn for_good(&self) -> bool {
+        self.does.iter().any(|w| w != "unsure")
     }
 
     /// What the card doesn't show but has: the question as it was asked
     /// (when the headline is shorter), and the whole text.
     pub fn unshown(&self) -> Option<(&str, &str)> {
-        let asked = if self.title_full.is_empty() || self.title_full == self.headline() { "" } else { self.title_full.as_str() };
+        let asked = if self.title_full.is_empty() || self.title_full == self.headline() || self.title_full == self.asked { "" } else { self.title_full.as_str() };
         (!asked.is_empty() || !self.full.is_empty()).then_some((asked, self.full.as_str()))
     }
 
@@ -579,6 +594,9 @@ pub fn adapt(sets: &[QuestionSet], prs: &BTreeMap<String, Pr>, agents: &Value, s
                 None => String::new(),
             },
             title_full: title.clone(),
+            asked: String::new(),
+            also: String::new(),
+            does: vec![],
             full: [&set.command, &set.message, &set.detail].into_iter().find(|t| !t.is_empty()).cloned().unwrap_or_default(),
             title: set.does.as_ref().map_or(title, |d| d.ask.clone()),
             detail: crate::decisions::detail_of(set),
@@ -656,6 +674,9 @@ pub fn adapt(sets: &[QuestionSet], prs: &BTreeMap<String, Pr>, agents: &Value, s
             sessions,
             title: merge_title(refs.len()),
             title_full: String::new(),
+            asked: String::new(),
+            also: String::new(),
+            does: vec![],
             summary: String::new(),
             full: String::new(),
             detail: String::new(),
@@ -2181,6 +2202,12 @@ impl Deck {
     pub fn note(&mut self, id: &str, text: String, now_ms: u64) {
         self.receipts.retain(|r| r.id != id);
         self.receipts.push(Receipt { id: id.to_string(), text, at_ms: now_ms, rule: None });
+    }
+
+    /// The receipts there are now stay, however long a test takes to draw.
+    #[cfg(test)]
+    pub fn receipts_stay(&mut self) {
+        self.receipts.iter_mut().for_each(|r| r.at_ms = u64::MAX);
     }
 
     /// Looks at the decisions again. One that left the queue (gone, or

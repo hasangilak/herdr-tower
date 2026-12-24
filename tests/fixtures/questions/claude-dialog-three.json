@@ -1,0 +1,55 @@
+[
+ {
+  "header": "Paint",
+  "question": "Which colour should the garden gate get?",
+  "multiSelect": false,
+  "options": [
+   {
+    "label": "Dark green (Recommended)",
+    "description": "It matches the fence and hides the moss."
+   },
+   {
+    "label": "Sea blue",
+    "description": "Brighter, but it needs two more coats and the primer has to dry overnight before anyone can go on with it."
+   },
+   {
+    "label": "Leave it",
+    "description": "Nothing is painted this year."
+   }
+  ]
+ },
+ {
+  "header": "Tools",
+  "question": "Which tools go into the shed?",
+  "multiSelect": true,
+  "options": [
+   {
+    "label": "Rake",
+    "description": "For the leaves."
+   },
+   {
+    "label": "Watering can",
+    "description": "The big one."
+   },
+   {
+    "label": "Ladder",
+    "description": "It only fits on the wall."
+   }
+  ]
+ },
+ {
+  "header": "When",
+  "question": "When should the work start?",
+  "multiSelect": false,
+  "options": [
+   {
+    "label": "This week",
+    "description": "Dry until Friday."
+   },
+   {
+    "label": "Next week",
+    "description": "Rain is likely."
+   }
+  ]
+ }
+]

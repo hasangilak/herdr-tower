@@ -1043,7 +1043,7 @@ impl Ledger {
             f.write_all(&serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)?;
             f.sync_all()
         })();
-        if let Err(e) = written.and_then(|_| std::fs::rename(&tmp, path)) {
+        if let Err(e) = written.and_then(|_| crate::kept::make_way(path)).and_then(|_| std::fs::rename(&tmp, path)) {
             let _ = std::fs::remove_file(&tmp);
             bail!("saving {}: {e}", path.display());
         }

@@ -228,10 +228,11 @@ fn what_the_tower_left_out_is_said(cx: &mut TestAppContext) {
             w.cx.executor().advance_clock(std::time::Duration::from_millis(ms));
             w.cx.run_until_parked();
         }
+        // (A line goes after a good two seconds of the real time, which drawing may take here.)
+        w.panel.read_with(w.cx, |p, _| p.tower.clone()).update(w.cx, |t, _| t.deck.receipts_stay());
         w.now_has(vec![merge(&[58])], prs(&[58]));
         w.draw();
         if look == Choice::Before {
-            // (All of them, however long this took: one stands for a good two seconds.)
             let lines: Vec<String> = w.panel.read_with(w.cx, |p, cx| p.tower.read(cx).deck.receipts(0).into_iter().map(|r| r.text.clone()).collect());
             assert_eq!(lines, [says], "{full}");
         } else {

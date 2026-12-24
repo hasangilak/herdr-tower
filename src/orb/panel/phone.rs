@@ -37,6 +37,7 @@ use super::home::Once as _;
 use super::keys::Reach as _;
 use super::home::{CARD, LINE, SOFT, acts_row, bay_label, mbtn, tg};
 use super::launch::field;
+use super::still::Takes;
 use super::{AMBER, CYAN, DONE, NAVY, PALE, Panel, ROSE, glass};
 use crate::daemon::lan::network::{self, Reach};
 use crate::phone::Status;
@@ -766,6 +767,30 @@ impl Panel {
                     )
             }
         };
+        let remove = div()
+            .id(SharedString::from(format!("revoke-{}", d.id)))
+            .debug_selector(|| format!("revoke-{}", d.id))
+            .reach()
+            .flex_none()
+            .px(px(10.0))
+            .py(px(3.0))
+            .rounded_full()
+            .cursor_pointer()
+            .text_size(px(12.0))
+            .when(asking, |el| el.bg(fill(ROSE)).text_color(rgb(NAVY)).font_weight(FontWeight::SEMIBOLD))
+            .when(!asking, |el| el.text_color(g.faint).hover(|s| s.bg(rgba(SOFT)).text_color(g.text)))
+            .child(if asking { "Remove it?" } else { "Remove" })
+            .map(|el| match asking {
+                // (It removes the phone, and comes up where another button stood: it has to have stood.)
+                true => self.stands_for(Takes::Beside, el, format!("revoke-{}", d.id), None, "Remove it?", cx, move |this, cx| {
+                    this.phone_revoke(id.clone(), cx);
+                    cx.notify();
+                }),
+                false => el.on_press(cx.listener(move |this, _, _, cx| {
+                    this.phone.revoking = Some(id.clone());
+                    cx.notify();
+                })),
+            });
         // Replies: Phone | Mac.
         let current = route_of(&d.audio_route);
         let choice = |route: &'static str, label: &'static str| {
@@ -783,27 +808,6 @@ impl Panel {
                 })
                 .child(label)
         };
-        let remove = div()
-            .id(SharedString::from(format!("revoke-{}", d.id)))
-            .debug_selector(|| format!("revoke-{}", d.id))
-            .reach()
-            .flex_none()
-            .px(px(10.0))
-            .py(px(3.0))
-            .rounded_full()
-            .cursor_pointer()
-            .text_size(px(12.0))
-            .when(asking, |el| el.bg(fill(ROSE)).text_color(rgb(NAVY)).font_weight(FontWeight::SEMIBOLD))
-            .when(!asking, |el| el.text_color(g.faint).hover(|s| s.bg(rgba(SOFT)).text_color(g.text)))
-            .child(if asking { "Remove it?" } else { "Remove" })
-            .on_press(cx.listener(move |this, _, _, cx| {
-                if this.phone.revoking.as_deref() == Some(id.as_str()) {
-                    this.phone_revoke(id.clone(), cx);
-                } else {
-                    this.phone.revoking = Some(id.clone());
-                }
-                cx.notify();
-            }));
         // Can it reach the tower here?
         let verdict = match reach {
             Reach::Off => None,

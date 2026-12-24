@@ -622,8 +622,17 @@ below; the decision stays the user's (nothing is answered by itself).
 - When a space goes quiet (its last session is gone) what was raised there
   and its failed tasks close (`stopped`), its merges stay; when it is
   closed or archived its merges close too (`Book::space_over`). The PRs of
-  a merge closed that way, and of a dismissed one, make no decision again
-  while they wait (`settled_prs` in `decisions.json`).
+  a merge closed that way make no decision again while they wait
+  (`settled_prs` in `decisions.json`).
+- A merge card the user dismisses (on the phone, or with `tower dismiss`)
+  isn't merged behind their back: from then on only their press merges its
+  PRs, as with a card on hold (below), and a "Merge all" under way stops.
+  Each of them makes no decision again until something changes on it: its
+  commit, its checks or what its review says (`dismissed_prs` has how it
+  stood). Then it is a new card, told as one, and says that they dismissed
+  the last one (`Pr::held_as`). It counts too on a card that went a moment
+  before, as when the tower takes the PR over, and what GitHub is merging at
+  that moment is said (`says`).
 - A decision raised about a session that had already ended has no sessions
   and stays until it is answered or dismissed.
 - The last 50 that closed are kept (`tower decisions --all`).
@@ -826,10 +835,12 @@ is asked for, and `state.json` carries them marked `muted: true`.
     panel's chip, the phone's `/v1/prs/{key}/confirm` then `/merge`), by
     `prs[].key`. Nothing merges through the socket.
 - `tower dismiss <id>`: out of the queue, nothing sent (a question's sets
-  are dismissed with it).
+  are dismissed with it; a merge's PRs then wait for the user's press).
 - `tower hold <id> [--reason "<the user's words>"]` and `tower unhold <id>
-  [--why "<what is done now>"]`: see "On hold" below.
-- Whose word it is (`src/daemon/word.rs`): these four are the user's to do.
+  [--why "<what is done now>"]`: see "On hold" below. So for one PR, card or
+  no card: `tower pr hold <pr> --reason "<the user's words>"` and
+  `tower pr unhold <pr>`.
+- Whose word it is (`src/daemon/word.rs`): these are the user's to do.
   A tap on the Mac or the phone and a shell of their own in Herdr go through
   as they are. From a tower or a session `answer` and `dismiss` go through
   only on what the user said to it since the card (or the question) asked what
@@ -842,7 +853,10 @@ is asked for, and `state.json` carries them marked `muted: true`.
   An answer the user took back (`tower take-back`, Undo) uses up what they said
   before: only words from then on answer the card.
   `unhold`: the same since it was put on hold; a tower also when what it
-  waited for is done (`--why`). Anything else is refused in one sentence
+  waited for is done (`--why`). `tower pr hold` goes by the rule of `hold`,
+  since the tower knows the PR. `tower pr unhold` only by what they said since
+  it was held (`--reason "<their words>"` gives it), also for a tower: the PR
+  may be merged by itself then. Anything else is refused in one sentence
   (`ok: false`), and the card stays. The tower's own answers
   (`tower recommend`) have their own rules and don't come through here.
 - `tower take-back <id> --why "<what makes it moot>"`: a tower takes back its
@@ -885,7 +899,8 @@ card, means the card is still the user's but not now. Holding it
     would merge by itself.
   - Put on hold a moment after its card went (the tower takes its PR over, say),
     that word counts all the same (`Decisions::hold_over`): what of it is still
-    open is held from then on and has its card again, on hold. From a tower or a
+    open is held from then on and has its card again, on hold; one that another
+    card has by then is held there, and the rest on this one. From a tower or a
     session only on the user's word, as on an open card.
   - The last question before `gh pr merge` and the merge are one step
     (`Prs::sets_out`): a hold either stops it or finds it out. Then the answer
@@ -901,14 +916,36 @@ card, means the card is still the user's but not now. Holding it
   - `decisions.json` can't be read: every PR open then may be on hold, so they
     are all the user's to merge, and say why (`Book::holds_lost`,
     `Pr::held_unknown`). That stays so, over a restart too, until `prs.json` has
-    it: on a full disk that can be a while.
+    it: on a full disk that can be a while. A hold and a dismissed card count as
+    long in the same way: `decisions.json` keeps which PRs it was
+    (`Book::marks_owed`), also once the card is back to waiting. A press ends it.
+- **One PR alone** ("don't merge #12 yet", said in the chat): `tower pr hold
+  <pr> --reason "<their words>"` (`Book::hold_pr`), wherever it stands: with no
+  card (a draft, a review at work, one the tower is on its way to merge), on a
+  card, dismissed.
+  - It is a merge card on hold like any other, with that PR alone, and holds it
+    as one does. It is the card the PR has alone, or a new one, under a key of
+    its own (`merge:<space>:<repo> #12`): what it was on a card with stays there
+    as it is, and a PR that comes later is no part of it. A "Merge all" that has
+    it stops.
+  - `#12` alone is the caller's own PR, else the one in its space, else the only
+    open one with that number. Several: refused, and they are named. One the
+    tower doesn't know: refused, with how it gets to know it.
+  - It ends with the user's press, or with `tower pr unhold <pr>`: they said it
+    may go in. Then nothing holds it any more, neither the mark on the PR
+    (`Prs::let_go`) nor what a session asked (`Book::unhold_pr`): the tower
+    merges it itself, if it would have, and else its card waits for the user.
+    What else is on hold on its card stays so. The answer says which way it goes.
+  - Its card let go as any other ("Back to waiting", an update) waits for the
+    user's press. It is its space's merge card then, or joins the one there is.
 - **So does what a session asks for a merge** ("merge #61, please"), or a
   tower's raise about one, when the user puts that on hold: the PRs it means
   are held as a merge card's own are (`Decision::merges_meant`,
   `Hold::merges`).
   - The one it names, when each word of the question is about the merge of just
-    that one ("Is PR #61 ready to be merged?"; `asks_just_that_merge`). Any
-    other word may mean another one ("… and the docs", "… first?"), and so may
+    that one ("Is PR #61 ready to be merged?"; `asks_just_that_merge`). Its
+    title, word for word, and its repo's name are its own too. Any other word
+    may mean another one ("… and the docs", "… first?"), and so may
     an answer. Then, as with a question that names none, every open PR of its
     session waits, and those it or an answer names, whosever they are; its
     session has none, and it names none of its space: every open one of its
@@ -919,8 +956,8 @@ card, means the card is still the user's but not now. Holding it
     "be merged"), and in other words ("go in", "land", "into dev", …) where a PR
     is named. A PR that another question names waits with that one, alone; so
     does one that the message names in one sentence with such other words ("#61
-    can land now"), or right before one that goes on about it ("#61 is green. It
-    can land now").
+    can land now"), or right before those that go on about it ("#61 is green. It
+    was read twice. It can land now").
   - Its row under "On hold", `tower hold`'s answer and the phone's `hold` say
     which. They are looked up again at each look, so a PR that comes later is
     held too, and while none is known, each one it may mean is.
@@ -2146,7 +2183,8 @@ each chain on a thread of its own with a look every 15 s:
   merge` goes out). The PRs it still had to merge stay the user's
   (`stopped_ms` in `prs.json`): the tower merges none of them by itself,
   over a restart too, whatever is pushed or agreed meanwhile, until the user
-  presses to merge them again. The state
+  presses to merge them again. (A press lifts what was said before it: a stop
+  since then stands.) The state
   carries every chain as `merges` (`{id, card, space, by, links: [{key,
   number, base, step: {step, why}, line}], over, stopped}`), the ones that
   ended for an hour.
@@ -2179,7 +2217,18 @@ known** (`src/kept.rs`), and that is never taken for empty:
   suggested: the file is put aside whole as `<name>.bad-<time>.json` beside
   the folder, never deleted, and a new one begins. Without the reviews the
   open PRs lose theirs and are the user's to merge; without the PRs those
-  of the last day are found again.
+  of the last day are found again, and those with a review that is open or
+  was over within the last two weeks, when they are open still. Whether the
+  user had stopped one isn't known any more, and that counts as said: the
+  tower merges none of them by itself until they press. (Those opened since
+  are as any.)
+
+Four files are read once, as the tower starts: the cards
+(`decisions.json`), the questions with the answers that wait
+(`questions.json`), the queue (`queue.json`) and the tasks it follows
+(`agendas.json`). There is nothing to wait for with them: one that can't be
+read for half a second is put aside whole, beside its place, before the
+tower begins without it, and the user hears which one, why, and where it is.
 
 A write that fails (a full disk) is tried again until it is kept, and
 nothing of a failed try stays on the disk.
@@ -2205,6 +2254,15 @@ reviewer for it (`Book::wants_reviewer`): never for a PR a reviewer opened
 (by the store, or its terminal's label `tower.role=reviewer`), never twice
 for one PR (a review is kept before its reviewer opens, and the record of
 one that is over still counts).
+
+No PR is left where nobody looks at it (`prs`). GitHub says nothing as one
+is found (it can't be reached, or it is over its limit): it is asked again
+after 1, 2, 4 … 60 minutes, for a day. "There is no such PR" is an answer.
+One closed without a merge is looked at every quarter of an hour for a day;
+opened again, it is looked at as any open one, and it is the user's to
+merge: whoever closed it may have meant that it doesn't go in. An open one
+that is under a review the book doesn't have (its file was put aside, or is
+an older one) gets a new review, or is the user's where no review is wanted.
 
 - **Who**: `tower start --no-act --no-watch --no-track --no-worktree --name
   <name> --cwd <folder> --space <space> [--account <the owner's>] "<its

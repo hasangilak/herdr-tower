@@ -112,7 +112,7 @@ pub fn run() -> Result<()> {
     let hub = std::sync::Arc::new(lan::hub::Hub::default());
     // What only the user can decide, one decision each, as the last run left them.
     let decisions = decisions::Decisions::open(shared.clone());
-    let asks = asks::Asks::new(shared.clone(), hub.clone(), &cfg.question_policy).stored_at(asks::Asks::path()).with_decisions(decisions.clone());
+    let asks = asks::Asks::new(shared.clone(), hub.clone(), &cfg.question_policy).stored_at(asks::Asks::path_at_start()).with_decisions(decisions.clone());
     // (Before any card closes: an answer that is noted there as going in isn't its card's to give back.)
     decisions.noted_there(&asks.noted());
     if !voiceless {
@@ -369,6 +369,10 @@ pub fn run() -> Result<()> {
     // A space's goal follows the user's requests there.
     goals::start();
     agendas.start(agendas::Ctx { sendq: sendq.clone(), watches: watches.clone(), asks: asks.clone(), shared: shared.clone(), decisions: decisions.clone() });
+    // (All that is read at the start only is read by now.)
+    for line in crate::kept::put_aside() {
+        watches.raise("", &line);
+    }
     // Claude sessions in one space are told who the others are, as they join.
     let introducer = introduce::Introducer::new(sendq.clone());
     introducer.start();
@@ -836,6 +840,46 @@ fn impact_report(prs: &crate::prs::Prs, pr: &str, verdict: &str, text: &str, fro
     }))
 }
 
+/// `tower pr hold` and `tower pr unhold` of `pr`: the merge the user doesn't want yet, or wants after all. Let go, it goes
+/// its way as if it had never been held (`line`: which way that is).
+fn hold_pr(decisions: &decisions::Decisions, prs: &crate::prs::Prs, pr: &crate::prs::Pr, words: &str, unhold: bool, by: &str, on: bool) -> Result<serde_json::Value, decisions::Refused> {
+    let (k, not) = (pr.key(), if unhold { "Not let go from hold" } else { "Not put on hold" });
+    if !pr.open() {
+        return Err(decisions::Refused::TooLate(format!("{not}: {}.", crate::decisions::ended_before(pr))));
+    }
+    if !unhold {
+        return decisions.hold_pr(pr, words, by);
+    }
+    if pr.held_ms.is_none() && !decisions.holds_merge(pr) {
+        return Err(decisions::Refused::Bad(format!("{not}: the merge of PR #{} isn't on hold.", pr.number)));
+    }
+    decisions.unhold_pr(&k);
+    prs.let_go(&k, crate::history::now_ms());
+    let line = prs.get(&k).and_then(|p| crate::prscore::auto_line(&p, on)).unwrap_or_else(|| "Yours to merge.".into());
+    Ok(serde_json::json!({ "pr": k, "line": line }))
+}
+
+/// The PR that `tower pr hold` is about, as its key: `pr` is that, its link, or `#12`. Of several open ones with that
+/// number it is the caller's own (`from`), else the one in its `space`. Never a guess: the user's word is about one.
+fn one_pr(prs: &crate::prs::Prs, pr: &str, from: Option<&str>, space: Option<&str>) -> Result<String, String> {
+    if let Some(e) = prs.unread() {
+        return Err(format!("the tower's file of its PRs can't be read ({e}): say it again once it can"));
+    }
+    let (repo, n) = crate::reviews::pr_of(pr).ok_or("give the PR: its key (owner/repo#12), its link, or #12")?;
+    if let Some(k) = repo.map(|r| crate::prs::key(&r, n)) {
+        let unknown = || format!("the tower doesn't know {k}, so it doesn't merge it either. Once it follows it (tower pr track {k} --session <the one that opened it>), say it again.");
+        return prs.get(&k).map(|p| p.key()).ok_or_else(unknown);
+    }
+    let all: Vec<_> = prs.list().into_iter().filter(|p| p.number == n && p.open()).collect();
+    let of = |is: &dyn Fn(&crate::prs::Pr) -> bool| all.iter().filter(|p| is(p)).map(|p| p.key()).collect::<Vec<_>>();
+    let own = of(&|p| from.is_some_and(|f| p.session == f.trim()));
+    let near = of(&|p| space.is_some() && p.space.as_deref().map(str::to_lowercase) == space.map(str::to_lowercase));
+    [own, near, of(&|_| true)].into_iter().find(|l| l.len() == 1).map(|mut l| l.remove(0)).ok_or_else(|| match all.len() {
+        0 => format!("the tower knows no open PR #{n}: give its key (owner/repo#{n}) or its link"),
+        _ => format!("more than one open PR is #{n}: {}. Give the key of the one they mean.", of(&|_| true).join(", ")),
+    })
+}
+
 /// A PR as a session names it (its key, its link, or `#12`: the caller's
 /// own), as its key; one the tower doesn't know yet is looked up on GitHub
 /// now as the caller's, as its turn's end would.
@@ -954,6 +998,13 @@ fn sync_merges_as(decisions: &decisions::Decisions, prs: &crate::prs::Prs, on: b
         }
         decisions.mark_holds(prs.saved());
     }
+    let owed = decisions.marks_owed();
+    for (k, m) in &owed {
+        prs.hold_as(std::slice::from_ref(k), m.since_ms, m.wiped);
+    }
+    if prs.saved() {
+        decisions.marks_kept(&owed);
+    }
     // (Before what is asked there goes into the merge card its PR gets now.)
     for (keys, since) in decisions.held_among(&prs.list()) {
         prs.hold_merging(&keys, since);
@@ -962,6 +1013,9 @@ fn sync_merges_as(decisions: &decisions::Decisions, prs: &crate::prs::Prs, on: b
     // What a card on hold has is held, those too that weren't known when it was put there, or that an older tower's card has.
     for (keys, since) in decisions.held_merges() {
         prs.hold_merging(&keys, since);
+        if !prs.saved() {
+            decisions.owe_marks(&keys, since, false);
+        }
     }
 }
 
@@ -2050,6 +2104,12 @@ impl Daemon {
             "" => from.and_then(brains::name_at).unwrap_or_else(|| "cli".into()),
             b => b.to_string(),
         };
+        if let Some(pr) = self.prs.get(id) {
+            return match hold_pr(&self.decisions, &self.prs, &pr, reason, unhold, &by, auto_merge_on()) {
+                Ok(v) => Response { ok: true, error: None, state: Some(v) },
+                Err(e) => Response::err(e),
+            };
+        }
         match self.decisions.hold_with(id, reason, unhold, &by) {
             Ok(v) => Response { ok: true, error: None, state: Some(v) },
             // (It is over, and their word counts for its merge.)
@@ -2256,6 +2316,39 @@ mod tests {
         sync_merges(&decisions, &blind);
         assert_eq!(cards(), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The user's word is about one PR: named by its number alone, it is the caller's own, else the one in its space, else
+    /// the only one there is. Which of two isn't guessed, and what isn't known isn't held as if it were.
+    #[test]
+    fn one_pr_is_named_and_never_guessed() {
+        let file = std::env::temp_dir().join(format!("tower-one-pr-{}.json", std::process::id()));
+        let pr = |repo: &str, n: u64, session: &str, space: &str, state: &str| serde_json::json!({ "repo": repo, "number": n, "session": session, "space": space, "state": state });
+        let all = [pr("acme/web", 7, "t1", "Shop", "open"), pr("acme/api", 7, "t2", "Docs", "open"), pr("acme/app", 7, "t3", "Docs", "open"), pr("acme/api", 8, "t2", "Docs", "open"), pr("acme/web", 9, "t1", "Shop", "merged")];
+        std::fs::write(&file, serde_json::json!({ "prs": all }).to_string()).unwrap();
+        let prs = crate::prs::Prs::at(file.clone(), "/usr/bin/false".into());
+        for (named, from, space, want) in [
+            ("#7", Some("t1"), Some("Docs"), Ok("acme/web#7")),
+            ("#7", Some("t9"), Some("shop"), Ok("acme/web#7")),
+            ("#8", None, None, Ok("acme/api#8")),
+            ("8", Some("t9"), Some("Shop"), Ok("acme/api#8")),
+            ("acme/api#7", Some("t1"), Some("Shop"), Ok("acme/api#7")),
+            ("https://github.com/acme/web/pull/9", None, None, Ok("acme/web#9")),
+            ("#7", Some("t9"), Some("Docs"), Err("more than one open PR is #7")),
+            ("#7", None, None, Err("more than one open PR is #7")),
+            ("#9", Some("t1"), Some("Shop"), Err("the tower knows no open PR #9")),
+            ("acme/web#10", Some("t1"), None, Err("the tower doesn't know acme/web#10")),
+        ] {
+            let got = one_pr(&prs, named, from, space);
+            assert!(match (&got, want) {
+                (Ok(k), Ok(w)) => k == w,
+                (Err(e), Err(w)) => e.starts_with(w),
+                _ => false,
+            }, "{named} from {from:?} in {space:?}: {got:?}");
+        }
+        let e = one_pr(&prs, "#7", None, None).unwrap_err();
+        assert!(["acme/web#7", "acme/api#7", "acme/app#7"].iter().all(|k| e.contains(k)), "{e}");
+        std::fs::remove_file(&file).unwrap();
     }
 
     /// A PR a session names while none is known, or none is taken in: it hears which file it is, and

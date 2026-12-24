@@ -1,0 +1,13 @@
+──────────────────────────────────────────────────
+  Ask  Plant list ✔   Duration ✔   Duration ✔
+   Extras ✔   Submit
+
+  Which extras do you want?
+    1. [✔] A bench
+    2. [ ] A light
+           Solar.
+    3. [✔] A bell
+           for the gate
+  ❯    Next
+
+  enter to confirm · esc to cancel

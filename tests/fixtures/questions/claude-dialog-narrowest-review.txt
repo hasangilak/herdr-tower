@@ -1,0 +1,19 @@
+────────────────────────────
+  Ask  Plant list ✔
+   Duration ✔
+   Duration ✔   Extras ✔
+   Submit
+
+  Plant list:
+  Only the names
+  Duration:
+  3h, with the digging
+  Duration:
+  1h
+  Extras:
+  A bench, A light
+
+  ❯ 1. Submit answers
+    2. Cancel
+
+  esc to cancel

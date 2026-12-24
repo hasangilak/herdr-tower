@@ -1,0 +1,10 @@
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  Pond   A header longer than it…   Submit
+
+  Do you want to proceed?
+  ❯ 1. Yes
+       Go on.
+    2. No
+    3. Type something else
+
+  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel

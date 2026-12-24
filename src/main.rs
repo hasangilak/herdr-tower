@@ -30,6 +30,7 @@ mod scoring;
 mod chat;
 mod choices;
 mod claude_code;
+mod codes;
 mod command;
 mod config;
 mod covered;
@@ -549,10 +550,13 @@ enum Cmd {
     /// `tower pr track <pr> [--session <address>] [--space <space>]`: a PR the tower didn't see
     /// opened (opened through GitHub's API or a web page) becomes that session's (yours when
     /// none is given), in its space: its chip, its review, its release line, and once reviewed
-    /// its merge card (one merged already: its release line only). A PR is its key
+    /// its merge card (one merged already: its release line only).
+    /// `tower pr hold <pr> --reason "<the user's words>"`: they said not to merge it yet. It is on
+    /// hold with those words, card or no card, and nothing but their press merges it, until
+    /// `tower pr unhold <pr>`: they said it may go in after all. A PR is its key
     /// (owner/repo#12), its link, or #12 (in the session's repo).
     Pr {
-        /// cant-fix, resolve or track.
+        /// cant-fix, resolve, track, hold or unhold.
         action: String,
         /// The PR: owner/repo#12, its link, or #12.
         pr: String,
@@ -564,6 +568,9 @@ enum Cmd {
         /// track: the space it is in; the session's own when not given.
         #[arg(long)]
         space: Option<String>,
+        /// hold, unhold: what the user said, in their words.
+        #[arg(long, default_value = "")]
+        reason: String,
         #[arg(long)]
         json: bool,
     },
@@ -1402,7 +1409,8 @@ fn run(cli: Cli) -> Result<()> {
             findings::cmd(findings::Args { action, id, from, title, what, repo, places, repro, evidence, url, off_goal, not_same, new, dry_run, bug_sessions, sessions, memory, free_percent, swap_gb, json })
         }
         Cmd::Impact { pr, verdict, text, json } => impact_cmd(&pr, verdict.as_deref(), &text.join(" "), json),
-        Cmd::Pr { action, pr, why, session, space, json } if action == "track" => track_cmd(&pr, session.as_deref(), space.as_deref(), json && why.is_empty()),
+        Cmd::Pr { action, pr, why, session, space, json, .. } if action == "track" => track_cmd(&pr, session.as_deref(), space.as_deref(), json && why.is_empty()),
+        Cmd::Pr { action, pr, why, reason, .. } if action == "hold" || action == "unhold" => hold_pr_cmd(&pr, &format!("{reason} {}", why.join(" ")), action == "unhold"),
         Cmd::Pr { action, pr, why, .. } => pr_cmd(&action, &pr, &why.join(" ")),
         Cmd::Validate { pr, check, status, evidence, predicted: Some(predicted), json } if check.is_none() && status.is_none() && evidence.is_none() => predicted_cmd(&pr, &predicted, json),
         Cmd::Validate { predicted: Some(_), .. } => bail!("tower validate <pr> --predicted <plan>:<n> takes no check: re-link it first, then report"),
@@ -1650,8 +1658,8 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Dismiss { id, user_said } => {
-            answers::dismiss_as(&id, peers::caller(), &user_said)?;
-            println!("Dismissed {id}.");
+            let says = answers::dismiss_as(&id, peers::caller(), &user_said)?;
+            println!("Dismissed {id}.{}{says}", if says.is_empty() { "" } else { " " });
             Ok(())
         }
         Cmd::Hold { id, reason } => hold_cmd(&id, &reason, false),
@@ -2006,7 +2014,7 @@ fn pr_cmd(action: &str, pr: &str, why: &str) -> Result<()> {
         return Ok(());
     }
     if action != "cant-fix" {
-        bail!("tower pr cant-fix <pr> \"<why you can't resolve its conflicts or repair its checks>\", tower pr resolve <pr>, or tower pr track <pr> --session <address>");
+        bail!("tower pr cant-fix <pr> \"<why you can't resolve its conflicts or repair its checks>\", tower pr resolve <pr>, tower pr track <pr> --session <address>, or tower pr hold <pr> --reason \"<the user's words>\"");
     }
     if why.trim().is_empty() {
         bail!("say why: tower pr cant-fix {pr} \"<why you can't resolve its conflicts or repair its checks>\"");
@@ -2789,6 +2797,33 @@ fn hold_cmd(id: &str, words: &str, unhold: bool) -> Result<()> {
         if !merges.is_empty() {
             println!("The tower merges none of these by itself, they wait for the user: {}.", decisions::in_numbers(&merges));
         }
+    }
+    Ok(())
+}
+
+/// `tower pr hold` and `tower pr unhold`.
+fn hold_pr_cmd(pr: &str, words: &str, unhold: bool) -> Result<()> {
+    if !unhold && words.trim().is_empty() {
+        bail!("say what they said: tower pr hold {pr} --reason \"<the user's words>\"");
+    }
+    let r = protocol::send(&Request::Hold { id: pr.trim().into(), reason: words.trim().into(), unhold, by: String::new(), from: peers::caller() })?;
+    if !r.ok {
+        bail!("{}", r.error.unwrap_or_default());
+    }
+    let says = r.says();
+    let v = r.state.unwrap_or_default();
+    if unhold {
+        println!("{} is on hold no longer. {}", v["pr"].as_str().unwrap_or(pr), v["line"].as_str().unwrap_or(""));
+        return Ok(());
+    }
+    let k = v["prs"][0]["key"].as_str().unwrap_or(pr);
+    println!(
+        "{k} is on hold (\"{}\"): only the user's press merges it. It is listed under On hold ({}), and comes back to them when it is updated. Once they say it may go in: tower pr unhold {k}",
+        v["hold"]["reason"].as_str().unwrap_or(""),
+        v["id"].as_str().unwrap_or("")
+    );
+    if !says.is_empty() {
+        println!("{says}");
     }
     Ok(())
 }

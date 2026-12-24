@@ -579,7 +579,7 @@ fn what_a_tower_wrote_is_read_again() {
         // (A card's own buttons are read before it comes.)
         r.a.choices = Some(Arc::new(|_: &str, _: &str, _: &str| {
             short(40);
-            Ok(vec![questions::Rec { label: "Take A5".into(), why: String::new(), choice: json!({ "other": "Take A5." }) }])
+            Ok(vec![questions::Rec { label: "Take A5".into(), why: String::new(), choice: json!({ "other": "Take A5." }), ..Default::default() }])
         }));
         r.a.waits.own_ms = OWN_MS;
         starts(&r, &left.0, &live("working", 4));

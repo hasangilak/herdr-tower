@@ -119,7 +119,7 @@ fn category(why: &str) -> Option<&'static str> {
 }
 
 /// The verbs of the sentences that ask (all of it when none has a question mark).
-fn asked(title: &str) -> Vec<&'static str> {
+pub fn asked(title: &str) -> Vec<&'static str> {
     let ask: Vec<&str> = sentences(title).into_iter().filter(|s| s.trim_end().ends_with('?')).collect();
     if ask.is_empty() { verbs(title) } else { ask.into_iter().flat_map(verbs).collect() }
 }
