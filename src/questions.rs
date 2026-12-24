@@ -262,7 +262,7 @@ pub fn command_lost(old: &QuestionSet, new: &QuestionSet) -> bool {
 }
 
 /// Two readings of a prompt say the same but for its countdown.
-pub fn same_words(a: &str, b: &str) -> bool {
+fn same_words(a: &str, b: &str) -> bool {
     steady(a).trim() == steady(b).trim() || moved_up(a, b) || moved_up(b, a)
 }
 

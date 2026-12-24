@@ -1178,8 +1178,10 @@ impl Decision {
         if said.is_empty() && self.title != was.title {
             said.push("what it asks changed".into());
         }
-        // (Not a prompt's countdown, which another time stands in at every look, nor that it is over.)
-        if said.is_empty() && !crate::questions::same_words(&self.detail, &was.detail) && !self.detail.trim().is_empty() {
+        // (Not a prompt's countdown, which another time stands in at every look, nor that it is over. But one line more
+        // is: a prompt's own lines stand here where its command isn't known, and the next one can end the same.)
+        let steady = |s: &str| crate::questions::steady(s).trim().to_string();
+        if said.is_empty() && steady(&self.detail) != steady(&was.detail) && !self.detail.trim().is_empty() {
             said.push("it has more to read".into());
         }
         (!said.is_empty()).then(|| said.join("; "))
