@@ -677,10 +677,16 @@ tower "…"`).
   it stands, and the main tower hears so. What waits in its queue goes in
   either way. It starts none twice, and none over what you run in that
   shell, a stopped program (ctrl+z) included. It types only at the shell's
-  prompt: one whose profile still runs, that is in a loop or a `read` of
-  yours, or in which somebody types is left alone and looked at again, and
-  after three minutes the card says so. (A half line that nobody touches is
-  dropped as the program starts. A plain `sh` is never seen at its prompt.)
+  empty prompt: one whose profile still runs, that is in a loop or waits for
+  a line or a key of yours, or in which somebody types is left alone and
+  looked at again, and after three minutes the card says so. A prompt counts
+  as empty when nobody typed in that shell since it began, or when it looks
+  as it did then. With any doubt nothing is pressed, no ctrl+c either: the
+  card says that something of yours may stand there, and its button starts
+  the tower or the planner over it (a line at the prompt is thrown away
+  then, never run; what runs there is never touched). That is always so in
+  a zsh with little or no profile and in bash, which read their terminal
+  once as they begin. A plain `sh` is never seen at its prompt.
   Notes, reports and your own words meant for it meanwhile are kept, and go
   in once it runs, in their order, once; your words say when you said them.
   Notes older than a day are dropped, your words never, also where they

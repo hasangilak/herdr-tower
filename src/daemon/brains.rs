@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 use super::book::{self, Pending};
@@ -29,6 +29,7 @@ use super::state::{Shared, lock};
 use super::tts::Mouth;
 use super::watch::Watches;
 use crate::brain::inside::{Inside, inside};
+use crate::brain::start::NotYet;
 use crate::brain::{self, Away, Target};
 use crate::brains::{self, Do, Down, Known, Life, SpaceNow, To};
 use crate::config::Config;
@@ -62,10 +63,10 @@ struct Inner {
     starting: BTreeMap<String, u64>,
     /// The brains that got through their start: a question on their screen is one of their work.
     ran: BTreeSet<String>,
-    /// Since when the shell in a brain's terminal is busy in itself, or is typed in, and which (`NotYet`).
-    busy: BTreeMap<String, (u64, String)>,
+    /// Since when the shell in a brain's terminal is busy in itself, or is typed in, and which.
+    busy: BTreeMap<String, (u64, NotYet)>,
     /// The planners that don't start, and why (the plans say so: `planner_down`).
-    planners: BTreeMap<String, String>,
+    planners: BTreeMap<String, NotYet>,
     /// Since when a shell of a space's own brain has stood where none is due (`brains::leftovers`).
     unneeded: BTreeMap<String, u64>,
     /// The brains the card tells of. None: this run hasn't looked yet.
@@ -752,22 +753,53 @@ pub fn reread(what: &str, except: Option<&str>) -> Vec<thread::JoinHandle<Option
 }
 
 /// The planner called `name` doesn't start (`why`), or runs again (None).
-pub fn planner_down(name: &str, why: Option<&str>) {
+/// `left`: the terminal where the user can have it started (`NotYet::left`).
+pub fn planner_down(name: &str, why: Option<&str>, left: Option<&str>) {
     let Some(b) = get() else { return };
     let mut inner = lock(&b.inner);
     match why {
-        Some(w) => drop(inner.planners.insert(name.to_string(), w.to_string())),
+        Some(w) => drop(inner.planners.insert(name.to_string(), NotYet { why: w.to_string(), left: left.map(String::from) })),
         None => drop(inner.planners.remove(name)),
     }
 }
 
+/// The user pressed "Start it there" on the card (`brains::START`): the brain
+/// or the planner whose shell stands in `terminal` is started at once, over
+/// what stands at the prompt. An error: it can't be, and nothing was pressed.
+pub fn start_here(terminal: &str) -> Result<()> {
+    let b = get().context("the tower isn't through its own start yet")?;
+    brain::start::allow(&brain::start::Real { make: &|| anyhow::bail!("not made here") }, terminal)?;
+    let known = lock(&b.inner).known.values().find(|k| k.address == terminal).map(|k| k.name.clone());
+    match known {
+        Some(name) => at_once(&mut lock(&b.inner), &name),
+        None if super::plans::start_now(terminal) => {}
+        None => anyhow::bail!("no tower and no planner is missing in {terminal} any more"),
+    }
+    super::missions::kick();
+    Ok(())
+}
+
+/// The brain called `name` is tried again at the next look, and the card is
+/// made anew for those that are left.
+fn at_once(inner: &mut Inner, name: &str) {
+    inner.busy.remove(name);
+    if let Some(l) = life(inner, name) {
+        l.next_try_ms = 0;
+    }
+    inner.told = None;
+}
+
+/// How the brain called `name` was started so far.
+fn life<'a>(inner: &'a mut Inner, name: &str) -> Option<&'a mut Life> {
+    if name == brain::name() { Some(&mut inner.main) } else { inner.lives.iter_mut().find(|(s, _)| brains::name_for(s) == name).map(|(_, l)| l) }
+}
+
 /// Nothing was typed for the brain called `name`, as its shell is busy (`why`):
 /// that was no try, and it is looked at again soon.
-fn not_yet(inner: &mut Inner, name: &str, why: String, now: u64) {
+fn not_yet(inner: &mut Inner, name: &str, why: NotYet, now: u64) {
     let since = inner.busy.get(name).map_or(now, |(since, _)| *since);
     inner.busy.insert(name.to_string(), (since, why));
-    let life = if name == brain::name() { Some(&mut inner.main) } else { inner.lives.iter_mut().find(|(s, _)| brains::name_for(s) == name).map(|(_, l)| l) };
-    if let Some(l) = life {
+    if let Some(l) = life(inner, name) {
         (l.tries, l.next_try_ms) = (l.tries.saturating_sub(1), now + brains::AGAIN_MS);
     }
 }
@@ -790,7 +822,7 @@ fn down_now(inner: &mut Inner, now: u64) -> Vec<Down> {
     let mut down = vec![];
     for (name, space, tries) in &all {
         let k = inner.known.get(name).filter(|k| k.live);
-        let mut at = None;
+        let (mut at, mut left) = (None, None);
         let why = match k {
             // (Or it stands at a question that the tower doesn't answer, and never got further.)
             Some(k) if k.status == hc::SessionStatus::Starting || (k.status == hc::SessionStatus::Blocked && !inner.ran.contains(name)) => {
@@ -813,20 +845,23 @@ fn down_now(inner: &mut Inner, now: u64) -> Vec<Down> {
                 let busy = inner.busy.get(name).filter(|(since, _)| now.saturating_sub(*since) >= brains::STARTING_MS);
                 match inner.failed.get(name) {
                     Some((n, why)) if *n >= brains::TELL_AFTER => Some(why.clone()),
-                    _ if busy.is_some() => busy.map(|(since, why)| format!("nothing is typed there for {} minutes now: {why}", now.saturating_sub(*since) / 60_000)),
+                    _ if busy.is_some() => busy.map(|(since, n)| {
+                        left = n.left.clone();
+                        format!("nothing is typed there for {} minutes now: {n}", now.saturating_sub(*since) / 60_000)
+                    }),
                     // Each start went well, and none lasted.
                     _ if *tries > brains::TELL_AFTER => Some("it ends again soon after it is started".into()),
                     _ => None,
                 }
             }
         };
-        down.extend(why.map(|why| Down { name: name.clone(), space: space.clone(), why, at }));
+        down.extend(why.map(|why| Down { name: name.clone(), space: space.clone(), why, at, left }));
     }
     inner.failed.retain(|n, _| all.iter().any(|(a, ..)| a == n));
     inner.starting.retain(|n, _| all.iter().any(|(a, ..)| a == n));
     inner.ran.retain(|n| all.iter().any(|(a, ..)| a == n));
     inner.busy.retain(|n, _| all.iter().any(|(a, ..)| a == n));
-    down.extend(inner.planners.iter().map(|(name, why)| Down { name: name.clone(), space: None, why: why.clone(), at: None }));
+    down.extend(inner.planners.iter().map(|(name, n)| Down { name: name.clone(), space: None, why: n.why.clone(), at: None, left: n.left.clone() }));
     down
 }
 
@@ -1091,9 +1126,9 @@ impl Brains {
                     self.seen(name, &t);
                 }
             }
-            Err(e) if e.is::<brain::start::NotYet>() => {
-                eprintln!("[brains] {name} isn't started yet: {e:#}");
-                not_yet(&mut lock(&self.inner), name, format!("{e:#}"), crate::history::now_ms());
+            Err(ref e) if let Some(n) = e.downcast_ref::<NotYet>() => {
+                eprintln!("[brains] {name} isn't started yet: {n}");
+                not_yet(&mut lock(&self.inner), name, n.clone(), crate::history::now_ms());
             }
             Err(e) => {
                 eprintln!("[brains] {name} didn't start: {e:#}");
@@ -1111,7 +1146,8 @@ impl Brains {
         let (down, names, told) = {
             let mut inner = lock(&self.inner);
             let down = down_now(&mut inner, now);
-            let names: BTreeSet<String> = down.iter().map(|d| d.name.clone()).collect();
+            // (One the user can start now, and couldn't before, is one more.)
+            let names: BTreeSet<String> = down.iter().map(|d| if d.left.is_some() { format!("{}, with a button", d.name) } else { d.name.clone() }).collect();
             // (Told of until all of them run.)
             let told = inner.told.take();
             inner.told = Some(if names.is_empty() { BTreeSet::new() } else { told.iter().flatten().chain(&names).cloned().collect() });
@@ -1394,17 +1430,48 @@ mod tests {
         i.known.insert("tower".into(), main(false, ""));
         i.main.tries = 4;
         assert_eq!(names(down_now(&mut i, 4)), ["tower: it ends again soon after it is started"]);
+    /// Something of the user's stands at the prompt in a tower's shell, and in a planner's: the card has a button for
+    /// each, and one press has that one looked at again at once, and the card made anew for the other.
+    #[test]
+    fn the_card_starts_a_tower_there_on_the_users_word() {
+        let mut i = Inner::default();
+        let known = |name: &str, address: &str| Known { name: name.into(), address: address.into(), empty: true, pid: Some(7), ..Default::default() };
+        i.known.insert(brain::name(), known(&brain::name(), "t1"));
+        let left = |t: &str| NotYet { why: format!("something may stand in {t}"), left: Some(t.into()) };
+        (i.main.tries, i.main.next_try_ms) = (1, 99);
+        not_yet(&mut i, &brain::name(), left("t1"), 5);
+        i.planners.insert("tower-planner-p3".into(), left("t3"));
+        let down = down_now(&mut i, 5 + brains::STARTING_MS);
+        assert_eq!(down.iter().map(|d| d.left.as_deref()).collect::<Vec<_>>(), [Some("t1"), Some("t3")]);
+        let d = Decisions::new(Shared::new(crate::daemon::state::State::new("ptt", "test", "test")));
+        let (id, _) = d.offer_brains(brains::down_card(&down)).unwrap();
+        let card = d.get(&id).unwrap();
+        assert_eq!(card.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["Start the main tower (tower) there", "Start the planner tower-planner-p3 there", "Noted"]);
+        assert!(card.options.iter().all(|o| !o.pick) && card.options[0].why.contains("at the prompt in t1 is thrown away"));
+        let pressed = |n: usize| crate::decisions::act(&card, &json!({ "choice": n }), true).unwrap();
+        assert!(matches!(pressed(1), crate::decisions::Act::StartThere { terminal, .. } if terminal == "t3"));
+        assert!(matches!(pressed(2), crate::decisions::Act::Noted { .. }));
+        // Words on it start nothing.
+        assert!(matches!(crate::decisions::act(&card, &json!({ "other": "start it" }), true), Ok(crate::decisions::Act::Noted { .. })));
+        i.told = Some(["tower".to_string()].into());
+        at_once(&mut i, &brain::name());
+        assert!(i.main.next_try_ms == 0 && i.busy.is_empty() && i.told.is_none());
+        assert_eq!(down_now(&mut i, 6 + brains::STARTING_MS).len(), 1, "the planner's still");
+        // Not there any more: said, and nothing begun.
+        assert!(start_here("t-nowhere").is_err());
+    }
+
         // Its shell is busy: no try, looked at again soon, and told of only when that goes on for minutes.
         i.main.tries = 1;
         for (n, at) in [4, 5, 6].into_iter().enumerate() {
             i.main.tries += 1;
-            not_yet(&mut i, "tower", "its shell is busy".into(), at);
+            not_yet(&mut i, "tower", NotYet::new("its shell is busy"), at);
             assert_eq!((i.main.tries, i.main.next_try_ms), (1, at + brains::AGAIN_MS), "{n}");
         }
         assert!(down_now(&mut i, 7).is_empty());
         assert_eq!(names(down_now(&mut i, 4 + brains::STARTING_MS)), ["tower: nothing is typed there for 3 minutes now: its shell is busy"]);
         i.lives.insert("Barn".into(), Life { tries: 2, ..Default::default() });
-        not_yet(&mut i, "tower-barn", "its shell is busy".into(), 5);
+        not_yet(&mut i, "tower-barn", NotYet::new("its shell is busy"), 5);
         assert_eq!((i.lives["Barn"].tries, i.main.tries), (1, 1));
         // On its way up for minutes.
         i.known.insert("tower".into(), main(true, ""));
@@ -1432,14 +1499,14 @@ mod tests {
         i.lives.insert("Shop".into(), Life { tries: 9, ..Default::default() });
         assert!(down_now(&mut i, 7).is_empty());
         i.wanted.insert("Shop".into());
-        i.planners.insert("tower-planner-p3".into(), "no".into());
+        i.planners.insert("tower-planner-p3".into(), NotYet::new("no"));
         assert_eq!(down_now(&mut i, 8).iter().map(|d| (d.name.as_str(), d.space.as_deref())).collect::<Vec<_>>(), [("tower-shop", Some("Shop")), ("tower-planner-p3", None)]);
     }
 
     #[test]
     fn the_card_for_towers_that_do_not_start_is_one_and_goes_by_itself() {
         let d = Decisions::new(Shared::new(crate::daemon::state::State::new("ptt", "test", "test")));
-        let down = |why: &str| brains::down_card(&[Down { name: "tower".into(), space: None, why: why.into(), at: None }]);
+        let down = |why: &str| brains::down_card(&[Down { name: "tower".into(), space: None, why: why.into(), at: None, left: None }]);
         let (id, _) = d.offer_brains(down("a")).unwrap();
         assert_eq!(d.offer_brains(down("b")).unwrap().0, id, "changed in place");
         let card = d.get(&id).unwrap();

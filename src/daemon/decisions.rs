@@ -1553,6 +1553,14 @@ impl Decisions {
                 self.answered(id, &label);
                 Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label }))
             }
+            // (Not started: the card stays, with why.)
+            Act::StartThere { terminal, label } => {
+                if let Err(e) = super::brains::start_here(&terminal) {
+                    return Err(Refused::Failed(format!("{e:#}")));
+                }
+                self.answered(id, &label);
+                Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label }))
+            }
             Act::ClaudeCode { look: false, .. } => match self.dismiss(id) {
                 Ok(d) => Ok(json!({ "ok": true, "id": id, "state": d.state.word() })),
                 Err(e) => Err(Refused::Failed(format!("{e:#}"))),

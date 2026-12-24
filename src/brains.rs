@@ -856,7 +856,14 @@ pub struct Down {
     /// The terminal where something waits for an answer: the card says what
     /// (`brain::stuck_at`).
     pub at: Option<String>,
+    /// The terminal where something of the user's may stand at the prompt:
+    /// it is started there on their word (`START`).
+    pub left: Option<String>,
 }
+
+/// What the card's button says that has one started, before its terminal:
+/// `daemon::brains::start_here`.
+pub const START: &str = "brains:start:";
 
 /// The one card about all of them.
 pub fn down_card(all: &[Down]) -> Option<crate::failover::Card> {
@@ -878,7 +885,12 @@ pub fn down_card(all: &[Down]) -> Option<crate::failover::Card> {
         "{}\n\nWhat is meant for them is kept, and goes in once they run. The tower goes on trying, less and less often. `tower up` starts the main one at once, and `hc read <name>` shows what stands in its terminal.",
         list.join("\n")
     );
-    Some(crate::failover::Card { title, detail, options: vec![("Noted".into(), "nothing is sent; this card goes by itself once they run".into(), "brains:noted".into(), false)] })
+    let starts = all.iter().filter_map(|d| {
+        let terminal = d.left.as_ref()?;
+        Some((format!("Start {} there", who(d)), format!("a line that stands at the prompt in {terminal} is thrown away, not run"), format!("{START}{terminal}"), false))
+    });
+    let noted = ("Noted".into(), "nothing is sent; this card goes by itself once they run".into(), "brains:noted".into(), false);
+    Some(crate::failover::Card { title, detail, options: starts.chain([noted]).collect() })
 }
 
 impl Known {
@@ -1313,7 +1325,7 @@ mod tests {
 
     #[test]
     fn one_card_names_every_tower_that_does_not_start() {
-        let d = |name: &str, space: Option<&str>, why: &str| Down { name: name.into(), space: space.map(String::from), why: why.into(), at: None };
+        let d = |name: &str, space: Option<&str>, why: &str| Down { name: name.into(), space: space.map(String::from), why: why.into(), at: None, left: None };
         assert!(down_card(&[]).is_none());
         let one = down_card(&[d("tower", None, "vim runs in its terminal (t1)")]).unwrap();
         assert_eq!(one.title, "The main tower (tower) doesn't start");

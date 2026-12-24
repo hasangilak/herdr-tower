@@ -5,14 +5,20 @@
 //! Never twice: whoever starts one holds its name (`alone`), and looks again
 //! then. Never over what the user runs there: another program, one they
 //! stopped (ctrl+z leaves a shell that looks as if nothing ran), or one the
-//! tower is moving to another account. And only at the shell's prompt: one
-//! that is busy in itself (its profile runs still, a loop, a `read`) has
-//! nothing under it either, and a line that changes is being typed (`NotYet`).
+//! tower is moving to another account. And only at the shell's empty prompt:
+//! one that is busy in itself (its profile runs still, a loop, a `read`) has
+//! nothing under it either, a line that changes is being typed, and one that
+//! stands there still may be half a command of the user's (`NotYet`). That
+//! nothing stands there is known of a shell nobody ever typed in, and of a
+//! prompt that looks as it did then (`Prompt`). With any doubt nothing is
+//! pressed, no ctrl+c either: the user starts it from the card (`allow`).
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -33,32 +39,54 @@ const TAKES_MS: u64 = 15_000;
 /// taken to be over (or never begun). It may end between two looks.
 const OVER_MS: u64 = 2_000;
 
+/// How long the user's word from the card counts (`allow`): the start it asks for comes in seconds.
+const ALLOWED: Duration = Duration::from_secs(60);
+
 /// Nothing was typed: the shell there isn't at its prompt, somebody types
-/// there, or another one starts the same brain. No try that failed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NotYet(pub String);
+/// there or did, or another one starts the same brain. No try that failed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NotYet {
+    pub why: String,
+    /// The terminal whose shell is at its prompt, where something of the
+    /// user's may stand: only they can have it started there (`allow`).
+    pub left: Option<String>,
+}
+
+impl NotYet {
+    pub fn new(why: impl Into<String>) -> NotYet {
+        NotYet { why: why.into(), left: None }
+    }
+}
 
 impl std::fmt::Display for NotYet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.why)
     }
 }
 
 impl std::error::Error for NotYet {}
+
+/// What a terminal shows whose shell is at its prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prompt {
+    pub screen: String,
+    /// Nothing is typed there, for sure, or the user said that it may go.
+    pub empty: bool,
+}
 
 /// What starting asks of Herdr, so tests have their own.
 pub trait Terminals {
     fn get(&self, terminal: &str) -> Lookup;
     /// What runs, or is stopped, under the process `pid` (None: not known).
     fn under(&self, pid: u64) -> Option<Vec<String>>;
-    /// What the terminal shows, when its shell `pid` reads a line there or a
-    /// key: at its prompt. None: the shell is busy in itself.
-    fn prompt(&self, address: &str, pid: u64) -> Result<Option<String>>;
+    /// What the terminal shows, when its shell `pid` is at its prompt. None:
+    /// it is busy in itself, or waits for a line or a key.
+    fn prompt(&self, address: &str, pid: u64) -> Result<Option<Prompt>>;
     /// The tower itself is at it: it moves it to another account, or restarts it.
     fn held(&self, address: &str) -> bool;
     /// Nobody else types in `address` for as long as this is kept.
     fn typing(&self, address: &str) -> Result<Box<dyn std::any::Any>>;
-    /// Types `line` at the prompt of the shell in `address`, whatever was left there.
+    /// Types `line` at the empty prompt of the shell in `address`.
     fn type_line(&self, address: &str, line: &str) -> Result<()>;
     /// Makes a terminal for it. Its address.
     fn make(&self) -> Result<String>;
@@ -82,7 +110,7 @@ fn alone_in(dir: &Path, name: &str, within: Duration) -> Result<Alone> {
         match file.try_lock() {
             Ok(()) => return Ok(Alone(file)),
             Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
-            Err(std::fs::TryLockError::WouldBlock) if Instant::now() >= until => return Err(NotYet(format!("{name} is being started already")).into()),
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() >= until => return Err(NotYet::new(format!("{name} is being started already")).into()),
             Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(50)),
         }
     }
@@ -139,8 +167,8 @@ pub fn users_program(h: &dyn Terminals, terminal: &str) -> Option<String> {
     }
 }
 
-/// The shell in `t` is at its prompt, has nothing under it, and the tower
-/// isn't at it. Its process, and what its terminal shows.
+/// The shell in `t` is at its empty prompt, has nothing under it, and the
+/// tower isn't at it. Its process, and what its terminal shows.
 pub fn free(h: &dyn Terminals, t: &Value, address: &str) -> Result<(u64, String)> {
     if inside(t) != Inside::Shell {
         bail!("something else runs in its terminal ({address}) now");
@@ -150,13 +178,14 @@ pub fn free(h: &dyn Terminals, t: &Value, address: &str) -> Result<(u64, String)
     }
     let pid = t["pid"].as_u64().filter(|p| *p > 0).context("Herdr doesn't say which process its shell is")?;
     // (Before what is under it: a profile starts programs too, and they come and go.)
-    let Some(screen) = h.prompt(address, pid)? else {
-        return Err(NotYet(format!("the shell in {address} is busy: its profile runs still, or something of the user's")).into());
+    let Some(prompt) = h.prompt(address, pid)? else {
+        return Err(NotYet::new(format!("the shell in {address} is busy: its profile runs still, or something of the user's")).into());
     };
     match h.under(pid) {
         None => bail!("what runs under the shell in {address} isn't known"),
         Some(all) => match all.first() {
-            None => Ok((pid, screen)),
+            None if prompt.empty => Ok((pid, prompt.screen)),
+            None => Err(NotYet { why: format!("something of the user's may stand at the prompt in {address}: somebody typed there"), left: Some(address.into()) }.into()),
             Some(one) => bail!("a program the shell in {address} started is still there ({one})"),
         },
     }
@@ -172,10 +201,10 @@ fn at_rest(h: &dyn Terminals, t: &Value, address: &str) -> Result<Box<dyn std::a
     let Lookup::Found(t) = h.get(address) else { bail!("its terminal ({address}) is gone") };
     let now = free(h, &t, address)?;
     if now.0 != first.0 {
-        return Err(NotYet(format!("the shell in {address} is a new one")).into());
+        return Err(NotYet::new(format!("the shell in {address} is a new one")).into());
     }
     if now.1 != first.1 {
-        return Err(NotYet(format!("somebody types in {address}, or something is written there")).into());
+        return Err(NotYet::new(format!("somebody types in {address}, or something is written there")).into());
     }
     Ok(typing)
 }
@@ -184,7 +213,8 @@ fn in_its_shell(h: &dyn Terminals, t: &Value, address: &str, line: &str) -> Resu
     let (mut t, mut waited) = (t.clone(), 0);
     let typing = loop {
         match at_rest(h, &t, address) {
-            Err(e) if e.is::<NotYet>() && waited < READY_MS => {
+            // (What somebody left there doesn't go by itself.)
+            Err(e) if e.downcast_ref::<NotYet>().is_some_and(|n| n.left.is_none()) && waited < READY_MS => {
                 h.sleep(500);
                 waited += 500 + LOOK_AGAIN_MS;
                 // (Not known for a moment: as it was.)
@@ -236,15 +266,19 @@ impl Terminals for Real<'_> {
         all.iter().any(|p| u64::from(p.pid) == pid).then(|| all.iter().filter(|p| u64::from(p.ppid) == pid).map(|p| p.command.chars().take(60).collect()).collect())
     }
 
-    fn prompt(&self, address: &str, pid: u64) -> Result<Option<String>> {
-        if !reads_a_line(pid)? {
+    fn prompt(&self, address: &str, pid: u64) -> Result<Option<Prompt>> {
+        let tty = tty_of(pid)?;
+        if !at_its_prompt(&tty)? {
             return Ok(None);
         }
         let out = hc::screen(address)?;
         if out.code != 0 {
             bail!("what {address} shows can't be read: {}", out.stderr.trim());
         }
-        Ok(Some(out.stdout))
+        // (Behind the screen: a key that came since then is known of too.)
+        let untouched = never_typed_in(pid, &tty).unwrap_or(false);
+        let empty = known_empty(&mut known(), (address, pid), &out.stdout, untouched, Instant::now());
+        Ok(Some(Prompt { screen: out.stdout, empty }))
     }
 
     fn held(&self, address: &str) -> bool {
@@ -256,8 +290,12 @@ impl Terminals for Real<'_> {
     }
 
     fn type_line(&self, address: &str, line: &str) -> Result<()> {
-        // What was typed there before may be half a command, or a quote that is still open: it is dropped, not run.
+        let clears = known().iter().any(|((a, _), k)| a == address && k.allowed(Instant::now()));
         for args in [vec!["keys", address, "ctrl+c"], vec!["send", "--", address, line]] {
+            // Only on the user's own word is what stands there thrown away.
+            if args[0] == "keys" && !clears {
+                continue;
+            }
             let out = hc::run(&args)?;
             if out.code != 0 {
                 bail!("hc {}: {}{}", args[0], out.stderr.trim(), out.stdout.trim());
@@ -276,28 +314,105 @@ impl Terminals for Real<'_> {
     }
 }
 
-/// Whether the shell `pid` reads a line in its terminal, or a key: the line
-/// editors of zsh, bash and fish take the terminal out of its line mode for
-/// that, and give it back before anything runs. (A plain `sh` has no such
-/// editor, and is never seen to be at its prompt.)
-fn reads_a_line(pid: u64) -> Result<bool> {
+/// What is known of a shell's prompt: its terminal's address, and its process.
+#[derive(Debug, Default)]
+struct Seen {
+    /// Its last line, when nothing was typed there for sure.
+    bare: Option<String>,
+    /// The user said that what stands there may go.
+    allowed: Option<Instant>,
+}
+
+impl Seen {
+    fn allowed(&self, now: Instant) -> bool {
+        self.allowed.is_some_and(|at| now.duration_since(at) < ALLOWED)
+    }
+}
+
+type Shells = BTreeMap<(String, u64), Seen>;
+
+static KNOWN: Mutex<Shells> = Mutex::new(BTreeMap::new());
+
+fn known() -> std::sync::MutexGuard<'static, Shells> {
+    KNOWN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether nothing is typed at the prompt that `screen` ends with, for sure:
+/// nobody ever typed there (`untouched`), or its last line is the one it had
+/// then (what the tower gave that shell is over). Or the user said that it
+/// may go. A prompt that changes (the time in it) is in doubt.
+fn known_empty(all: &mut Shells, of: (&str, u64), screen: &str, untouched: bool, now: Instant) -> bool {
+    let line = screen.lines().map(str::trim_end).rfind(|l| !l.trim().is_empty());
+    let seen = all.entry((of.0.to_string(), of.1)).or_default();
+    if untouched {
+        seen.bare = line.map(String::from);
+        return true;
+    }
+    (line.is_some() && seen.bare.as_deref() == line) || seen.allowed(now)
+}
+
+/// The user has a brain started in `terminal`, on the card that said that
+/// something of theirs may stand at the prompt there: what stands there is
+/// thrown away for it. Never over a program, a loop or a `read` of theirs.
+pub fn allow(h: &dyn Terminals, terminal: &str) -> Result<()> {
+    let Lookup::Found(t) = h.get(terminal) else { bail!("the terminal {terminal} isn't there") };
+    match free(h, &t, terminal) {
+        Err(e) if e.downcast_ref::<NotYet>().is_none_or(|n| n.left.is_none()) => return Err(e),
+        _ => {}
+    }
+    let pid = t["pid"].as_u64().unwrap_or(0);
+    known().entry((terminal.to_string(), pid)).or_default().allowed = Some(Instant::now());
+    Ok(())
+}
+
+/// The shell `pid`'s own terminal.
+fn tty_of(pid: u64) -> Result<PathBuf> {
     let out = std::process::Command::new("/bin/ps").args(["-o", "tty=", "-p", &pid.to_string()]).output()?;
     let tty = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if !tty.starts_with("tty") || !tty.chars().all(|c| c.is_ascii_alphanumeric()) {
         bail!("the shell's own terminal isn't known");
     }
-    // (Only looked at: it is not to become this program's own.)
-    let file = File::options().read(true).custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK).open(Path::new("/dev").join(&tty)).with_context(|| format!("/dev/{tty}"))?;
-    Ok(!line_mode(&file)?)
+    Ok(Path::new("/dev").join(tty))
 }
 
-fn line_mode(tty: &File) -> Result<bool> {
+/// Whether nothing was ever read from the terminal `tty` since its shell
+/// `pid` began: nobody typed there. (Some shells read it once by themselves,
+/// a zsh without a profile and bash: of those it isn't known.)
+fn never_typed_in(pid: u64, tty: &Path) -> Result<bool> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` is a plain C struct of exactly `size` bytes, and zeroes are one.
+    let (n, info) = unsafe { (libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), size), info.assume_init()) };
+    if n != size {
+        bail!("the process {pid} isn't there");
+    }
+    let read = std::fs::metadata(tty)?;
+    Ok((read.atime(), read.atime_nsec() / 1000) <= (info.pbi_start_tvsec as i64, info.pbi_start_tvusec as i64))
+}
+
+/// Whether a shell is at its prompt in the terminal `tty`, by the mode its
+/// line editor sets (`edits`). (Only looked at: it is not to become this
+/// program's own.)
+fn at_its_prompt(tty: &Path) -> Result<bool> {
+    let file = File::options().read(true).custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK).open(tty).with_context(|| tty.display().to_string())?;
+    edits(&file)
+}
+
+/// The line editors of zsh, bash and fish take the terminal out of its line
+/// mode and echo the keys themselves, and give both back before anything
+/// runs. So does a script that waits for one key in silence, but it leaves
+/// what enter means as it was: zsh and bash don't. A `read` for one key that
+/// shows (oh-my-zsh's "Would you like to update?") echoes still. (A plain
+/// `sh` has no such editor, and is never seen to be at its prompt.)
+fn edits(tty: &File) -> Result<bool> {
     let mut mode = std::mem::MaybeUninit::<libc::termios>::uninit();
     // SAFETY: the file is open, and what it is asked for is written before it is read.
     if unsafe { libc::tcgetattr(tty.as_raw_fd(), mode.as_mut_ptr()) } != 0 {
         return Err(std::io::Error::last_os_error()).context("the shell's terminal doesn't say its mode");
     }
-    Ok(unsafe { mode.assume_init() }.c_lflag & libc::ICANON != 0)
+    let m = unsafe { mode.assume_init() };
+    let enter = m.c_iflag & (libc::INLCR | libc::ICRNL) != libc::ICRNL;
+    Ok(m.c_lflag & (libc::ICANON | libc::ECHO) == 0 && enter)
 }
 
 #[cfg(test)]
@@ -331,9 +446,10 @@ pub(crate) mod tests {
         fn under(&self, _: u64) -> Option<Vec<String>> {
             self.under.clone()
         }
-        fn prompt(&self, _: &str, _: u64) -> Result<Option<String>> {
+        fn prompt(&self, _: &str, _: u64) -> Result<Option<Prompt>> {
             let mut p = self.prompts.borrow_mut();
-            Ok(if p.len() > 1 { p.remove(0) } else { p[0] }.map(String::from))
+            // (Behind its `% ` stands what somebody typed.)
+            Ok(if p.len() > 1 { p.remove(0) } else { p[0] }.map(|s| Prompt { screen: s.into(), empty: s.ends_with("% ") }))
         }
         fn held(&self, _: &str) -> bool {
             self.held.get()
@@ -417,11 +533,11 @@ pub(crate) mod tests {
         let begins = fake(vec![found(shell())]);
         *begins.prompts.borrow_mut() = [Some("% "), None].repeat(9);
         said(&begins);
-        // Somebody types a line, a key at every look.
-        let typed: Vec<String> = (0..40).map(|n| format!("% {}", "x".repeat(n))).collect();
-        let types = fake(vec![found(shell())]);
-        *types.prompts.borrow_mut() = typed.iter().map(|s| Some(&*s.clone().leak())).collect();
-        assert!(said(&types).contains("somebody types"));
+        // Something is written there still, a line at every look.
+        let lines: Vec<String> = (0..40).map(|n| format!("{n}\n% ")).collect();
+        let writes = fake(vec![found(shell())]);
+        *writes.prompts.borrow_mut() = lines.iter().map(|s| Some(&*s.clone().leak())).collect();
+        assert!(said(&writes).contains("something is written there"));
         // Through with it: started, once.
         let ready = fake(vec![found(shell())]);
         *ready.prompts.borrow_mut() = vec![None, None, Some("% "), Some("Welcome\n% "), Some("Welcome\n% ")];
@@ -437,6 +553,67 @@ pub(crate) mod tests {
         said(&f);
     }
 
+    /// Half a command of the user's stands there, however long: nothing is pressed, no ctrl+c either, and only they
+    /// can have it started there.
+    #[test]
+    fn a_line_somebody_left_at_the_prompt_is_never_touched() {
+        let left = |f: &Fake| {
+            let e = start(f, "tower", "cd /b && exec claude").unwrap_err();
+            assert!(f.did.borrow().is_empty(), "{:?}", f.did.borrow());
+            e.downcast::<NotYet>().unwrap()
+        };
+        let f = fake(vec![found(shell())]);
+        *f.prompts.borrow_mut() = vec![Some("% rm -r boats"), Some("% ")];
+        let n = left(&f);
+        assert!(n.left.as_deref() == Some("t1") && n.why.contains("something of the user's may stand at the prompt in t1"), "{n:?}");
+        assert_eq!(f.prompts.borrow().len(), 1, "it doesn't go by itself: not waited for");
+        // Begun between the two looks.
+        let f = fake(vec![found(shell())]);
+        *f.prompts.borrow_mut() = vec![Some("% "), Some("% r")];
+        assert!(left(&f).left.is_some());
+        // Busy, or a program under it: not one that a word of the user's starts.
+        let f = fake(vec![found(shell())]);
+        *f.prompts.borrow_mut() = vec![None];
+        assert_eq!(left(&f).left, None);
+        assert!(!start(&Fake { under: Some(vec!["vim a.md".into()]), prompts: RefCell::new(vec![Some("% r")]), ..fake(vec![found(shell())]) }, "tower", "x").unwrap_err().is::<NotYet>());
+    }
+
+    /// Nothing is typed at a prompt: nobody ever typed in that shell, or it looks as it did then.
+    #[test]
+    fn a_prompt_is_empty_only_when_that_is_known() {
+        let now = Instant::now();
+        let mut all = Shells::new();
+        let mut is = |pid: u64, screen: &str, untouched: bool| known_empty(&mut all, ("t1", pid), screen, untouched, now);
+        assert!(!is(7, "~ % ", false), "it may be, but nobody knows");
+        assert!(is(7, "Welcome\n~ % \n\n", true));
+        // What the tower typed there is over, and the prompt is the same again.
+        assert!(is(7, "Welcome\n~ % claude\nNo conversation found\n~ %\n", false));
+        for other in ["~ % rm -r boats", "~ % claude\nquote>", "/tmp % ", "", " \n"] {
+            assert!(!is(7, other, false), "{other}");
+        }
+        assert!(!is(8, "~ % ", false), "another shell there");
+        // Only for a while, for that one shell.
+        all.entry(("t1".into(), 7)).or_default().allowed = Some(now);
+        assert!(known_empty(&mut all, ("t1", 7), "~ % rm -r boats", false, now + ALLOWED / 2));
+        assert!(!known_empty(&mut all, ("t1", 7), "~ % rm -r boats", false, now + ALLOWED) && !known_empty(&mut all, ("t1", 8), "~ % rm", false, now));
+    }
+
+    /// The user's word from the card: for a line at a prompt, and for nothing that runs there.
+    #[test]
+    fn the_users_word_starts_it_over_a_line_and_over_nothing_else() {
+        let may = |terminal: &str| known().get(&(terminal.to_string(), 100)).is_some_and(|k| k.allowed(Instant::now()));
+        let busy = fake(vec![found(shell())]);
+        *busy.prompts.borrow_mut() = vec![None];
+        assert!(allow(&busy, "t-busy").unwrap_err().to_string().contains("is busy") && !may("t-busy"));
+        let vim = Fake { under: Some(vec!["vim a.md".into()]), ..fake(vec![found(shell())]) };
+        assert!(allow(&vim, "t-vim").unwrap_err().to_string().contains("vim a.md") && !may("t-vim"));
+        assert!(allow(&fake(vec![Lookup::Gone]), "t-gone").is_err());
+        assert!(allow(&fake(vec![found(brain("idle"))]), "t-runs").is_err() && !may("t-runs"));
+        let line = fake(vec![found(shell())]);
+        *line.prompts.borrow_mut() = vec![Some("% rm -r boats")];
+        assert!(allow(&line, "t-line").is_ok() && may("t-line") && line.did.borrow().is_empty());
+    }
+
     /// The mode of a real terminal, as a line editor sets it and gives it back.
     #[test]
     fn a_line_editor_is_known_by_its_terminals_mode() {
@@ -447,20 +624,42 @@ pub(crate) mod tests {
             assert_eq!(libc::openpty(&mut a, &mut b, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()), 0);
             (File::from_raw_fd(a), File::from_raw_fd(b))
         };
-        assert!(line_mode(&b).unwrap(), "as a program finds it");
-        let set = |icanon: bool| unsafe {
+        assert!(!edits(&b).unwrap(), "as a program finds it");
+        let set = |local: libc::tcflag_t, input: libc::tcflag_t| unsafe {
             let mut m = std::mem::MaybeUninit::<libc::termios>::uninit();
             assert_eq!(libc::tcgetattr(b.as_raw_fd(), m.as_mut_ptr()), 0);
             let mut m = m.assume_init();
-            m.c_lflag = if icanon { m.c_lflag | libc::ICANON } else { m.c_lflag & !libc::ICANON };
+            m.c_lflag = m.c_lflag & !(libc::ICANON | libc::ECHO) | local;
+            m.c_iflag = m.c_iflag & !(libc::INLCR | libc::ICRNL) | input;
             assert_eq!(libc::tcsetattr(b.as_raw_fd(), libc::TCSANOW, &m), 0);
         };
-        set(false);
-        assert!(!line_mode(&b).unwrap(), "at a prompt");
-        set(true);
-        assert!(line_mode(&b).unwrap());
+        for (local, input, at_prompt, what) in [
+            (0, libc::ICRNL | libc::INLCR, true, "zsh"),
+            (0, 0, true, "bash"),
+            (libc::ICANON | libc::ECHO, libc::ICRNL, false, "a profile, a loop, a `read`"),
+            (libc::ICANON, libc::ICRNL, false, "`read -s`"),
+            (libc::ECHO, libc::ICRNL, false, "`read -k 1`, as an update of the profile's asks"),
+            (0, libc::ICRNL, false, "`read -s -k 1`"),
+        ] {
+            set(local, input);
+            assert_eq!(edits(&b).unwrap(), at_prompt, "{what}");
+        }
         // What is no terminal, or can't be found, says neither.
-        assert!(line_mode(&File::open("/dev/null").unwrap()).is_err() && reads_a_line(u32::MAX.into()).is_err());
+        assert!(edits(&File::open("/dev/null").unwrap()).is_err() && tty_of(u32::MAX.into()).is_err() && never_typed_in(u32::MAX.into(), Path::new("/dev/null")).is_err());
+    }
+
+    /// Read since its shell began, or not.
+    #[test]
+    fn a_terminal_nobody_typed_in_was_last_read_before_its_shell_began() {
+        let file = std::env::temp_dir().join(format!("tower-tty-{}-{}", std::process::id(), line!()));
+        std::fs::write(&file, "x").unwrap();
+        let read = |at: std::time::SystemTime| File::options().write(true).open(&file).unwrap().set_times(std::fs::FileTimes::new().set_accessed(at)).unwrap();
+        let me = u64::from(std::process::id());
+        read(std::time::UNIX_EPOCH + Duration::from_secs(1_000));
+        assert!(never_typed_in(me, &file).unwrap());
+        read(std::time::SystemTime::now());
+        assert!(!never_typed_in(me, &file).unwrap());
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]

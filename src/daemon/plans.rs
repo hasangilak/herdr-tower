@@ -225,6 +225,18 @@ struct Not {
 /// Findings the user is about to be told of: (the plan, the findings).
 pub type Waiting = Vec<(String, Vec<String>)>;
 
+/// The planner whose shell stands in `address` is started at the next look
+/// (`brains::start_here`). False: no plan misses one there.
+pub fn start_now(address: &str) -> bool {
+    let Some(me) = RUNNING.get() else { return false };
+    let Some(id) = lock(&me.book).plans.iter().find(|p| p.is_open() && p.address.as_deref() == Some(address)).map(|p| p.id.clone()) else { return false };
+    let known = lock(&me.back).get_mut(&id).map(|b| (b.next_ms, b.waits_ms) = (0, None)).is_some();
+    if known {
+        super::brains::planner_down(&plans::planner_name(&id), None, None);
+    }
+    known
+}
+
 /// What waits for the user of the plans' findings, for the line that goes
 /// with their request (asked in `space`, or of the tower): `Plans::waiting`.
 pub fn waiting(space: Option<&str>) -> Option<(String, Waiting)> {
@@ -637,7 +649,7 @@ impl Plans {
         let over: Vec<String> = lock(&self.back).iter().filter(|(id, b)| !b.busy && !has.contains(id)).map(|(id, _)| id.clone()).collect();
         for id in over {
             lock(&self.back).remove(&id);
-            super::brains::planner_down(&plans::planner_name(&id), None);
+            super::brains::planner_down(&plans::planner_name(&id), None, None);
         }
     }
 
@@ -676,7 +688,7 @@ impl Plans {
                 b.failed += 1;
                 b.next_ms = now() + crate::brains::backoff_ms(b.failed);
                 if b.failed >= crate::brains::TELL_AFTER {
-                    super::brains::planner_down(&plans::planner_name(id), Some("it ends again soon after it is started"));
+                    super::brains::planner_down(&plans::planner_name(id), Some("it ends again soon after it is started"), None);
                 }
             }
             if b.busy || now() < b.next_ms {
@@ -688,6 +700,7 @@ impl Plans {
         let (me, id, address) = (self.clone(), id.to_string(), address.to_string());
         let work = move || {
             let _hands = lock(&me.hands);
+            let began = now();
             let r = (me.world.back)(&p, &address);
             let mut back = lock(&me.back);
             let b = back.entry(id.clone()).or_default();
@@ -695,16 +708,17 @@ impl Plans {
             let waits = b.waits_ms.take();
             match r {
                 // Nothing was typed: no try, and again soon.
-                Err(e) if e.is::<brain::start::NotYet>() => {
+                Err(ref e) if let Some(n) = e.downcast_ref::<brain::start::NotYet>() => {
                     let since = *b.waits_ms.insert(waits.unwrap_or_else(now));
                     b.next_ms = now() + crate::brains::AGAIN_MS;
-                    eprintln!("[plans] {id}: the planner isn't started yet: {e:#}");
+                    eprintln!("[plans] {id}: the planner isn't started yet: {n}");
                     if now().saturating_sub(since) >= crate::brains::STARTING_MS {
-                        super::brains::planner_down(&plans::planner_name(&id), Some(&format!("nothing is typed there for minutes now: {e:#}")));
+                        super::brains::planner_down(&plans::planner_name(&id), Some(&format!("nothing is typed there for minutes now: {n}")), n.left.as_deref());
                     }
                 }
                 Ok(own) => {
-                    b.since_ms = now();
+                    // (`back` waits a minute for it: the user isn't to be told so much later.)
+                    b.since_ms = began;
                     drop(back);
                     eprintln!("[plans] {id}: the planner runs again ({address}), {}", if own { "in its own conversation" } else { "as a new one" });
                     if !own {
@@ -715,7 +729,7 @@ impl Plans {
                     b.failed += 1;
                     eprintln!("[plans] {id}: the planner didn't start again: {e:#}");
                     if b.failed >= crate::brains::TELL_AFTER {
-                        super::brains::planner_down(&plans::planner_name(&id), Some(&format!("{e:#}")));
+                        super::brains::planner_down(&plans::planner_name(&id), Some(&format!("{e:#}")), None);
                     }
                 }
             }
@@ -754,9 +768,9 @@ impl Plans {
             (runs, long)
         };
         if runs {
-            super::brains::planner_down(&name, None);
+            super::brains::planner_down(&name, None, None);
         } else if long {
-            super::brains::planner_down(&name, Some(&format!("it has been starting for minutes: {}", (self.world.stuck)(address))));
+            super::brains::planner_down(&name, Some(&format!("it has been starting for minutes: {}", (self.world.stuck)(address))), None);
         }
     }
 
@@ -1569,6 +1583,8 @@ mod tests {
         facts: Mutex<Facts>,
         /// Starting a planner fails, with this.
         fails: Mutex<Option<String>>,
+        /// How long `back` waits for a planner, in ms.
+        waits_ms: Mutex<u64>,
         started: Mutex<Vec<String>>,
         stopped: Mutex<Vec<String>>,
         told: Mutex<Vec<(String, String)>>,
@@ -1621,9 +1637,10 @@ mod tests {
                 }),
                 back: Arc::new(move |p, t| {
                     lock(&f.back).push(format!("{} in {t}", p.id));
+                    thread::sleep(Duration::from_millis(*lock(&f.waits_ms)));
                     if let Some(why) = lock(&f.fails).clone() {
                         if why.contains("is busy") {
-                            return Err(brain::start::NotYet(why).into());
+                            return Err(brain::start::NotYet::new(why).into());
                         }
                         bail!("{why}");
                     }
@@ -1844,10 +1861,14 @@ mod tests {
             b.waits_ms = since;
             b.next_ms = 0;
         }
-        // At its prompt: started, and nothing is left of it.
-        *lock(&fake.fails) = None;
+        // At its prompt: started, and nothing is left of it. (The three minutes until the user is told count from then
+        // on, not from the end of the minute that it is waited for.)
+        (*lock(&fake.fails), *lock(&fake.waits_ms)) = (None, 40);
+        let before = now();
         plans.look_at("p1", "tw-pl");
+        let since = lock(&plans.back)["p1"].since_ms;
         assert!(lock(&plans.back)["p1"].waits_ms.is_none() && lock(&plans.back)["p1"].failed == 0);
+        assert!(since >= before && now() - since >= 40, "since it was begun");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1926,7 +1947,7 @@ mod tests {
         };
         assert_eq!(quick(gone, || anyhow::anyhow!("it ended as soon as it was started")), (true, 2));
         assert_eq!(quick("Killed: 9", || anyhow::anyhow!("it ended as soon as it was started")), (false, 1));
-        assert_eq!(quick(gone, || brain::start::NotYet("the shell is busy".into()).into()), (false, 1), "nothing was typed: what stands there is from before");
+        assert_eq!(quick(gone, || brain::start::NotYet::new("the shell is busy").into()), (false, 1), "nothing was typed: what stands there is from before");
         let (r, starts) = tries(&[(shell(), "Killed: 9")], Some("c-1"));
         assert!(r.is_err() && starts == [own], "for another reason: it is tried again with its conversation");
         assert_eq!(tries(&[(brain("idle"), "")], None), (Ok(false), vec![None]));

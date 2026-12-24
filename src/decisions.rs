@@ -4594,6 +4594,8 @@ pub enum Act {
     Always { kind: String, yes: bool, label: String },
     /// Taken in, nothing to do (Herdr not answering: the user restarts it).
     Noted { label: String },
+    /// One of the tower's own agents is started in `terminal`, over what stands at the prompt there.
+    StartThere { terminal: String, label: String },
     /// A plan's question is answered: written into the plan.
     Plan { plan: String, question: String, answer: String, label: String },
     /// More for a merge card's PRs: each session gets its PRs' message (address, text); the card stays open for the merge.
@@ -4814,6 +4816,11 @@ pub fn act(d: &Decision, body: &Value, submit: bool) -> Result<Act> {
                 (None, None) => bail!("give {{\"choice\": 0}} (look into it) or {{\"choice\": 1}} (dismiss)"),
             };
             Ok(Act::ClaudeCode { version, look, label })
+        }
+        // One of the tower's own agents, on the button that says so and on nothing else.
+        Kind::Choice if d.why == BRAINS_WHY && choice.is_some_and(|n| option(n).is_ok_and(|o| o.text.starts_with(crate::brains::START))) => {
+            let o = option(choice.unwrap_or_default())?;
+            Ok(Act::StartThere { terminal: o.text[crate::brains::START.len()..].to_string(), label: o.label.trim().to_string() })
         }
         // Herdr not answering, a disk almost full, a session not as it was after its update, a tower that doesn't start: the user sees to it; nothing is sent, nothing done.
         Kind::Choice if d.why == HERDR_WHY || d.why == DISK_WHY || d.why == RESTART_WHY || d.why == BRAINS_WHY => {
