@@ -601,7 +601,7 @@ impl Asks {
         }
         eprintln!("[questions] {address}: the answer to {} isn't in: {e:#}", g.reply.set);
         if self.not_there(&g) {
-            self.look_for(&g.reply.set, None);
+            self.look_for(&g, None);
         }
         // (The user has heard by now, unless it is there: whoever reads this says it no more, `heard`.)
         if waited { Ok(Went::Not) } else { Err(if not_taken { e } else { anyhow::anyhow!("{e:#} {TOLD}") }) }
@@ -692,8 +692,8 @@ impl Asks {
     /// The answer `g` was typed, and its card says so: is it there already? Else it is looked for.
     pub(super) fn look_first(&self, g: &Going) {
         match self.is_there(g) {
-            Err(NoWord) => self.look_for(&g.reply.set, None),
-            Ok(Some(false)) => self.look_for(&g.reply.set, Some(false)),
+            Err(NoWord) => self.look_for(g, None),
+            Ok(Some(false)) => self.look_for(g, Some(false)),
             Ok(said) => {
                 self.is_in(g, In::of(said), None);
             }
@@ -706,8 +706,9 @@ impl Asks {
         // (As its card has it, with its answers.)
         let card = self.get(&set.id);
         let reply = Reply::to(card.as_ref().unwrap_or(set), text, None, &SessionStatus::Blocked, true, since_ms);
-        self.keep_going(Going::new(&set.session, reply, String::new(), since_ms));
-        self.look_for(&set.id, None);
+        let g = Going::new(&set.session, reply, String::new(), since_ms);
+        self.keep_going(g.clone());
+        self.look_for(&g, None);
     }
 
     fn keep_going(&self, g: Going) {
@@ -886,18 +887,20 @@ impl Asks {
         });
     }
 
-    /// Looks for the answer to `set` until it is there, for as long as one
-    /// may take; what then becomes of it (the head of this file). `last`: what
-    /// a look before these said.
-    pub(super) fn look_for(&self, set: &str, last: Option<bool>) {
-        self.looks_for(set, last, false);
+    /// Looks for the answer `g` until it is there, for as long as one may
+    /// take; what then becomes of it (the head of this file). `last`: what a
+    /// look before these said. For `g` alone: the next answer to its question
+    /// has a look of its own, once it is typed.
+    pub(super) fn look_for(&self, g: &Going, last: Option<bool>) {
+        self.looks_for(g, last, false);
     }
 
     /// `look_for`. `stopped`: the last run typed it, and stopped before it knew.
-    fn looks_for(&self, set: &str, last: Option<bool>, stopped: bool) {
-        let (me, set) = (self.clone(), set.to_string());
+    fn looks_for(&self, g: &Going, last: Option<bool>, stopped: bool) {
+        let (me, one) = (self.clone(), g.clone());
         std::thread::spawn(move || {
-            let Some(g) = me.going(&set) else { return };
+            let set = one.reply.set.clone();
+            let Some(g) = me.going(&set).filter(|now| now.is(&one)) else { return };
             if g.dialog() {
                 return me.look_at_dialog(&g);
             }
@@ -1331,7 +1334,7 @@ impl Asks {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).going = stay.clone();
         self.save();
         for g in stay {
-            self.looks_for(&g.reply.set, None, true);
+            self.looks_for(&g, None, true);
         }
     }
 }
@@ -3815,6 +3818,28 @@ mod tests {
             let times = |words: &str| told.iter().map(|l| l.matches(words).count()).sum::<usize>();
             assert_eq!((times(NO), times(THIRD)), (usize::from(way != "is in"), usize::from(way.ends_with("a third"))), "{what}: {told:#?}");
         }
+    }
+
+    /// An answer was lost, and the look for it begins only as the next one is typed: that look is for the first one. The
+    /// next one is there, a third stood beside it, and the card is open for that.
+    #[test]
+    fn a_look_for_one_answer_never_takes_the_next_one() {
+        let mut s = shed(&says(&[Some(true)]));
+        s.a.arrivals.read = Duration::ZERO;
+        let (q, card) = s.asked("tw-land198");
+        let now = crate::history::now_ms();
+        let first = Going { back_ms: Some(now), ..Going::new(&q.session, Reply::to(&s.a.get(&q.id).unwrap(), YES, None, &SessionStatus::Idle, true, now), YES.into(), now - 1_000) };
+        let (a, id) = (s.a.clone(), q.id.clone());
+        s.a.types = types_with(move |_: &str, _: &str| {
+            assert!(a.answer(&id, &own(NO), true).unwrap_err().is::<FirstThere>());
+            a.look_for(&first, None);
+            nap(60);
+            Ok(())
+        });
+        s.answer(&q, "By length, then.").unwrap();
+        until(|| s.back(&q, &card));
+        nap(60);
+        assert!(s.back(&q, &card) && s.d.get(&card).unwrap().options.iter().any(|o| o.label == NO), "{:?}", s.d.get(&card));
     }
 
     /// A newer answer in the words that the card offers already is their word all the same, and comes back.
