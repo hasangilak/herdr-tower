@@ -3899,6 +3899,9 @@ impl Asks {
             bail!("{address} shows no question it can answer now")
         };
         let mut now = *now;
+        // (As its card goes, also where only the session was named.)
+        let own = self.inner.lock().unwrap_or_else(|e| e.into_inner()).own_id(&now);
+        now.id = own.unwrap_or(now.id);
         // An answer is for the command it was given for: two prompts can show the same lines, and so have one id.
         if let Some(k) = &known
             && (k.id != now.id || !questions::same_command(k, &now))
@@ -10891,9 +10894,12 @@ pub(super) mod tests {
             assert_eq!((&lost.id, &lost.command), (&now.id, &two.command), "{what}");
             escalate_perm(&a, &now);
             assert!(d.for_question(&now.id)[0] != card && !d.get(&card).unwrap().unanswered(), "{what}: a card of its own");
-            // And a yes to this one is typed. (No terminal here.)
-            let e = a.answer(&now.id, &ans0(), true).unwrap_err().to_string();
-            assert!(e.starts_with("stopped at the prompt"), "{what}: {e}");
+            // And a yes to this one is typed, also where only its session is named. (No terminal here: its card says so.)
+            for target in ["t37", now.id.as_str()] {
+                let e = a.answer(target, &ans0(), true).unwrap_err().to_string();
+                let phase = a.get(&now.id).unwrap().state.phase;
+                assert!(e.starts_with("stopped at the prompt") && matches!(phase, Phase::Failed { .. }), "{what}, {target}: {e}, {phase:?}");
+            }
             let third = a.upsert(of("node scripts/sort.js", is, warns));
             assert!(third.id != now.id && third.id != one.id && third.state.decision == Decision::Deciding, "{what}");
             // The tower's own, on the first one: decided by then, or a word that comes late.
