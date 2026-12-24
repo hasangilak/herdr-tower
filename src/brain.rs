@@ -215,8 +215,7 @@ pub fn settle(address: &str) {
 }
 
 /// The keys that answer "yes" to a folder-trust question on screen, if one
-/// is showing: Claude Code's ("Yes, I trust this folder", sometimes below a
-/// highlighted "No, exit") and Codex's.
+/// is showing (`trust_keys`).
 fn trust_answer(screen: &str) -> Option<Vec<&'static str>> {
     trust_keys(screen, true)
 }
@@ -240,9 +239,32 @@ pub fn trust_reply(text: &str) -> Option<bool> {
     }
 }
 
-/// The keys that pick its yes (`yes`) or its no on a folder-trust question
-/// on screen ("Yes, I trust this folder" / "No, exit"), from where its
-/// cursor is. None: no such question shows.
+/// What Claude Code asks before it runs in a folder, by version: "Do you
+/// trust the files in this folder?" (Yes, proceed / No, exit), "Quick safety
+/// check: Is this a project you created or one you trust?", and from 2.1.358
+/// on "Trust this folder?" (both: Yes, I trust this folder / No, exit).
+/// Codex has the last one's words too, over options of its own.
+fn asks_about_folder(dialog: &str) -> bool {
+    let (text, low) = (one_line(dialog), one_line(&dialog.to_lowercase()));
+    // (With its capital: "Add and trust this folder?" is about one more folder.)
+    text.contains("Trust this folder?") || low.contains(OLD_QUESTION) || low.contains("is this a project you created or one you trust?")
+}
+
+const OLD_QUESTION: &str = "do you trust the files in this folder?";
+
+/// A terminal breaks a line anywhere between two words.
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The keys that pick its yes (`yes`) or its no on Claude Code's question
+/// whether it may trust the folder it starts in, from where its cursor is.
+/// None: that question doesn't show, or it looks different by now.
+///
+/// It is known by its own words and its own two options, one under the other,
+/// and by nothing less: a yes and the word trust stand in others as well
+/// ("Allow external CLAUDE.md file imports?", "Only use Claude Code with files
+/// you trust", "Yes, allow external imports"), and those are the user's.
 ///
 /// Only the dialog at the bottom of the screen counts: from its cursor up to
 /// the rule over it (no rule: the whole screen). The conversation above it
@@ -252,38 +274,40 @@ pub fn trust_reply(text: &str) -> Option<bool> {
 /// that dialog.
 pub fn trust_keys(screen: &str, yes: bool) -> Option<Vec<&'static str>> {
     let all: Vec<&str> = screen.lines().collect();
-    let (rule, last_cursor) = dialog(&all)?;
+    let (rule, cursor) = dialog(&all)?;
     let top = rule.map_or(0, |i| i + 1);
-    let lines = &all[top..];
-    if !lines.iter().any(|l| l.to_lowercase().contains("trust")) {
-        return None;
-    }
+    let (lines, cursor) = (&all[top..], cursor - top);
     // An option's words, past its cursor and its number ("❯ 1. Yes, …").
     let option = |l: &str| {
         let l = l.trim_start().trim_start_matches(['❯', '›', '>']).trim_start();
-        l.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ')').trim_start().to_lowercase()
+        one_line(l.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ')')).to_lowercase()
     };
-    // Its no leaves Claude Code. Other questions have a yes and speak of trust as well ("Allow external CLAUDE.md
-    // file imports?", "Yes, allow external imports"): those are the user's.
-    let leaves = |l: &str| l.starts_with("no") && (l.contains("exit") || l.contains("trust") || l.contains("quit"));
-    if !lines.iter().any(|l| leaves(&option(l))) {
+    // (In a worktree: "… and its repository".)
+    let trusts = |o: &str| o.strip_prefix("yes, i trust this folder").is_some_and(|rest| rest.is_empty() || rest.starts_with(" and its"));
+    let of = |is: &dyn Fn(&str) -> bool| lines.iter().rposition(|l| is(&option(l)));
+    let (old, no) = (of(&|o| o == "yes, proceed"), of(&|o| o == "no, exit")?);
+    let its_yes = of(&trusts).or(old)?;
+    let (first, last) = (its_yes.min(no), its_yes.max(no));
+    if ![first, last].contains(&cursor) || lines[first + 1..last].iter().any(|l| !l.trim().is_empty()) {
         return None;
     }
-    let yes = lines.iter().rposition(|l| {
-        let l = option(l);
-        if yes {
-            l.starts_with("yes") && (l.contains("trust") || l.contains("proceed") || l.contains("allow"))
-        } else {
-            leaves(&l)
-        }
-    })?;
-    // Its cursor: the dialog's, the last on the screen.
-    let cursor = last_cursor - top;
-    Some(match cursor.cmp(&yes) {
-        std::cmp::Ordering::Less => std::iter::repeat_n("down", yes - cursor).chain(["enter"]).collect(),
-        std::cmp::Ordering::Greater => std::iter::repeat_n("up", cursor - yes).chain(["enter"]).collect(),
+    let question = lines[..first].join("\n");
+    if !asks_about_folder(&question) || (old == Some(its_yes) && !one_line(&question.to_lowercase()).contains(OLD_QUESTION)) {
+        return None;
+    }
+    Some(match cursor.cmp(&if yes { its_yes } else { no }) {
+        std::cmp::Ordering::Less => vec!["down", "enter"],
+        std::cmp::Ordering::Greater => vec!["up", "enter"],
         std::cmp::Ordering::Equal => vec!["enter"],
     })
+}
+
+/// A question that is not whether to trust the folder stands at the bottom of
+/// a screen that speaks of trust: what it asks.
+pub fn other_question(screen: &str) -> Option<String> {
+    let all: Vec<&str> = screen.lines().collect();
+    let (rule, cursor) = dialog(&all)?;
+    if asks_about_folder(&all[rule? + 1..cursor].join("\n")) { None } else { asked_on(screen) }
 }
 
 /// The dialog at the bottom of a screen: where the rule over it is, if there
@@ -1146,7 +1170,10 @@ mod tests {
         let screen = " Quick safety check: Is this a project you created or one you trust?\n ❯ No, exit\n   Yes, I trust this folder\n Enter to confirm";
         // Its no, too: already under the cursor.
         assert_eq!(trust_keys(screen, false), Some(vec!["enter"]));
-        assert_eq!(trust_keys(" ❯ Yes, I trust this folder\n   No, exit\n Enter to confirm", false), Some(vec!["down", "enter"]));
+        let turned = " Is this a project you created or one you trust?\n ❯ Yes, I trust this folder\n   No, exit\n Enter to confirm";
+        assert_eq!(trust_keys(turned, false), Some(vec!["down", "enter"]));
+        // Its options without its question over them: nobody can tell what they answer.
+        assert_eq!(trust_keys(" ❯ Yes, I trust this folder\n   No, exit\n Enter to confirm", false), None);
         assert_eq!(trust_keys("no question here", true), None);
         for (t, want) in [("yes", Some(true)), ("Yes, trust it", Some(true)), ("y", Some(true)), ("trust it.", Some(true)), ("No", Some(false)), ("No, exit", Some(false)), ("don't", Some(false)), ("archive the old notes", None), ("About \"May it trust the folder?\": the user decided: Yes, trust it.", Some(true)), ("About \"Trust it?\": the user says: no, leave it", Some(false)), ("About \"Trust it?\": the user decided: Later.", None)] {
             assert_eq!(trust_reply(t), want, "{t}");
@@ -1155,6 +1182,25 @@ mod tests {
         let screen = " Do you trust the files in this folder?\n ❯ 1. Yes, proceed\n   2. No, exit";
         assert_eq!(trust_answer(screen), Some(vec!["enter"]));
         assert_eq!(trust_answer("Welcome to Claude Code"), None);
+        // Its words over other options, its options under other words, a third thing between them, a cursor elsewhere.
+        let old = " Do you trust the files in this folder?\n ❯ 1. Yes, proceed\n   2. No, exit";
+        for (what, other) in [
+            ("another yes", old.replace("Yes, proceed", "Yes, allow it")),
+            ("another no", old.replace("No, exit", "No, continue without its permissions")),
+            ("another question", old.replace("Do you trust the files in this folder?", "Proceed only with files you trust?")),
+            ("the old yes under the new words", old.replace("Do you trust the files in this folder?", "Trust this folder?")),
+            ("one between them", old.replace("\n   2.", "\n   2. Yes, and never ask again\n   3.")),
+            ("a third one, chosen", old.replace("❯ 1.", "  1.") + "\n ❯ 3. Learn more"),
+            ("one more folder", " Add and trust this folder?\n ❯ Yes, add it\n   No, exit".into()),
+            ("one more folder, the same yes", " Add and trust this folder?\n ❯ Yes, I trust this folder\n   No, exit".into()),
+            ("Codex", " Trust this folder? Codex can read, edit, and run files here.\n › 1. Trust and continue\n   2. Open restricted".into()),
+            ("Codex, full access", " Exercise caution: only with folders you trust.\n › 1. Yes, continue anyway\n   2. Go back without enabling full access".into()),
+        ] {
+            assert_eq!((trust_keys(&other, true), trust_keys(&other, false)), (None, None), "{what}: {other}");
+        }
+        // A narrow terminal breaks the question; a worktree's yes says more.
+        let broken = " Quick safety check: Is this a project you\n created or one you trust?\n\n ❯ No, exit\n   Yes, I trust this folder and its repository\n\n enter to confirm";
+        assert_eq!((trust_keys(broken, true), trust_keys(broken, false)), (Some(vec!["down", "enter"]), Some(vec!["enter"])));
         // As 2.1.358 asks it, under the line that started it.
         let screen = format!("% cd /w/shop && claude\n{}\n Trust this folder?\n /w/shop\n Files here can run code without asking. Learn more\n ❯ No, exit\n   Yes, I trust this folder\n enter to confirm · esc to cancel\n", "─".repeat(60));
         assert_eq!(trust_answer(&screen), Some(vec!["down", "enter"]));
@@ -1164,6 +1210,13 @@ mod tests {
             "─".repeat(60)
         );
         assert_eq!((trust_keys(&imports, true), trust_keys(&imports, false)), (None, None));
+        // One that nobody knows, with trust in it and options much like it.
+        let unknown = format!("{}\n  Let this project run its own tools?\n  Say yes only in a folder you trust.\n  ❯ Yes, allow and trust them\n    No, exit\n", "─".repeat(60));
+        assert_eq!((trust_keys(&unknown, true), trust_keys(&unknown, false)), (None, None));
+        // What a session's notice calls it: not the folder's.
+        assert_eq!(super::other_question(&imports).as_deref(), Some("Allow external CLAUDE.md file imports?"));
+        assert_eq!(super::other_question(&unknown).as_deref(), Some("Let this project run its own tools?"));
+        assert_eq!(super::other_question(&screen), None);
         // The card says which question that is.
         assert_eq!(super::asked_on(&imports).as_deref(), Some("Allow external CLAUDE.md file imports?"));
         assert_eq!(super::asked_on(&screen).as_deref(), Some("Trust this folder?"));

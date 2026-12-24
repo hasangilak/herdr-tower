@@ -44,6 +44,21 @@ struct Seen {
     brain: Option<String>,
 }
 
+/// Whether a question stands on a screen whose folder question was answered.
+fn still_asks(screen: &str) -> bool {
+    brain::trust_keys(screen, true).is_some() || brain::other_question(screen).is_some()
+}
+
+/// What a session that waits at its first-run question is told with: the
+/// question (for its tower), the words said, and its job's line. Not every one
+/// that speaks of trust is whether to trust the folder.
+fn first_question(screen: &str, name: &str, folder: &str) -> (String, String, String) {
+    match brain::other_question(screen) {
+        Some(q) => (format!("\"{q}\""), format!("{name} is asking: {q}"), format!("asks: {q}")),
+        None => (format!("may it trust the folder {folder}?"), format!("{name} is asking whether to trust its folder."), "asks to trust its folder".into()),
+    }
+}
+
 impl Seen {
     /// A terminal's facts from one look at it, on what the radar knew
     /// (`before`). Herdr describes a terminal in two shapes: whole (`hc get`,
@@ -490,8 +505,10 @@ impl Watches {
 
 /// How a session stands with its folder-trust question (`Radar::trust_check`).
 enum Trusted {
-    /// Nothing more to wait for: it reports a status, is gone, or its question was answered or passed on.
+    /// Nothing more to wait for: it reports a status, is gone, or its question was passed on.
     Over,
+    /// The tower said yes to it. What stands there next may be a question of its own.
+    Answered,
     /// It shows none, and reports no status yet.
     NotYet,
     /// It shows one that is the tower's to answer, and somebody else is at its terminal.
@@ -858,7 +875,7 @@ impl Radar {
             // A watched terminal here that never reported a status may be
             // stuck on a first-run question.
             for w in self.watches.all().into_iter().filter(|w| !w.contains('/')) {
-                let _ = self.trust_check(&w);
+                let _ = self.trust_check(&w, false);
             }
             // A watched remote terminal may sit on a machine that isn't listed (yet), or none is polled.
             for w in self.watches.remote().into_iter().filter(|w| !read.contains(w)) {
@@ -1216,12 +1233,14 @@ impl Radar {
         let me = self.clone();
         let address = address.to_string();
         thread::spawn(move || {
-            let mut looks = 0;
+            let (mut looks, mut answered) = (0, false);
             while looks < 12 {
                 thread::sleep(Duration::from_secs(4));
-                match me.trust_check(&address) {
+                match me.trust_check(&address, answered) {
                     Trusted::Over => return,
                     Trusted::NotYet => looks += 1,
+                    // (Another question may stand right behind it, and that one is the user's.)
+                    Trusted::Answered => (looks, answered) = (looks + 1, true),
                     // (Its question is there, and somebody else at its terminal: that is no look.)
                     Trusted::Later => {}
                 }
@@ -1230,7 +1249,8 @@ impl Radar {
     }
 
     /// Whether a session still has to get past its folder-trust question.
-    fn trust_check(&self, address: &str) -> Trusted {
+    /// `answered`: the tower said yes to it already, so its words may still stand above.
+    fn trust_check(&self, address: &str, answered: bool) -> Trusted {
         let Some(t) = hc::get(address) else { return Trusted::Over };
         if t["state"] != "live" || hc::status_word(&t).is_some() {
             return Trusted::Over;
@@ -1240,25 +1260,27 @@ impl Radar {
         if !screen.contains("trust") {
             return Trusted::NotYet;
         }
+        if answered && !still_asks(&shown) {
+            return Trusted::NotYet;
+        }
         let name = hc::spoken_name(&t);
         let folder = t["cwd"].as_str().unwrap_or("its folder");
         // A folder the tower made for it: the tower's to say yes to, nobody is asked.
         if super::asks::trust_prompt(&shown, folder) == Some(super::asks::Trust::Answer) {
             match super::asks::trust_ours(address, &name, &shown, folder) {
-                super::asks::Ours::Answered => return Trusted::Over,
+                super::asks::Ours::Answered => return Trusted::Answered,
                 super::asks::Ours::Later => return Trusted::Later,
                 super::asks::Ours::Users => {}
             }
         }
+        let (asks, speech, job) = first_question(&shown, &name, folder);
         let report = Pending {
             address: address.to_string(),
             name: name.clone(),
             space: crate::spaces::space_of(&t),
             status: "blocked".into(),
-            msg: format!(
-                "[watch] {address} ({name}) is waiting on its first-run question: may it trust the folder {folder}? It can't start until someone answers. Ask me before you answer it."
-            ),
-            speech: format!("{name} is asking whether to trust its folder."),
+            msg: format!("[watch] {address} ({name}) is waiting on its first-run question: {asks} It can't start until someone answers. Ask me before you answer it."),
+            speech,
             kind: "alert".into(),
             at_ms: crate::history::now_ms(),
             ..Default::default()
@@ -1267,7 +1289,7 @@ impl Radar {
         let watched = self.watches.watched(address);
         if self.watches.fire(address, true, move |_| r).is_some() {
             let a = address.to_string();
-            crate::history::later(move || crate::history::job_update(&a, crate::history::JobState::Blocked, "asks to trust its folder"));
+            crate::history::later(move || crate::history::job_update(&a, crate::history::JobState::Blocked, &job));
         } else if !watched {
             self.watches.owe(report);
         }
@@ -1874,6 +1896,25 @@ mod tests {
 
     /// The tower starts while a side question's panel stands somewhere: that session isn't blocked, so nothing is
     /// told of it. With anything else there it is.
+    /// Not every first-run question with trust in it is the folder's: what is told of it is its own words. And
+    /// one right behind the folder's, which the tower answered, isn't lost: the look goes on.
+    #[test]
+    fn a_first_run_question_is_told_in_its_own_words() {
+        let rule = "─".repeat(60);
+        let imports = format!("{rule}\n  Allow external CLAUDE.md file imports?\n  Only use this with files you trust.\n  ❯ No, disable external imports\n    Yes, allow external imports\n");
+        let folder = format!("{rule}\n Trust this folder?\n /w/shop\n ❯ No, exit\n   Yes, I trust this folder\n");
+        let (asks, speech, job) = super::first_question(&imports, "The shop session", "/w/shop");
+        assert_eq!(asks, "\"Allow external CLAUDE.md file imports?\"");
+        assert_eq!((speech.as_str(), job.as_str()), ("The shop session is asking: Allow external CLAUDE.md file imports?", "asks: Allow external CLAUDE.md file imports?"));
+        let codex = " Trust this folder? Codex can read, edit, and run files here.\n › 1. Trust and continue\n   2. Open restricted";
+        for screen in [folder.as_str(), codex] {
+            assert!(super::first_question(screen, "The shop session", "/w/shop").0.contains("may it trust the folder /w/shop?"), "{screen}");
+        }
+        assert!(super::still_asks(&format!("{folder}{imports}")) && super::still_asks(&folder));
+        // Its words above the prompt are none any more.
+        assert!(!super::still_asks(&format!("{folder}{rule}\n❯ \n{rule}\n")) && !super::still_asks(" Trust this folder?\n starting"));
+    }
+
     #[test]
     fn at_a_start_a_side_questions_panel_blocks_nobody() {
         use super::{SessionStatus, at_start};
