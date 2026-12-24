@@ -853,6 +853,9 @@ pub struct Down {
     pub name: String,
     pub space: Option<String>,
     pub why: String,
+    /// The terminal where something waits for an answer: the card says what
+    /// (`brain::stuck_at`).
+    pub at: Option<String>,
 }
 
 /// The one card about all of them.
@@ -1310,7 +1313,7 @@ mod tests {
 
     #[test]
     fn one_card_names_every_tower_that_does_not_start() {
-        let d = |name: &str, space: Option<&str>, why: &str| Down { name: name.into(), space: space.map(String::from), why: why.into() };
+        let d = |name: &str, space: Option<&str>, why: &str| Down { name: name.into(), space: space.map(String::from), why: why.into(), at: None };
         assert!(down_card(&[]).is_none());
         let one = down_card(&[d("tower", None, "vim runs in its terminal (t1)")]).unwrap();
         assert_eq!(one.title, "The main tower (tower) doesn't start");

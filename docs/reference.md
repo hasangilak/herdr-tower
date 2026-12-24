@@ -693,7 +693,10 @@ tower "…"`).
   tower that is only just starting has its program in front but no status
   yet: it gets them a moment later. When one doesn't start after three
   tries, or waits in its start for three minutes, one card says so, and
-  goes once they all run. A tower you stopped (`tower down`, or by ending
+  goes once they all run. At its start the tower answers only whether it
+  trusts its own folder, and that a planner's long conversation goes on
+  whole. Any other question is yours: nothing is pressed, what is meant for
+  that one waits, and the card says what it asks. A tower you stopped (`tower down`, or by ending
   its terminal) stays off.
 - What it gets: the notes about its space's sessions (their finishes,
   their questions, the queue's and the agenda's news), what those

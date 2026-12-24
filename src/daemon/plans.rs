@@ -84,6 +84,8 @@ pub struct World {
     pub waits: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     /// What the user runs in a terminal a planner had.
     pub users: Arc<dyn Fn(&str) -> Option<String> + Send + Sync>,
+    /// What stands on the screen of one that doesn't get through its start, for the user.
+    pub stuck: Arc<dyn Fn(&str) -> String + Send + Sync>,
 }
 
 impl World {
@@ -107,12 +109,13 @@ impl World {
             }),
             waits: Arc::new(move |a: &str| queue.items().iter().any(|i| i.session == a && !matches!(i.state(), super::sendq::ItemState::Parked(_)))),
             users: Arc::new(|a: &str| brain::start::users_program(&brain::start::Real { make: &|| bail!("not made here") }, a)),
+            stuck: Arc::new(brain::stuck_at),
         }
     }
 
     /// Tests start no planner in the user's Herdr, and end none.
     fn none() -> World {
-        World { facts: Arc::new(|_| Facts::default()), space: Arc::new(|_| Facts::default()), start: Arc::new(|_| bail!("no planner runs in a test")), look: Arc::new(hc::lookup), stop: Arc::new(|_| ()), tell: Arc::new(|_, _| bail!("no planner runs in a test")), back: Arc::new(|_, _| bail!("no planner runs in a test")), waits: Arc::new(|_| false), users: Arc::new(|_| None) }
+        World { facts: Arc::new(|_| Facts::default()), space: Arc::new(|_| Facts::default()), start: Arc::new(|_| bail!("no planner runs in a test")), look: Arc::new(hc::lookup), stop: Arc::new(|_| ()), tell: Arc::new(|_, _| bail!("no planner runs in a test")), back: Arc::new(|_, _| bail!("no planner runs in a test")), waits: Arc::new(|_| false), users: Arc::new(|_| None), stuck: Arc::new(|a| format!("something in {a}")) }
     }
 }
 
@@ -738,7 +741,7 @@ impl Plans {
 
     /// A planner that was started again says how it stands (`word`), or nothing
     /// yet: the card about it goes, or comes once that takes minutes.
-    fn came_up(&self, id: &str, word: Option<&str>) {
+    fn came_up(&self, id: &str, address: &str, word: Option<&str>) {
         let name = plans::planner_name(id);
         let (runs, long) = {
             let mut back = lock(&self.back);
@@ -753,7 +756,7 @@ impl Plans {
         if runs {
             super::brains::planner_down(&name, None);
         } else if long {
-            super::brains::planner_down(&name, Some("it has been starting for minutes: something in its terminal may wait for an answer"));
+            super::brains::planner_down(&name, Some(&format!("it has been starting for minutes: {}", (self.world.stuck)(address))));
         }
     }
 
@@ -765,7 +768,7 @@ impl Plans {
                 false => "gone".into(),
             },
             hc::Lookup::Found(t) if t["state"].as_str().is_none_or(|s| s == "live") => {
-                self.came_up(id, hc::status_word(&t).as_deref());
+                self.came_up(id, address, hc::status_word(&t).as_deref());
                 hc::status_word(&t).unwrap_or_else(|| "starting".into())
             }
             hc::Lookup::Found(_) | hc::Lookup::Gone => "gone".into(),
@@ -1577,11 +1580,13 @@ mod tests {
         queued: Mutex<Vec<String>>,
         /// How each terminal stands (none: it is gone; `shell`: Herdr kept only that; `runs x`: the user's).
         stands: Mutex<std::collections::BTreeMap<String, String>>,
+        /// The terminals whose screen was read for the card.
+        read: Mutex<Vec<String>>,
     }
 
     impl Fake {
         fn world(self: &Arc<Self>) -> World {
-            let (q, a, b, c, d, e, s, f, u) = (self.clone(), self.clone(), self.clone(), self.clone(), self.clone(), self.clone(), self.clone(), self.clone(), self.clone());
+            let (k, q, a, b, c, d, e, s, f, u) = (self.clone(), self.clone(), self.clone(), self.clone(), self.clone(), self.clone(), self.clone(), self.clone(), self.clone(), self.clone());
             World {
                 facts: Arc::new(move |_| lock(&a.facts).clone()),
                 space: Arc::new(move |_| Facts { account: None, used: 0.0, out: false, ..lock(&s.facts).clone() }),
@@ -1627,6 +1632,10 @@ mod tests {
                 }),
                 waits: Arc::new(move |t| lock(&q.queued).iter().any(|x| x == t)),
                 users: Arc::new(move |t| lock(&u.stands).get(t).and_then(|w| w.strip_prefix("runs ")).map(String::from)),
+                stuck: Arc::new(move |t| {
+                    lock(&k.read).push(t.to_string());
+                    "it asks something".into()
+                }),
             }
         }
 
@@ -1795,6 +1804,16 @@ mod tests {
         let b = Back { since_ms: 1_000, ..Default::default() };
         assert_eq!([None, Some("blocked"), Some("idle")].map(|w| b.stands(w, 2_000)), [(false, false), (false, false), (true, false)]);
         assert_eq!(b.stands(Some("blocked"), 1_000 + crate::brains::STARTING_MS), (false, true));
+        // At one for minutes: its screen is read for what that is.
+        plans.look_at("p1", "tw-pl");
+        stands("blocked");
+        plans.look_at("p1", "tw-pl");
+        assert!(lock(&fake.read).is_empty(), "it was only just started");
+        lock(&plans.back).get_mut("p1").unwrap().since_ms -= crate::brains::STARTING_MS;
+        plans.look_at("p1", "tw-pl");
+        assert_eq!(*lock(&fake.read), ["tw-pl"]);
+        lock(&plans.back).get_mut("p1").unwrap().since_ms += crate::brains::STARTING_MS;
+        stands("idle");
         // One that stays is no longer watched for it.
         plans.look_at("p1", "tw-pl");
         lock(&plans.back).get_mut("p1").unwrap().since_ms -= crate::brains::STARTING_MS;

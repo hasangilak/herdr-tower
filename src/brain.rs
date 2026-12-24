@@ -252,10 +252,8 @@ pub fn trust_reply(text: &str) -> Option<bool> {
 /// that dialog.
 pub fn trust_keys(screen: &str, yes: bool) -> Option<Vec<&'static str>> {
     let all: Vec<&str> = screen.lines().collect();
-    let cursor_on = |l: &str| l.trim_start().starts_with(['❯', '›', '>']);
-    let rule = |l: &str| l.trim().chars().count() > 10 && l.trim().chars().all(|c| matches!(c, '─' | '━' | '▔' | '╌' | '-'));
-    let last_cursor = all.iter().rposition(|l| cursor_on(l))?;
-    let top = all[..last_cursor].iter().rposition(|l| rule(l)).map_or(0, |i| i + 1);
+    let (rule, last_cursor) = dialog(&all)?;
+    let top = rule.map_or(0, |i| i + 1);
     let lines = &all[top..];
     if !lines.iter().any(|l| l.to_lowercase().contains("trust")) {
         return None;
@@ -286,6 +284,36 @@ pub fn trust_keys(screen: &str, yes: bool) -> Option<Vec<&'static str>> {
         std::cmp::Ordering::Greater => std::iter::repeat_n("up", cursor - yes).chain(["enter"]).collect(),
         std::cmp::Ordering::Equal => vec!["enter"],
     })
+}
+
+/// The dialog at the bottom of a screen: where the rule over it is, if there
+/// is one, and its cursor.
+fn dialog(all: &[&str]) -> Option<(Option<usize>, usize)> {
+    let rule = |l: &str| l.trim().chars().count() > 10 && l.trim().chars().all(|c| matches!(c, '─' | '━' | '▔' | '╌' | '-'));
+    let cursor = all.iter().rposition(|l| l.trim_start().starts_with(['❯', '›', '>']))?;
+    Some((all[..cursor].iter().rposition(|l| rule(l)), cursor))
+}
+
+/// What the dialog at the bottom of a screen asks: its first line, over its
+/// options. None: none stands there (an agent's input has its cursor right
+/// under the rule), or it can't be told where it begins.
+pub fn asked_on(screen: &str) -> Option<String> {
+    let all: Vec<&str> = screen.lines().collect();
+    let (rule, cursor) = dialog(&all)?;
+    let first = all[rule? + 1..cursor].iter().map(|l| l.trim()).find(|l| !l.is_empty())?;
+    Some(crate::gist::cut_at_word(first, 120).to_string())
+}
+
+/// What stands on the screen of one that doesn't get through its start, for the user.
+pub fn stuck_at(address: &str) -> String {
+    stuck_words(address, hc::screen(address).ok().filter(|o| o.code == 0).and_then(|o| asked_on(&o.stdout)))
+}
+
+fn stuck_words(address: &str, asks: Option<String>) -> String {
+    match asks {
+        Some(q) => format!("it asks \"{q}\" in its terminal ({address}), and that is yours to answer"),
+        None => format!("something in its terminal ({address}) may wait for an answer"),
+    }
 }
 
 /// A brain to hand something to.
@@ -1136,6 +1164,16 @@ mod tests {
             "─".repeat(60)
         );
         assert_eq!((trust_keys(&imports, true), trust_keys(&imports, false)), (None, None));
+        // The card says which question that is.
+        assert_eq!(super::asked_on(&imports).as_deref(), Some("Allow external CLAUDE.md file imports?"));
+        assert_eq!(super::asked_on(&screen).as_deref(), Some("Trust this folder?"));
+        assert!(super::stuck_words("t1", super::asked_on(&imports)).contains("it asks \"Allow external CLAUDE.md file imports?\" in its terminal (t1)"));
+        // At its prompt it asks nothing, whatever was said above; nor where nothing says where a dialog begins.
+        let rule = "─".repeat(60);
+        for none in [format!(" Trust this folder?\n{rule}\n❯ \n{rule}\n auto mode on\n"), "% claude\nTrust this folder?\n❯ No, exit\n".into(), "% ".into()] {
+            assert_eq!(super::asked_on(&none), None, "{none}");
+        }
+        assert!(super::stuck_words("t1", None).contains("may wait for an answer"));
     }
 
     #[test]
