@@ -128,17 +128,16 @@ fn titled(shown: &str, title: &str) -> bool {
     shown == title || shown.strip_suffix('…').is_some_and(|head| title.starts_with(head))
 }
 
-/// What the review lists for each tab, in their order: `  Paint:  Green`, a long answer on more lines under it.
-fn reviewed(lines: &[&str]) -> Vec<String> {
+/// What the review lists for each of `tabs`, in their order: `  Paint:  Green`, a long answer on more lines under it
+/// (in a very narrow window all of it stands under `  Paint:`).
+fn reviewed(lines: &[&str], tabs: &[(String, bool)]) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     for l in lines.iter().filter(|l| !l.trim().is_empty()) {
-        match (indent(l), l.split_once(":  "), out.last_mut()) {
-            (2, Some((_, answer)), _) => out.push(answer.trim().to_string()),
-            (_, _, Some(last)) => {
-                last.push(' ');
-                last.push_str(l.trim());
-            }
-            _ => {}
+        let next = l.split_once(":  ").or_else(|| l.strip_suffix(':').map(|t| (t, ""))).filter(|(title, _)| indent(l) == 2 && tabs.get(out.len()).is_some_and(|(t, _)| titled(t, title)));
+        match (next, out.last_mut()) {
+            (Some((_, answer)), _) => out.push(answer.trim().to_string()),
+            (None, Some(last)) => *last = format!("{last} {}", l.trim()).trim_start().to_string(),
+            (None, None) => {}
         }
     }
     out
@@ -161,7 +160,7 @@ pub(super) fn read(lines: &[&str]) -> Option<Option<Screen>> {
     let labels: Vec<&str> = rows.options.iter().map(|o| o.label.as_str()).collect();
     if many && labels == ["Submit answers", "Cancel"] {
         let unanswered = tabs.iter().any(|(_, a)| !a);
-        return Some(Some(Screen { kind: "review".into(), fresh: true, unanswered, review: reviewed(over), tabs, has_submit: true, options: rows.options, ..Default::default() }));
+        return Some(Some(Screen { kind: "review".into(), fresh: true, unanswered, review: reviewed(over, &tabs), tabs, has_submit: true, options: rows.options, ..Default::default() }));
     }
     let question = over.iter().map(|l| ungutter(l)).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
     if question.is_empty() {

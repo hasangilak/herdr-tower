@@ -50,6 +50,7 @@ fn every_shape_of_the_newer_dialog_is_found_in_its_questions() {
         ("narrowest", &wide, 0, Some(1), false, "----"),
         ("narrow-extras", &wide, 3, None, true, "xxxx"),
         ("narrow-review", &wide, 4, Some(1), false, "xxxx"),
+        ("narrowest-review", &wide, 4, Some(1), false, "xxxx"),
         ("paragraphs", &para, 0, Some(1), false, "--"),
         ("proceed", &para, 1, Some(1), false, "--"),
         ("long-title-review", &para, 2, Some(1), false, "-x"),
@@ -143,6 +144,7 @@ fn what_was_answered_there_is_read_off_it() {
     assert_eq!(answers("own-typed", &three), ["-", "A long hose and a lamp", "-"]);
     assert_eq!(answers("review", &three), ["Dark green (Recommended)", "Rake, Ladder", "Next week"]);
     assert_eq!(answers("narrow-review", &wide), ["Write it into the green book on the shelf in the shed, because the other one is full, and tell everybody where it is from now on, please", "4h", "1h", "A bench, A bell for the gate"]);
+    assert_eq!(answers("narrowest-review", &wide), ["Only the names", "3h, with the digging", "1h", "A bench, A light"]);
     // A dialog whose tabs are out of sight keeps what was known of them.
     let long = asked("long");
     let mut was = set_of("long", &long);
