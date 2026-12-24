@@ -964,8 +964,8 @@ impl Decision {
     }
 
     /// The sentences of its message that name a PR and speak of its merge in other words: "#61 can land now." One that
-    /// goes on about the PR of the sentence right before it is one with that: "#61 is green. It can land now." (A
-    /// prompt's message is its command, which says nothing of the kind.)
+    /// goes on about the PR of the one before it is one with that, and so on: "#61 is green. It was read twice. It can
+    /// land now." (A prompt's message is its command, which says nothing of the kind.)
     fn tells(&self) -> Vec<String> {
         const GOES_ON: [&str; 13] = ["it", "they", "both", "this", "that", "er", "sie", "es", "beide", "ready", "ok", "okay", "good"];
         let all = if self.kind == Kind::Permission { vec![] } else { message_sentences(self.read()) };
@@ -973,11 +973,15 @@ impl Decision {
         for s in all {
             let names = named_prs(&s) != Default::default();
             let first = s.split(|c: char| !c.is_alphanumeric()).find(|w| !w.is_empty()).unwrap_or_default().to_lowercase();
-            let goes_on = !names && !before.is_empty() && GOES_ON.contains(&first.as_str());
-            if brings_in(&s) && (names || goes_on) {
+            let goes_on = !names && GOES_ON.contains(&first.as_str());
+            if brings_in(&s) && (names || goes_on && !before.is_empty()) {
                 out.push(if names { s.clone() } else { format!("{before} {s}") });
             }
-            before = if names { s } else { String::new() };
+            before = match () {
+                _ if names => s,
+                _ if goes_on => before,
+                _ => String::new(),
+            };
         }
         out
     }
@@ -8685,6 +8689,8 @@ mod tests {
             // It goes on about the one right before.
             ("PR #61 is green. It can land now.", vec![61]),
             ("PR #61 is green and reviewed.\n\nIt can go in now.", vec![61]),
+            ("PR #61 is green. It was read twice. It can land now.", vec![61]),
+            ("PR #61 is green. It was read twice. The shed is painted. It can go into dev.", vec![]),
             ("- PR #61 is green\n- it is good to go", vec![61]),
             ("PR #61 is green. OK to squash?", vec![61]),
             ("PR #61: https://github.com/acme/shop/pull/61\n\n**Ready to land.**", vec![61]),
@@ -8708,6 +8714,8 @@ mod tests {
             assert!(d.speaks_of_a_merge() || holds.is_empty(), "{message}");
             assert!(d.merge_made(&all).is_empty(), "{message}");
         }
+        // It goes on about something, and that is no PR: it doesn't speak of a merge at all.
+        assert!(!of(Kind::Question, "The shed is painted. It can go into dev.").speaks_of_a_merge());
         assert_eq!(means(&of(Kind::Permission, "echo '#61 is up, the rest is in main' >> notes.md")), Vec::<u64>::new());
         // One that comes later waits too, and one that is in by then no more.
         let mut b = Book { open: vec![Decision { hold: Some(Hold { by: "mac".into(), since_ms: 5, ..Default::default() }), ..of(Kind::Question, "#61 can land now.") }], ..Default::default() };
