@@ -960,8 +960,9 @@ impl Decision {
     /// `merge_asked`, which is sure of what it takes. Here a PR too many waits for the user's press, and one too few
     /// is merged against their word.) The one it asks for, when that is sure (`asks_just_that_merge`) and it is known. Else,
     /// when it speaks of a merge at all, each one it, its message or an answer names and each open one of its sessions; of
-    /// its space, when there is none of those. And one it or an answer names in another question ("which colour for the
-    /// door in #61?"), or its message in one sentence with other words for a merge ("#61 can land now").
+    /// its space too, when it names none of those and its sessions have none. And one it or an answer names in another
+    /// question ("which colour for the door in #61?"), or its message in one sentence with other words for a merge ("#61
+    /// can land now").
     pub fn merges_meant<'a>(&self, prs: &'a [Pr]) -> Vec<&'a Pr> {
         self.merge_meant(prs).0
     }
@@ -1022,7 +1023,9 @@ impl Decision {
         meant.extend(answers());
         meant.extend(named(self.read(), false));
         meant.extend(prs.iter().filter(|p| own(p)));
-        if !meant.iter().any(|p| p.open()) {
+        // (One from elsewhere is more of them, whatever names it: those here wait as if nothing had.)
+        let its = named(&self.title, false).into_iter().chain(named(self.read(), false)).chain(prs.iter().filter(|p| own(p)));
+        if !its.into_iter().any(|p| p.open()) {
             meant.extend(prs.iter().filter(|p| here(p)));
         }
         (open(meant), vec![])
@@ -8228,7 +8231,7 @@ mod tests {
     fn a_pr_that_only_an_answer_names_waits_too() {
         let one = |repo: &str, n: u64, session: &str, space: &str| Pr { repo: repo.into(), ..pr(n, "dev", session, space, "passing") };
         let all = [one("acme/shop", 61, "t7", "Shop"), one("acme/shop", 62, "t7", "Shop"), one("acme/shop", 64, "t9", "Docs"), one("acme/docs", 7, "t9", "Docs")];
-        let (shop, yard) = (("Shop", "t7"), ("Yard", "t5"));
+        let (shop, hand, yard) = (("Shop", "t7"), ("Shop", "t3"), ("Yard", "t5"));
         for ((space, session), title, answer, means) in [
             (shop, "Merge #61 now?", "Yes, also merge https://github.com/acme/docs/pull/7", vec![61, 7, 62]),
             (shop, "Merge #61 now?", "Yes, and close #7", vec![61, 62]),
@@ -8237,6 +8240,14 @@ mod tests {
             (shop, "Which colour for the door?", "The one of https://github.com/acme/docs/pull/7", vec![7]),
             (shop, "Which colour for the door in #61?", "The one of #62", vec![61, 62]),
             (shop, "Which colour for the door?", "Blue", vec![]),
+            // Its session has none, and it doesn't say which: those of its space, and what the answer names beside them.
+            (hand, "Shall I merge it?", "Yes", vec![61, 62]),
+            (hand, "Shall I merge it?", "Yes, and #64 too", vec![64, 61, 62]),
+            (hand, "Shall I merge it?", "Yes, with https://github.com/acme/docs/pull/7", vec![7, 61, 62]),
+            (hand, "Shall I merge it?", "Yes, and #62 first", vec![62, 61]),
+            (hand, "Shall I merge #61 now?", "Yes, and #64 too", vec![61, 64]),
+            (hand, "Merge #64 now?", "Yes", vec![64, 61, 62]),
+            (hand, "Can #64 go in too?", "Yes", vec![64, 61, 62]),
             // No PR of its own is known, nor of its space.
             (yard, "Merge it now?", "Yes, with #7", vec![7]),
             (yard, "Which ticket first?", "#7", vec![]),
