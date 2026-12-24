@@ -115,7 +115,7 @@ pub fn users_program(h: &dyn Terminals, terminal: &str) -> Option<String> {
 }
 
 /// The shell in `t` has nothing under it, and nobody is at it. Its process.
-fn free(h: &dyn Terminals, t: &Value, address: &str) -> Result<u64> {
+pub fn free(h: &dyn Terminals, t: &Value, address: &str) -> Result<u64> {
     if inside(t) != Inside::Shell {
         bail!("something else runs in its terminal ({address}) now");
     }

@@ -698,6 +698,30 @@ pub enum Do {
     Stop { space: String, why: &'static str },
 }
 
+/// A terminal of a space's own brain that is only a shell (Herdr kept it).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Shell {
+    pub name: String,
+    /// Its space has a live session, and is due a brain: it is started there again.
+    pub wanted: bool,
+    /// Its space is closed, or no space has one.
+    pub over: bool,
+}
+
+/// The shells no brain is started in again: they end as a brain there would
+/// have (`step`). `since`: since when each has stood without need.
+pub fn leftovers(since: &mut BTreeMap<String, u64>, shells: &[Shell], now: u64) -> Vec<String> {
+    since.retain(|n, _| shells.iter().any(|s| s.name == *n && !s.wanted));
+    let mut out = vec![];
+    for s in shells.iter().filter(|s| !s.wanted) {
+        let from = *since.entry(s.name.clone()).or_insert(now);
+        if s.over || now.saturating_sub(from) >= IDLE_GRACE_MS {
+            out.push(s.name.clone());
+        }
+    }
+    out
+}
+
 /// One look at every space: which brains to start and which to stop.
 /// `spaces`: those the tower knows now; `up`: the spaces whose own brain
 /// runs; `main_up`: the main brain runs (a space's brain is only started
@@ -1263,6 +1287,23 @@ mod tests {
         assert!(left.left() && !main_due(&mut life, Some(&left), up + STEADY_MS + 2));
         // Herdr lost that shell too, and put another there.
         assert!(main_due(&mut life, Some(&Known { pid: Some(8), ..left }), up + STEADY_MS + 3));
+    }
+
+    #[test]
+    fn a_shell_of_a_space_that_needs_no_tower_ends_as_its_tower_would() {
+        let s = |wanted: bool, over: bool| [Shell { name: "tower-shop".into(), wanted, over }];
+        let (mut since, none) = (BTreeMap::new(), Vec::<String>::new());
+        // Its space has sessions: the brain is started there. None yet: a while.
+        assert_eq!(leftovers(&mut since, &s(true, false), 5), none);
+        assert_eq!(leftovers(&mut since, &s(false, false), 10), none);
+        assert_eq!(leftovers(&mut since, &s(false, false), 9 + IDLE_GRACE_MS), none);
+        // A session came back meanwhile: counted anew.
+        assert_eq!(leftovers(&mut since, &s(true, false), 10 + IDLE_GRACE_MS), none);
+        assert_eq!(leftovers(&mut since, &s(false, false), 11 + IDLE_GRACE_MS), none);
+        assert_eq!(leftovers(&mut since, &s(false, false), 11 + 2 * IDLE_GRACE_MS), ["tower-shop"]);
+        // Closed: at once.
+        assert_eq!(leftovers(&mut BTreeMap::new(), &s(false, true), 5), ["tower-shop"]);
+        assert!(leftovers(&mut since, &[], 6).is_empty() && since.is_empty());
     }
 
     #[test]

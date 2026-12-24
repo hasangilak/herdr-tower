@@ -61,6 +61,8 @@ struct Inner {
     starting: BTreeMap<String, u64>,
     /// The planners that don't start, and why (the plans say so: `planner_down`).
     planners: BTreeMap<String, String>,
+    /// Since when a shell of a space's own brain has stood where none is due (`brains::leftovers`).
+    unneeded: BTreeMap<String, u64>,
     /// The brains the card tells of. None: this run hasn't looked yet.
     told: Option<BTreeSet<String>>,
 }
@@ -938,6 +940,7 @@ impl Brains {
                 }
             }
         }
+        self.end_leftovers(&now_spaces, per_space, now);
         self.tell_down(now);
         // A brain started the old way (no login shell: its hooks may not find
         // node) is started again the new way once it is idle, never in a turn.
@@ -953,6 +956,30 @@ impl Brains {
             }
         }
         self.publish();
+    }
+
+    /// Ends the shells left of spaces' own brains that no space needs any
+    /// more, when nothing of the user's runs there.
+    fn end_leftovers(&self, spaces: &BTreeMap<String, SpaceNow>, per_space: bool, now: u64) {
+        let known = self.known();
+        let shells: Vec<brains::Shell> = known
+            .iter()
+            .filter(|k| k.empty && !held(&k.address))
+            .filter_map(|k| {
+                let n = spaces.get(k.space.as_deref()?).cloned().unwrap_or_default();
+                let over = !per_space || n.over;
+                Some(brains::Shell { name: k.name.clone(), wanted: n.sessions > 0 && !over, over })
+            })
+            .collect();
+        for name in brains::leftovers(&mut lock(&self.inner).unneeded, &shells, now) {
+            let Some(address) = known.iter().find(|k| k.name == name).map(|k| k.address.clone()) else { continue };
+            let none = || anyhow::bail!("not made here");
+            if hc::get(&address).is_some_and(|t| brain::start::free(&brain::start::Real { make: &none }, &t, &address).is_ok()) {
+                eprintln!("[brains] ending {name} ({address}): only a shell, and its space needs no tower");
+                brain::stop(&address);
+                self.gone(&address);
+            }
+        }
     }
 
     /// What came of starting the brain called `name`.
