@@ -37,6 +37,12 @@ pub struct Simple {
     pub scope: Vec<usize>,
     /// It runs when the one before it went well (`&&`).
     pub chained: bool,
+    /// Where each of its words stands in the command, from and to (counted in
+    /// characters). Empty in a text read by itself (backticks, what a heredoc
+    /// has filled in).
+    pub at: Vec<(usize, usize)>,
+    /// Where its heredocs' texts stand, and whether the shell fills them in.
+    pub texts: Vec<(usize, usize, bool)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -56,25 +62,43 @@ pub struct Script {
     pub functions: Vec<String>,
     /// Its loops: the steps of each, from the first to the one after the last (a `while`'s condition too).
     pub loops: Vec<(usize, usize)>,
+    /// Its pipes: the steps of what prints and of what reads it, each from
+    /// the first to the one after the last.
+    pub pipes: Vec<((usize, usize), (usize, usize))>,
+    /// Where the shell puts something else in: each `$x`, `$( … )`, `<( … )`
+    /// and backtick, one in another too.
+    pub fills: Vec<(usize, usize)>,
+    /// A word has an index with a command in it as plain text (`'x[$(c)]'`),
+    /// and something here calculates: the shell runs that where the two meet.
+    index: bool,
+    calculates: bool,
 }
 
 impl Script {
     /// `sub`'s steps after its own.
     fn takes(&mut self, sub: Script) {
+        self.index |= sub.index;
+        self.calculates |= sub.calculates;
         let n = self.steps.len();
         self.steps.extend(sub.steps);
         self.functions.extend(sub.functions);
         self.loops.extend(sub.loops.into_iter().map(|(a, b)| (a + n, b + n)));
+        self.pipes.extend(sub.pipes.into_iter().map(|(a, b)| ((a.0 + n, a.1 + n), (b.0 + n, b.1 + n))));
     }
 
     /// `sub`'s steps right before its own step `at`: a loop that begins with that step has them inside.
     fn takes_before(&mut self, at: usize, sub: Script) {
+        self.index |= sub.index;
+        self.calculates |= sub.calculates;
         let n = sub.steps.len();
         self.steps.splice(at..at, sub.steps);
         self.functions.extend(sub.functions);
         let moved = |i: usize| if i > at { i + n } else { i };
         self.loops.iter_mut().for_each(|l| *l = (moved(l.0), moved(l.1)));
         self.loops.extend(sub.loops.into_iter().map(|(a, b)| (a + at, b + at)));
+        // (What stands right before a step belongs to that side of a pipe.)
+        self.pipes.iter_mut().for_each(|(a, b)| (*a, *b) = ((moved(a.0), moved(a.1)), (moved(b.0), moved(b.1))));
+        self.pipes.extend(sub.pipes.into_iter().map(|(a, b)| ((a.0 + at, a.1 + at), (b.0 + at, b.1 + at))));
     }
 }
 
@@ -94,8 +118,88 @@ fn parse_at(command: &str, depth: usize, first: bool) -> Option<Script> {
     }
     let mut s = Shell { c: command.chars().collect(), i: 0, out: Script::default(), docs: vec![], depth, within: 0, loops: vec![], after: ' ', stand: Stand::default(), ids: 0, first };
     s.list(End::Text)?;
+    s.piped();
+    // Two shells that read it in two ways.
+    let twofold = s.out.fills.iter().any(|f| !ends_there(&s.c, *f));
     // A heredoc whose text never came, a loop that never ends.
-    (s.docs.is_empty() && s.within == 0).then_some(s.out)
+    (s.docs.is_empty() && s.within == 0 && !twofold && !(s.out.calculates && (s.out.index || hands_on(&s.out.steps)))).then_some(s.out)
+}
+
+/// The Mac's old bash finds the `)` of a `$( … )` by its quotes and brackets
+/// alone, in a heredoc's text too: whether it is the one found here. (One it
+/// never finds is no command to it at all.)
+fn ends_there(c: &[char], (from, to): (usize, usize)) -> bool {
+    if c[from..].get(1) != Some(&'(') || !c[from..to].windows(2).any(|w| w == ['<', '<']) {
+        return true;
+    }
+    let (mut i, mut depth, mut quote) = (from + 1, 0, None);
+    while let Some(x) = c.get(i) {
+        match (*x, quote) {
+            ('\\', None | Some('"')) => i += 1,
+            ('\'' | '"', None) => quote = Some(*x),
+            (q, Some(open)) if q == open => quote = None,
+            ('(', None) => depth += 1,
+            (')', None) => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1 == to;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Programs of the shell's own that calculate what they are given, or take it for a name with an index.
+const CALCULATES: &[&str] = &["set", "print", "read", "unset", "test", "[", "let", "printf", "export", "local", "declare", "typeset", "readonly", "integer", "float", "getopts", "mapfile", "readarray", "wait"];
+
+/// Names whose value the shell takes for a number.
+const NUMBERS: &[&str] = &["OPTIND", "RANDOM", "SECONDS", "LINENO", "COLUMNS", "LINES", "HISTSIZE", "SAVEHIST", "HISTCMD"];
+
+/// A command as plain text (`'$(c)'`) that a name gets, or that a `$( … )`
+/// prints: an index may be put together of it later (`x[$X]`).
+fn hands_on(steps: &[Step]) -> bool {
+    let command = |t: &str| without_fills(t).contains("$(") || without_fills(t).contains('`');
+    let mut inside = 0;
+    steps.iter().any(|step| match step {
+        Step::Enter => {
+            inside += 1;
+            false
+        }
+        Step::Leave => {
+            inside -= 1;
+            false
+        }
+        Step::Run(s) => {
+            let given = |w: &String| w.split_once('=').is_some_and(|(n, _)| is_name(n.trim_end_matches('+')));
+            let reads = s.words.iter().any(|w| matches!(w.as_str(), "read" | "mapfile" | "readarray"));
+            s.words.iter().any(|w| (inside > 0 || given(w)) && command(w)) || s.body.as_ref().is_some_and(|b| (inside > 0 || reads) && command(b))
+        }
+        Step::For(..) => false,
+    })
+}
+
+/// `word` without what the shell puts into it.
+fn without_fills(word: &str) -> String {
+    word.split(OPEN).enumerate().map(|(n, w)| if n == 0 { w } else { w.split_once(CLOSE).map_or("", |(_, w)| w) }).collect()
+}
+
+/// A word with an index that has a command in it, as plain text: `x[$(c)]`.
+fn has_index(word: &str) -> bool {
+    let plain = without_fills(word);
+    // How deep in brackets it is, from one right behind a name on.
+    let (mut deep, mut before) = (0, ' ');
+    plain.char_indices().any(|(at, c)| {
+        match c {
+            '[' if deep > 0 || before.is_alphanumeric() || before == '_' => deep += 1,
+            ']' if deep > 0 => deep -= 1,
+            _ => {}
+        }
+        before = c;
+        deep > 0 && (c == '`' || plain[at..].starts_with("$("))
+    })
 }
 
 /// A word as the shell would be given it again: its expansions written out.
@@ -185,12 +289,14 @@ struct Stand {
     not: (bool, bool),
     /// The command it is at can't fail: what follows its `&&` runs as surely as itself.
     sure: bool,
+    /// The pipe the next command reads, or the one it is at: the steps of what prints, and where its own begin.
+    pipe: Option<((usize, usize), usize)>,
 }
 
 impl Stand {
     /// `n` steps came in right before the step `at`.
     fn moves(&mut self, at: usize, n: usize) {
-        for i in [&mut self.from, &mut self.this.0] {
+        for i in [&mut self.from, &mut self.this.0].into_iter().chain(self.pipe.iter_mut().flat_map(|(a, b)| [&mut a.0, &mut a.1, b])) {
             *i += if *i > at { n } else { 0 };
         }
         if let Some((_, around)) = &mut self.open {
@@ -224,8 +330,18 @@ impl Shell {
         self.ids
     }
 
+    /// What reads a pipe is complete: another command begins, or its list ends.
+    fn piped(&mut self) {
+        if let Some((from, to)) = self.stand.pipe.take() {
+            self.out.pipes.push((from, (to, self.out.steps.len())));
+        }
+    }
+
     /// A command begins, or a compound one.
     fn begins(&mut self) {
+        if self.stand.op != Some('p') {
+            self.piped();
+        }
         let id = self.id();
         let st = &mut self.stand;
         match st.op {
@@ -294,6 +410,7 @@ impl Shell {
     }
 
     fn closes(&mut self) -> Option<()> {
+        self.piped();
         let (_, around) = self.stand.open.take()?;
         self.stand = *around;
         self.stand.op = None;
@@ -305,6 +422,9 @@ impl Shell {
     fn stands_in(&mut self, sub: &mut Script, path: &[usize]) {
         let from = self.ids;
         for step in &mut sub.steps {
+            if let Step::Run(s) = step {
+                (s.at, s.texts) = (vec![], vec![]);
+            }
             if let Step::Run(Simple { scope, .. }) | Step::For(_, _, scope) = step {
                 scope.iter_mut().for_each(|k| *k += from);
                 self.ids = scope.iter().copied().fold(self.ids, usize::max);
@@ -364,7 +484,11 @@ impl Shell {
                     };
                     // (Each side of a pipe may run in a shell of its own.)
                     match c {
-                        '|' if !twice => self.apart(self.stand.this),
+                        '|' if !twice => {
+                            self.apart(self.stand.this);
+                            self.piped();
+                            self.stand.pipe = Some(((self.stand.this.0, self.out.steps.len()), self.out.steps.len()));
+                        }
                         '&' if !twice => self.apart((self.stand.from, self.stand.level)),
                         _ => {}
                     }
@@ -437,6 +561,7 @@ impl Shell {
 
     /// `(( … ))`: numbers, and what it runs to get them.
     fn arithmetic(&mut self) -> Option<()> {
+        self.out.calculates = true;
         self.i += 2;
         let mut depth = 0;
         let mut sink = String::new();
@@ -548,8 +673,10 @@ impl Shell {
                 Some('#') => self.comment(),
                 _ => {
                     if !self.redirection(&mut s, &mut docs)? {
+                        let at = self.i;
                         let w = self.word()?;
                         s.words.push(w);
+                        s.at.push((at, self.i));
                     }
                 }
             }
@@ -571,6 +698,7 @@ impl Shell {
         s.chained = self.after == '&';
         // The line's end ends its chain; `&&` and `||` begin it again.
         self.after = ' ';
+        self.out.calculates |= s.words.iter().any(|w| CALCULATES.contains(&w.as_str()) || w.split_once('=').is_some_and(|(n, _)| NUMBERS.contains(&n)));
         s.scope = self.stand.path.clone();
         self.stand.sure = self.never_fails(&s, &docs);
         self.stand.op = None;
@@ -718,7 +846,8 @@ impl Shell {
     fn bodies(&mut self) -> Option<()> {
         let mut docs = std::collections::VecDeque::from(std::mem::take(&mut self.docs));
         while let Some(mut d) = docs.pop_front() {
-            let mut body = vec![];
+            let (mut body, start) = (vec![], self.i);
+            let mut stop = start;
             loop {
                 if self.i >= self.c.len() {
                     return None;
@@ -732,8 +861,10 @@ impl Shell {
                     break;
                 }
                 body.push(line);
+                stop = self.i;
             }
             let body = body.join("\n");
+            self.out.index |= has_index(&body);
             if !d.quoted {
                 let mut sub = Shell { c: body.chars().collect(), i: 0, out: Script::default(), docs: vec![], depth: self.depth + 1, within: 0, loops: vec![], after: ' ', stand: Stand::default(), ids: 0, first: false };
                 let mut sink = String::new();
@@ -744,6 +875,11 @@ impl Shell {
                         '`' => sub.backticks(&mut sink)?,
                         _ => sub.i += 1,
                     }
+                }
+                match d.dash {
+                    false => self.out.fills.extend(sub.out.fills.drain(..).map(|(a, b)| (a + start, b + start))),
+                    // (Its tabs are gone: where they stand isn't known, so all of it is.)
+                    true => self.out.fills.extend((!sub.out.fills.is_empty()).then_some((start, stop))),
                 }
                 // It runs right before its command, where that stands: in its subshell, and before all that is behind it on the line.
                 let (at, n) = (d.step, sub.out.steps.len());
@@ -759,6 +895,7 @@ impl Shell {
                 d.step += n;
             }
             if let Some(Step::Run(s)) = self.out.steps.get_mut(d.step) {
+                s.texts.push((start, stop, !d.quoted));
                 s.body = Some(match s.body.take() {
                     Some(b) => format!("{b}\n{body}"),
                     None => body,
@@ -850,6 +987,7 @@ impl Shell {
 
     /// `[[ … ]]`: a test; what it runs (`$( … )`) is kept.
     fn condition(&mut self) -> Option<()> {
+        self.out.calculates = true;
         self.i += 2;
         let mut sink = String::new();
         loop {
@@ -858,11 +996,21 @@ impl Shell {
                     self.i += 1;
                     if self.is("]]") {
                         self.i += 2;
+                        self.out.index |= has_index(&sink);
                         return Some(());
                     }
                 }
+                '<' | '>' if self.at(1) == Some('(') => {
+                    let at = self.i;
+                    self.i += 2;
+                    self.substitution()?;
+                    self.out.fills.push((at, self.i));
+                }
                 '\'' | '"' | '$' | '`' | '\\' => self.piece(&mut sink)?,
-                _ => self.i += 1,
+                c => {
+                    sink.push(c);
+                    self.i += 1;
+                }
             }
         }
     }
@@ -874,8 +1022,10 @@ impl Shell {
         loop {
             match self.at(0) {
                 Some('<' | '>') if self.at(1) == Some('(') => {
+                    let at = self.i;
                     self.i += 2;
                     self.substitution()?;
+                    self.out.fills.push((at, self.i));
                     w.push(OPEN);
                     w.push_str("(…)");
                     w.push(CLOSE);
@@ -884,6 +1034,7 @@ impl Shell {
                 Some(c) if c.is_whitespace() || ";&|<>)".contains(c) => break,
                 // `A=(x y)`: a list of words.
                 Some('(') if w.ends_with('=') && is_name(w.trim_end_matches('=').trim_end_matches('+')) => {
+                    self.out.calculates = true;
                     self.i += 1;
                     loop {
                         self.gap()?;
@@ -904,6 +1055,7 @@ impl Shell {
                 _ => self.piece(&mut w)?,
             }
         }
+        self.out.index |= has_index(&w);
         (self.i > from).then_some(w)
     }
 
@@ -1006,7 +1158,9 @@ impl Shell {
                 if raw.contains("::=") {
                     return None;
                 }
+                self.out.calculates |= raw.contains('[') || raw.match_indices(':').any(|(at, _)| !raw[at + 1..].starts_with(['-', '+', '=', '?']));
                 self.i += 1;
+                self.out.fills.push((from - 1, self.i));
                 w.push(OPEN);
                 w.extend(raw.chars().filter(|c| *c != OPEN && *c != CLOSE));
                 w.push(CLOSE);
@@ -1047,13 +1201,15 @@ impl Shell {
                 }
             }
             Some(c) if c.is_ascii_digit() || "@*#?!$-".contains(c) => self.i += 2,
-            _ => {
+            next => {
+                self.out.calculates |= next == Some('[');
                 w.push('$');
                 self.i += 1;
                 return Some(());
             }
         }
         let raw: String = self.c[from..self.i].iter().collect();
+        self.out.fills.push((from - 1, self.i));
         w.push(OPEN);
         w.push_str(&raw);
         w.push(CLOSE);
@@ -1061,6 +1217,7 @@ impl Shell {
     }
 
     fn backticks(&mut self, w: &mut String) -> Option<()> {
+        let from = self.i;
         self.i += 1;
         let mut inner = String::new();
         loop {
@@ -1081,6 +1238,7 @@ impl Shell {
             }
         }
         self.i += 1;
+        self.out.fills.push((from, self.i));
         self.nested(&inner)?;
         w.push(OPEN);
         w.push_str(&format!("({inner})"));
@@ -1151,6 +1309,7 @@ mod tests {
         assert_eq!(first_words("case $(a) in x|y) b;; *) c; d;; esac; e"), ["a", "b", "c", "d", "e"]);
         assert_eq!(first_words("f() { a; }; function g { b; }; f; g"), ["a", "b", "f", "g"]);
         // In a word.
+        assert_eq!(first_words("[[ -f <(a) && b < c ]]; [[ -n >(d) ]]"), ["a", "d"]);
         assert_eq!(first_words("echo $(a $(b)) `c` \"$(d)\" ${X:-$(e)} <(g) > >(h)"), ["b", "a", "c", "d", "e", "g", "h", "echo"]);
         assert_eq!(first_words("[[ -n $(a) && \"$(b)\" =~ ^x(y|z)$ ]] && c"), ["a", "b", "c"]);
         assert_eq!(first_words("x=($(a) b); ids=(${(f)\"$(c | d)\"}); e \"${ids[@]}\""), ["a", "x=${(…)}", "c", "d", "ids=${(…)}", "e"].map(|w| w.replace("${(…)}", "$(…)")));
@@ -1219,6 +1378,43 @@ mod tests {
         assert_eq!(flags("if a; then b; fi; c"), [(true, false), (true, false), (false, false)]);
         assert_eq!(flags("for x in 1; do a; done; b"), [(true, false), (false, false)]);
         assert_eq!(flags("f() { a; }; case x in y) b;; esac; c"), [(true, false), (true, false), (false, false)]);
+    }
+
+    /// What a word holds as plain text runs once it is calculated: only one of the two is read.
+    #[test]
+    fn an_index_that_is_calculated_isnt_read() {
+        let index = ["X='x[$(rm a)]'", "X=\"x[1+\\$(rm a)]\"", "X='x[y[1]+`rm a`]'", "cat <<'E'\nx[$(rm a)]\nE"];
+        let calculates = ["echo $((X))", "((X++))", "echo $[X]", "echo \"${Y[X]}\"", "echo \"${Y:X}\"", "[[ X -eq 1 ]]", "[ \"$X\" ]", "read \"$X\"", "unset \"$X\"", "printf '%d' \"$X\""];
+        for i in index {
+            assert!(parse(i).is_some() && parse(&format!("{i}\necho \"${{X:-a}}\"")).is_some(), "{i}");
+            for c in calculates {
+                assert!(parse(c).is_some(), "{c}");
+                assert!(parse(&format!("{i}\n{c}")).is_none(), "{i}, {c}");
+            }
+        }
+        assert!(parse("[[ 'x[$(rm a)]' -eq 1 ]]").is_none() && parse("echo \"$(read 'x[$(rm a)]')\"").is_none() && parse("echo `read 'x[$(rm a)]'`").is_none());
+        // An index put together of two: the command as plain text in a name, or printed for one.
+        for i in ["X='$(rm a)'", "X='`rm a`]'", "X=$(echo '$(rm a)')", "X=$(cat <<'E'\n$(rm a)\nE\n)", "read X <<'E'\n$(rm a)\nE"] {
+            for c in ["echo $((a[$X]))", "((a[$X]++))", "echo $[a[$X]]", "[[ \"a[$X]\" -eq 1 ]]", "read \"a[$X]\"", "set -A \"a[$X]\" 1", "print -v \"a[$X]\" 1", "getopts x \"a[$X]\"", "OPTIND=\"a[$X]\"", "A=([$X]=1)"] {
+                assert!(parse(&format!("{i}; {c}")).is_none() || i.contains("<<"), "{i}, {c}");
+                assert!(parse(&format!("{i}\n{c}")).is_none(), "{i}, {c}");
+            }
+            assert!(i.starts_with("read") || parse(&format!("{i}\necho \"$X\" | wc -l")).is_some(), "{i}");
+        }
+        // Brackets that are no index, or one the shell fills in itself.
+        for c in ["echo 'a [$(b)]' $((1))", "[[ $a == [ab]* ]] && echo '$(b)'", "echo 'x[1] $(b)'; [ -f a ]", "git commit -m 'as `a` does'; [ -f a ]", "X=$(date); [ \"$X\" ]"] {
+            assert!(parse(c).is_some(), "{c}");
+        }
+        assert_eq!(runs("echo \"${X[$(a)]}\""), [vec!["a".to_string()], vec!["echo".into(), "${X[$(a)]}".into()]]);
+    }
+
+    /// The Mac's old bash ends a `$( … )` at the first `)` of a heredoc in it.
+    #[test]
+    fn a_text_two_shells_read_in_two_ways_isnt_read() {
+        assert!(parse("echo \"$(cat <<'E'\n1) one\nE\n)\"").is_none() && parse("cat <(cat <<'E'\n1) one\nE\n)").is_none());
+        for one in ["echo \"$(cat <<'E'\n(1) one, \\) \"two)\"\nE\n)\"", "echo \"$(cat <<'E'\nit's one\nE\n)\"", "cat <<'E'\n1) one\nE", "echo \"$(echo '1) one')\""] {
+            assert!(parse(one).is_some(), "{one}");
+        }
     }
 
     #[test]
