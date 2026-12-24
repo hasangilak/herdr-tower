@@ -10,7 +10,13 @@
 //!   --porcelain`'s `U` lines) says the same of a window at 100%.
 //! - **Out.** The account the session ran on is out until its reset (from
 //!   the message, else the mod's record, else `UNKNOWN_OUT_MS` from now),
-//!   kept in `failover.json` in the state folder.
+//!   kept in `failover.json` in the state folder. So is one the mod records
+//!   at 100% (`Book::spent`): with paid usage credits on, no message comes.
+//! - **Back.** At that reset. Before it, a turn that goes through there
+//!   proves nothing: paid usage credits let one through too. Only Claude
+//!   Code's own count of the plan's usage, taken since the limit, with that
+//!   window really lower (`stands_lower`), or the user's word (`tower
+//!   failover clear <account>`) brings it back.
 //! - **Where to.** `pick`: the accounts in the mod's order (the default
 //!   first), less the one it ran on, those out, and those not signed in.
 //!   None left: every account is out, and the first back is the one whose
@@ -38,6 +44,10 @@ use crate::accounts::{Account, Usage};
 pub const UNKNOWN_OUT_MS: u64 = 60 * 60_000;
 /// Two resets this close are one window's (as the mod reads them).
 const SAME_WINDOW_MS: u64 = 60 * 60_000;
+/// A window is really lower again under this percent: one at its limit can read as 99.
+const LOWER: f64 = 90.0;
+/// What the mod records of a spent window is written down again when it moved by more than this.
+const SPENT_MOVED_MS: u64 = 5 * 60_000;
 /// The moves kept for `tower failover`.
 const KEEP_MOVES: usize = 50;
 /// The longest instruction carried over into the note a moved session gets.
@@ -240,18 +250,20 @@ pub fn when(ms: u64, now_ms: u64) -> String {
 #[serde(default)]
 pub struct Out {
     pub since_ms: u64,
+    /// Its latest limit message: only a count of its usage taken after it says anything of now.
+    pub last_ms: u64,
     /// When it has usage again (None: not known, see `UNKNOWN_OUT_MS`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub until_ms: Option<u64>,
     pub limit: Limit,
 }
 
-/// An account found with usage again before the reset its limit named:
-/// a turn on it went through (a limit reset the user used, most likely,
-/// which refills the usage and keeps the reset day). What held it out
-/// then was refilled: what the mod still records of those windows (a
-/// window's percent only ever goes up there until it resets) doesn't hold
-/// it out any more.
+/// An account found with usage again before the reset its limit named: a
+/// limit reset the user used, which refills the usage and keeps the reset
+/// day (Claude Code counts the window lower, or the user said so). What
+/// held it out then was refilled: what the mod still records of those
+/// windows (a window's percent only ever goes up there until it resets)
+/// doesn't hold it out any more.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Back {
@@ -337,6 +349,15 @@ pub struct Book {
     /// Accounts found with usage again before their reset, by name (`Back`).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub back: BTreeMap<String, Back>,
+    /// Accounts with a window the mod records at 100%, and until when
+    /// (`note_spent`): out for what starts a session too, which doesn't
+    /// read the mod's record.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub spent: BTreeMap<String, u64>,
+    /// Accounts out of usage on which a turn went through all the same,
+    /// and since when: they may be paid, with usage credits. Told once.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub paid: BTreeMap<String, u64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub moves: Vec<Moved>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -369,6 +390,7 @@ impl Book {
         if o.until_ms.is_none_or(|u| u <= now_ms) || o.since_ms == 0 {
             o.since_ms = now_ms;
         }
+        o.last_ms = now_ms;
         o.until_ms = match (o.until_ms.filter(|u| *u > now_ms), until_ms) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => b.or(a),
@@ -383,6 +405,8 @@ impl Book {
     /// tower had found (None: it hadn't, or it was over).
     pub fn found_back(&mut self, account: &str, by: &str, spent: &[u64], now_ms: u64) -> Option<Out> {
         let o = self.out.remove(account).filter(|o| out_until(o, now_ms).is_some());
+        self.spent.remove(account);
+        self.paid.remove(account);
         let mut windows: Vec<u64> = o.as_ref().and_then(|o| o.until_ms).into_iter().chain(spent.iter().copied()).collect();
         windows.sort_unstable();
         windows.dedup();
@@ -397,17 +421,38 @@ impl Book {
         o
     }
 
+    /// The accounts the mod records as spent now, less the windows refilled
+    /// since. Whether that changed what is kept.
+    pub fn note_spent(&mut self, usage: &BTreeMap<String, Usage>, now_ms: u64) -> bool {
+        let now: BTreeMap<String, u64> = usage
+            .iter()
+            .filter_map(|(name, u)| {
+                let until = u.spent(now_ms).into_iter().filter(|r| !refilled(self.back.get(name), *r)).max()?;
+                // (A reset not known is an hour from now, at every look.)
+                let kept = self.spent.get(name).filter(|k| k.abs_diff(until) <= SPENT_MOVED_MS);
+                Some((name.clone(), *kept.unwrap_or(&until)))
+            })
+            .collect();
+        let changed = now != self.spent;
+        self.spent = now;
+        changed
+    }
+
     /// What is over: accounts back, the windows refilled early that have
     /// reset since, moves past `KEEP_MOVES`.
     pub fn tidy(&mut self, now_ms: u64) -> bool {
-        let before = (self.out.len(), self.back.len(), self.moves.len());
+        let count = |b: &Book| (b.out.len(), b.back.len(), b.spent.len(), b.paid.len(), b.moves.len());
+        let before = count(self);
         self.out.retain(|_, o| out_until(o, now_ms).is_some());
         self.back.retain(|_, b| b.windows.iter().any(|w| *w > now_ms));
+        self.spent.retain(|_, until| *until > now_ms);
+        let (out, spent) = (&self.out, &self.spent);
+        self.paid.retain(|a, _| out.contains_key(a) || spent.contains_key(a));
         if self.moves.len() > KEEP_MOVES {
             let cut = self.moves.len() - KEEP_MOVES;
             self.moves.drain(..cut);
         }
-        before != (self.out.len(), self.back.len(), self.moves.len())
+        before != count(self)
     }
 
     pub fn moved(&mut self, m: Moved) {
@@ -423,15 +468,20 @@ pub fn out_until(o: &Out, now_ms: u64) -> Option<u64> {
 }
 
 /// Until when an account has no usage: what the tower found, or what the
-/// mod recorded (the later). None: it has usage. A window the mod records
-/// as spent doesn't count once the account was found with usage again
-/// before that window's reset (`Back`): the mod keeps a window's highest
-/// percent until it resets, so a refilled one still reads as spent there.
+/// mod recorded (`usage`, or as the daemon last saw it when that isn't
+/// given: `Book::spent`), the later. None: it has usage. A window the mod
+/// records as spent doesn't count once the account was found with usage
+/// again before that window's reset (`Back`): the mod keeps a window's
+/// highest percent until it resets, so a refilled one still reads as spent
+/// there.
 pub fn account_out(book: &Book, usage: Option<&Usage>, name: &str, now_ms: u64) -> Option<u64> {
     let found = book.out.get(name).and_then(|o| out_until(o, now_ms));
     let back = book.back.get(name);
-    let recorded = usage.and_then(|u| u.spent(now_ms).into_iter().filter(|r| !refilled(back, *r)).max());
-    found.max(recorded)
+    let spent = match usage {
+        Some(u) => u.spent(now_ms),
+        None => book.spent.get(name).copied().filter(|r| *r > now_ms).into_iter().collect(),
+    };
+    found.max(spent.into_iter().filter(|r| !refilled(back, *r)).max())
 }
 
 /// Whether a spent window resetting at `resets_ms` is one found refilled
@@ -446,8 +496,86 @@ pub fn refilled_window(book: &Book, account: &str, resets_ms: Option<u64>) -> bo
     resets_ms.is_some_and(|r| refilled(book.back.get(account), r))
 }
 
-/// The model families a limit can be of ("You've reached your Fable limit
-/// for this week").
+// ---- back before the reset ----
+
+/// The plan's usage as Claude Code last counted it, in percent: what it
+/// keeps of its server's answer in the account's `.claude.json`. Unlike
+/// the mod's record it can go down again before the window's reset. (That
+/// paid usage credits don't bring it down isn't said anywhere: it is taken
+/// to be so.)
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Counted {
+    pub at_ms: u64,
+    pub five_hour: Option<f64>,
+    pub seven_day: Option<f64>,
+}
+
+/// `Counted`, from the text of a `.claude.json`. None: it keeps none, or
+/// one of another account than is signed in there now.
+pub fn counted_in(claude_json: &str) -> Option<Counted> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct File {
+        cached_usage_utilization: Kept,
+        oauth_account: Signed,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Kept {
+        fetched_at_ms: u64,
+        account_uuid: String,
+        utilization: Windows,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Signed {
+        account_uuid: String,
+    }
+    #[derive(Deserialize)]
+    struct Windows {
+        five_hour: Option<Percent>,
+        seven_day: Option<Percent>,
+    }
+    #[derive(Deserialize)]
+    struct Percent {
+        utilization: f64,
+    }
+    let f: File = serde_json::from_str(claude_json).ok()?;
+    let k = f.cached_usage_utilization;
+    (!k.account_uuid.is_empty() && k.account_uuid == f.oauth_account.account_uuid).then(|| Counted {
+        at_ms: k.fetched_at_ms,
+        five_hour: k.utilization.five_hour.map(|w| w.utilization),
+        seven_day: k.utilization.seven_day.map(|w| w.utilization),
+    })
+}
+
+/// Which window a limit is of: the week's (true) or the five hours'
+/// (false). None: another (a model's, "usage credits"), or not said.
+fn weekly(limit: &Limit) -> Option<bool> {
+    match limit.what.to_lowercase().as_str() {
+        "weekly limit" | "7-day limit" => Some(true),
+        "5-hour limit" | "session limit" => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether the window `limit` is of really stands lower again: counted
+/// after `after_ms` (the limit), well under it, and the other window not
+/// spent either. The percent it stands at. Anything else (no count since,
+/// a model's limit, a window not counted) shows nothing: None.
+pub fn stands_lower(limit: &Limit, counted: Option<Counted>, after_ms: u64) -> Option<f64> {
+    let c = counted.filter(|c| c.at_ms > after_ms)?;
+    let (own, other) = if weekly(limit)? { (c.seven_day, c.five_hour) } else { (c.five_hour, c.seven_day) };
+    own.filter(|p| *p < LOWER && other.is_none_or(|o| o < 100.0))
+}
+
+/// When the window `limit` is of resets, by the mod's record, spent there
+/// or not (it can read as 99 % at the limit).
+pub fn window_reset(limit: &Limit, usage: &Usage, now_ms: u64) -> Option<u64> {
+    let w = if weekly(limit)? { &usage.seven_day } else { &usage.five_hour };
+    w.as_ref()?.resets_ms.filter(|r| *r > now_ms)
+}
+
 /// Who brought accounts back when the user said they have usage again.
 pub const BY_CLEAR: &str = "tower failover clear";
 
@@ -455,17 +583,19 @@ pub const BY_CLEAR: &str = "tower failover clear";
 pub fn said_back(at: &str, by: &str) -> String {
     match by {
         BY_CLEAR => format!("has usage again since {at}, before its reset (you said so: {BY_CLEAR})"),
-        _ => format!("has usage again since {at}, before its reset (a turn of {by} went through)"),
+        _ => format!("has usage again since {at}, before its reset (a turn of {by} went through, and Claude Code counts it lower)"),
     }
 }
 
-const FAMILIES: [&str; 4] = ["fable", "opus", "sonnet", "haiku"];
+/// The model families a limit can be of ("You've reached your Fable limit
+/// for this week").
+pub const FAMILIES: [&str; 4] = ["fable", "opus", "sonnet", "haiku"];
 
 /// Whether a turn that went through on `model` (asked only for a model's
-/// limit) shows a limit lifted: any model does for the account's own
+/// limit) went past the limit at all: any model does for the account's own
 /// limits, only that model for one of a model's ("Fable limit for this
 /// week"; a model not known: no).
-pub fn lifted_by(limit: &Limit, model: &dyn Fn() -> Option<String>) -> bool {
+pub fn past_limit(limit: &Limit, model: &dyn Fn() -> Option<String>) -> bool {
     let what = limit.what.to_lowercase();
     match FAMILIES.iter().find(|f| what.contains(*f)) {
         None => true,
@@ -492,14 +622,27 @@ pub fn last_model(transcript: &str) -> Option<String> {
 
 /// What the user is told when an account they used a limit reset on is
 /// found with usage again: "The default account has usage again before
-/// its reset (Sun 02:00): a turn of fix-login went through at 19:20. A
-/// limit reset, most likely."
-pub fn told_reset(account: &str, who: &str, out: &Out, now_ms: u64) -> String {
+/// its weekly limit reset (it was out until Sun 02:00): a turn of
+/// fix-login went through at 19:20, and Claude Code counts 4% used."
+pub fn told_reset(account: &str, who: &str, out: &Out, used: f64, now_ms: u64) -> String {
     let reset = out.until_ms.map(|u| format!(" (it was out until {})", when(u, now_ms))).unwrap_or_default();
     format!(
-        "The {account} account has usage again before its {} reset{reset}: a turn of {who} went through at {}. A limit reset, most likely.",
+        "The {account} account has usage again before its {} reset{reset}: a turn of {who} went through at {}, and Claude Code counts {used:.0}% used.",
         out.limit.what,
         when(now_ms, now_ms)
+    )
+}
+
+/// What the user is told, once, when a turn went through on an account
+/// that is out and nothing shows its usage is back: "A turn of fix-login
+/// went through on the default account, which is out of usage until Sun
+/// 02:00. The tower can't tell a limit reset from paid usage credits, so
+/// nothing else goes there until then. If you used a limit reset, say so:
+/// tower failover clear default."
+pub fn told_paid(account: &str, who: &str, until_ms: u64, now_ms: u64) -> String {
+    format!(
+        "A turn of {who} went through on the {account} account, which is out of usage until {}. The tower can't tell a limit reset from paid usage credits, so nothing else goes there until then. If you used a limit reset, say so: {BY_CLEAR} {account}.",
+        when(until_ms, now_ms)
     )
 }
 
@@ -530,11 +673,44 @@ pub fn usable(account: &str) -> bool {
     account_out(&load_from(&path()), None, account, crate::history::now_ms()).is_none()
 }
 
-/// The first account of `list` the tower hasn't found out of usage (the
-/// default first). None: every one is out, or there are none.
-pub fn first_available(list: &[Account], now_ms: u64) -> Option<String> {
-    let book = load_from(&path());
-    list.iter().find(|a| account_out(&book, None, &a.name, now_ms).is_none()).map(|a| a.name.clone())
+/// The account of `list` for what names none: the first that has usage
+/// (the default first). Every one out: the first that no turn went through
+/// on since (what starts there waits for its reset; on one with paid usage
+/// credits it would be paid), else the first. None: there are none.
+pub fn starts_on(book: &Book, list: &[Account], now_ms: u64) -> Option<String> {
+    let has = |a: &&Account| account_out(book, None, &a.name, now_ms).is_none();
+    let unpaid = |a: &&Account| !book.paid.contains_key(&a.name);
+    list.iter().find(has).or_else(|| list.iter().find(unpaid)).or(list.first()).map(|a| a.name.clone())
+}
+
+/// Until when `account` is out of usage, when a turn went through on it
+/// since (`Book::paid`): what starts there may be paid.
+pub fn paid_until(book: &Book, account: &str, now_ms: u64) -> Option<u64> {
+    book.paid.get(account).and_then(|_| account_out(book, None, account, now_ms))
+}
+
+/// Why nothing opens by itself now (None: it may): every account is out of
+/// usage, and on each a turn went through since, so what starts may be
+/// paid. Asked with the disk's room (`crate::disk::hold`): the same starts
+/// wait, and the user's own open.
+pub fn hold() -> Option<String> {
+    #[cfg(test)]
+    return tests::HOLD.with_borrow(Clone::clone);
+    #[cfg(not(test))]
+    {
+        let book = load_from(&path());
+        // (Nearly always: the mod isn't asked for its accounts then.)
+        if book.paid.is_empty() {
+            return None;
+        }
+        held(&book, &crate::accounts::list().ok()?, crate::history::now_ms())
+    }
+}
+
+fn held(book: &Book, list: &[Account], now_ms: u64) -> Option<String> {
+    paid_until(book, &starts_on(book, list, now_ms)?, now_ms)?;
+    let first = list.iter().filter_map(|a| account_out(book, None, &a.name, now_ms)).min()?;
+    Some(format!("every Claude account is out of usage, the first until {}, and what starts now may be paid (usage credits)", when(first, now_ms)))
 }
 
 // ---- where to ----
@@ -764,6 +940,8 @@ pub fn card(waiting: &[Waiting], first: Option<&(String, u64)>, out: &[(String, 
             Some(u) => format!("{a}: out until {}", when(*u, now_ms)),
             None => format!("{a}: out"),
         })
+        // It isn't always noticed by itself: said where they'd look for it.
+        .chain([format!("If you used a limit reset on one, say so, and what waits for it goes on at once: {BY_CLEAR} <account>")])
         .collect::<Vec<_>>()
         .join("\n");
     let at = first.map(|(a, u)| format!("{a} at {}", when(*u, now_ms))).unwrap_or_else(|| "the first reset".into());
@@ -789,8 +967,13 @@ pub fn of_code(code: &str) -> Option<bool> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    thread_local! {
+        /// A stand-in for `hold`: tests never see the user's own accounts.
+        pub static HOLD: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    }
 
     fn acc(name: &str) -> Account {
         Account { name: name.into(), email: format!("{name}@example.com"), browser: None }
@@ -971,7 +1154,10 @@ mod tests {
             c.title,
             "Every Claude account is out of usage: 2 sessions wait (fix-login (sandbox), the sandbox tower). The first back is orca, at 15:00."
         );
-        assert_eq!(c.detail, "default: out until 16:00\norca: out until 15:00");
+        assert_eq!(
+            c.detail,
+            format!("default: out until 16:00\n{}: out until 15:00\nIf you used a limit reset on one, say so, and what waits for it goes on at once: tower failover clear <account>", first.0)
+        );
         assert_eq!(
             c.options.iter().map(|o| (o.0.as_str(), o.2.as_str(), o.3)).collect::<Vec<_>>(),
             [("Go on at 15:00", WAIT, true), ("Leave them stopped", STOP, false)]
@@ -1058,13 +1244,110 @@ mod tests {
         let now = 1_000_000_000_000;
         let fable = limit_of("rate_limit", "You've reached your Fable limit for this week. Switch models?", now).unwrap();
         assert_eq!(fable.what, "Fable limit for this week");
-        assert!(lifted_by(&fable, &|| Some("claude-fable-5-2".into())));
-        assert!(!lifted_by(&fable, &|| Some("claude-opus-5-5".into())), "another model's turn says nothing of Fable's limit");
-        assert!(!lifted_by(&fable, &|| None), "a model not known: no");
+        assert!(past_limit(&fable, &|| Some("claude-fable-5-2".into())));
+        assert!(!past_limit(&fable, &|| Some("claude-opus-5-5".into())), "another model's turn says nothing of Fable's limit");
+        assert!(!past_limit(&fable, &|| None), "a model not known: no");
         // The account's own limits: any turn, the transcript not even read.
         for what in ["weekly limit", "5-hour limit", "usage limit", "session limit", "usage credits"] {
-            assert!(lifted_by(&Limit { what: what.into(), ..Default::default() }, &|| panic!("read for {what}")));
+            assert!(past_limit(&Limit { what: what.into(), ..Default::default() }, &|| panic!("read for {what}")));
         }
+    }
+
+    #[test]
+    fn only_its_own_window_counted_lower_since_the_limit_shows_a_reset() {
+        let limit = |what: &str| Limit { what: what.into(), ..Default::default() };
+        let c = |at_ms: u64, five_hour: Option<f64>, seven_day: Option<f64>| Some(Counted { at_ms, five_hour, seven_day });
+        for (what, counted, lower) in [
+            ("weekly limit", c(101, None, Some(3.5)), Some(3.5)),
+            ("Weekly limit", c(101, Some(60.0), Some(89.9)), Some(89.9)),
+            ("5-hour limit", c(101, Some(0.0), Some(97.0)), Some(0.0)),
+            ("session limit", c(101, Some(12.0), None), Some(12.0)),
+            // Not since the limit, or no count at all.
+            ("weekly limit", c(100, None, Some(3.5)), None),
+            ("weekly limit", None, None),
+            // Still at it.
+            ("weekly limit", c(101, None, Some(100.0)), None),
+            ("weekly limit", c(101, None, Some(99.0)), None),
+            ("weekly limit", c(101, None, Some(90.0)), None),
+            // Not counted, or only the other one lower, or the other one spent.
+            ("weekly limit", c(101, Some(3.0), None), None),
+            ("5-hour limit", c(101, Some(100.0), Some(3.0)), None),
+            ("5-hour limit", c(101, Some(0.0), Some(100.0)), None),
+            // Another limit: no window of the plan's says anything of it.
+            ("usage credits", c(101, Some(1.0), Some(1.0)), None),
+            ("usage limit", c(101, Some(1.0), Some(1.0)), None),
+            ("Fable limit for this week", c(101, Some(1.0), Some(1.0)), None),
+            ("monthly budget", c(101, Some(1.0), Some(1.0)), None),
+        ] {
+            assert_eq!(stands_lower(&limit(what), counted, 100), lower, "{what} {counted:?}");
+        }
+    }
+
+    #[test]
+    fn the_plans_usage_is_read_only_of_the_account_signed_in() {
+        let file = |signed: &str, kept: serde_json::Value| serde_json::json!({ "oauthAccount": { "accountUuid": signed }, "cachedUsageUtilization": kept, "projects": {} }).to_string();
+        let kept = |five: serde_json::Value, week: serde_json::Value| serde_json::json!({ "fetchedAtMs": 5_000, "accountUuid": "a-1", "utilization": { "five_hour": five, "seven_day": week, "other": null } });
+        let week = serde_json::json!({ "utilization": 47, "resets_at": "2031-01-05T01:00:00+00:00" });
+        assert_eq!(counted_in(&file("a-1", kept(serde_json::Value::Null, week.clone()))), Some(Counted { at_ms: 5_000, five_hour: None, seven_day: Some(47.0) }));
+        assert_eq!(counted_in(&file("a-2", kept(serde_json::Value::Null, week.clone()))), None, "of the account signed in there before");
+        assert_eq!(counted_in(&file("", serde_json::json!({ "fetchedAtMs": 5_000, "accountUuid": "", "utilization": {} }))), None);
+        // A percent that isn't a number, or anything missing: nothing is read of it.
+        assert_eq!(counted_in(&file("a-1", kept(serde_json::Value::Null, serde_json::json!({ "utilization": "47%" })))), None);
+        assert_eq!(counted_in(&file("a-1", serde_json::Value::Null)), None);
+        for text in ["", "{}", "{\"cachedUsageUtilization\": {"] {
+            assert_eq!(counted_in(text), None, "{text}");
+        }
+    }
+
+    /// What starts a session reads the book alone: what the mod records at
+    /// 100 % is in it. With every account out, the one that goes on with
+    /// paid usage credits is the last to get anything.
+    #[test]
+    fn what_starts_a_session_leaves_out_what_the_mod_records_as_spent_and_what_is_paid() {
+        let now = 1_000_000_000_000;
+        let reset = now + 30 * 3_600_000;
+        let list = vec![acc("default"), acc("work")];
+        let week = |used: f64, resets_ms: Option<u64>| Usage { five_hour: None, seven_day: Some(crate::accounts::Window { used, resets_ms }) };
+        let of = |d: Usage, w: Usage| BTreeMap::from([("default".to_string(), d), ("work".to_string(), w)]);
+        let mut b = Book::default();
+        assert_eq!(starts_on(&b, &list, now).as_deref(), Some("default"));
+        assert!(b.note_spent(&of(week(100.0, Some(reset)), week(99.0, Some(reset))), now));
+        assert!(!b.note_spent(&of(week(100.0, Some(reset + 1_000)), week(99.0, Some(reset))), now), "the same window: not written again");
+        assert_eq!((b.spent.clone(), starts_on(&b, &list, now).as_deref()), (BTreeMap::from([("default".into(), reset)]), Some("work")));
+        assert_eq!(starts_on(&b, &list, reset).as_deref(), Some("default"), "past its reset");
+        // Both out: the first, unless a turn goes through there.
+        b.mark_out("work", &Limit { what: "weekly limit".into(), ..Default::default() }, Some(reset), now);
+        assert_eq!((starts_on(&b, &list, now).as_deref(), paid_until(&b, "default", now)), (Some("default"), None));
+        b.paid.insert("default".into(), now);
+        assert_eq!((starts_on(&b, &list, now).as_deref(), paid_until(&b, "default", now)), (Some("work"), Some(reset)));
+        b.paid.insert("work".into(), now);
+        assert_eq!(starts_on(&b, &list, now).as_deref(), Some("default"), "both: the first");
+        assert_eq!(starts_on(&b, &[], now), None);
+        // Then nothing opens by itself, until the first is back.
+        b.out.get_mut("work").unwrap().until_ms = Some(reset - 3_600_000);
+        let why = format!("every Claude account is out of usage, the first until {}, and what starts now may be paid (usage credits)", when(reset - 3_600_000, now));
+        assert_eq!(held(&b, &list, now), Some(why));
+        assert_eq!((held(&b, &list, reset - 3_600_000), held(&b, &[], now)), (None, None));
+        let mut one = b.clone();
+        one.paid.remove("work");
+        assert_eq!(held(&one, &list, now), None, "on that one it waits for the reset, and is never paid");
+        // A window refilled since doesn't count, though the mod still reads it as spent.
+        b.found_back("default", "fix-login", &[reset], now);
+        assert!(!b.spent.contains_key("default") && !b.paid.contains_key("default"));
+        assert!(!b.note_spent(&of(week(100.0, Some(reset)), week(99.0, Some(reset))), now), "{b:?}");
+        assert_eq!(starts_on(&b, &list, now).as_deref(), Some("default"));
+        // A reset not known is an hour from now at every look: not a new line in the file each time.
+        assert!(b.note_spent(&of(week(100.0, None), week(0.0, None)), now));
+        assert!(!b.note_spent(&of(week(100.0, None), week(0.0, None)), now + 15_000));
+        assert!(b.note_spent(&of(week(100.0, None), week(0.0, None)), now + SPENT_MOVED_MS + 1));
+        // Over: forgotten, the paid mark with it.
+        b.paid.insert("default".into(), now);
+        assert!(b.tidy(now + 2 * UNKNOWN_OUT_MS) && b.spent.is_empty() && b.paid.keys().eq(["work"]), "{b:?}");
+        assert!(b.tidy(reset) && b.paid.is_empty() && b.out.is_empty());
+        // Kept in failover.json.
+        b.spent.insert("work".into(), reset);
+        b.paid.insert("work".into(), now);
+        assert_eq!(serde_json::from_str::<Book>(&serde_json::to_string(&b).unwrap()).unwrap(), b);
     }
 
     #[test]
@@ -1085,13 +1368,13 @@ mod tests {
     #[test]
     fn the_user_is_told_the_account_is_back_and_by_which_turn() {
         let now = 1_000_000_000_000;
-        let out = Out { since_ms: now - 3_600_000, until_ms: Some(now + 3_600_000), limit: Limit { what: "weekly limit".into(), ..Default::default() } };
-        let line = told_reset("default", "fix-login (sandbox)", &out, now);
+        let out = Out { since_ms: now - 3_600_000, until_ms: Some(now + 3_600_000), limit: Limit { what: "weekly limit".into(), ..Default::default() }, ..Default::default() };
+        let line = told_reset("default", "fix-login (sandbox)", &out, 3.6, now);
         assert_eq!(
             line,
-            format!("The default account has usage again before its weekly limit reset (it was out until {}): a turn of fix-login (sandbox) went through at {}. A limit reset, most likely.", when(now + 3_600_000, now), when(now, now))
+            format!("The default account has usage again before its weekly limit reset (it was out until {}): a turn of fix-login (sandbox) went through at {}, and Claude Code counts 4% used.", when(now + 3_600_000, now), when(now, now))
         );
         let unknown = Out { until_ms: None, ..out };
-        assert!(told_reset("default", "fix-login", &unknown, now).starts_with("The default account has usage again before its weekly limit reset: a turn of fix-login"));
+        assert!(told_reset("default", "fix-login", &unknown, 0.0, now).starts_with("The default account has usage again before its weekly limit reset: a turn of fix-login"));
     }
 }

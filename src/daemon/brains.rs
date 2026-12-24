@@ -200,6 +200,22 @@ pub(super) fn target(space: Option<&str>) -> Target {
     }
 }
 
+/// Whether the user talks with the tower that hears about `space` (None: the
+/// main one) now: its turn is theirs, or they were with it a moment ago.
+pub fn talking(space: Option<&str>, now: u64) -> bool {
+    let to = target(space);
+    let t = crate::hc::get(&to.terminal);
+    let status = t.as_ref().map(|t| (crate::hc::status_live(t), t["status_ms"].as_u64().unwrap_or(0)));
+    in_talk(brain::turn_of(&to.name).user == Some(true), status, brain::last_asked(&to.name).map(|(at, _)| at), now)
+}
+
+/// `talking`, from what is known: whether the tower's latest turn began with
+/// the user's words, its status and since when, and when they last asked it.
+fn in_talk(theirs: bool, status: Option<(crate::hc::SessionStatus, u64)>, asked: Option<u64>, now: u64) -> bool {
+    let lately = |at: u64| now.saturating_sub(at) < crate::agenda::LAST_WORD_MS;
+    asked.is_some_and(lately) || (theirs && status.is_some_and(|(s, since)| s.passing() || (s.ready() && lately(since))))
+}
+
 /// Where a session's message for the main brain goes instead: the address
 /// of its own space's brain, when that space has one that can take it (a
 /// session's own tower is its space's). None: as it was addressed.
@@ -229,20 +245,53 @@ pub fn note_about(text: &str, record: bool) -> Result<()> {
 /// that fails to take it (ended this moment, stuck on its own screen)
 /// passes it to the main one too, so nothing is dropped.
 pub fn note(space: Option<&str>, text: &str, record: bool) -> Result<()> {
-    if get().is_none() {
-        return brain::note_as(text, record);
-    }
-    let to = target(space);
-    if to.space.is_none() {
-        return brain::note_to(&to, text, record);
-    }
-    match brain::note_to(&to, text, record) {
-        Ok(()) => Ok(()),
-        Err(e) => {
+    to_its_brain(space, |_| false, |to| brain::note_to(to, text, record))
+}
+
+/// `note`, for a caller that has notes for others too. While somebody else
+/// is at that brain's terminal it is handed to nobody (`hc::NotFree`), not
+/// to the main brain either: the caller has it again at its next round.
+pub fn note_soon(space: Option<&str>, text: &str, record: bool) -> Result<()> {
+    to_its_brain(space, |e| e.is::<hc::NotFree>(), |to| brain::note_soon(to, text, record))
+}
+
+/// `keeps`: an error after which the caller has the note again itself.
+fn to_its_brain(space: Option<&str>, keeps: impl Fn(&anyhow::Error) -> bool, hand: impl Fn(&Target) -> Result<()>) -> Result<()> {
+    let to = if get().is_none() { Target::main() } else { target(space) };
+    match hand(&to) {
+        Err(e) if to.space.is_some() && !keeps(&e) => {
             eprintln!("[brains] {} can't take it ({e:#}): to the main brain", to.name);
-            brain::note_to(&Target::main(), text, record)
+            hand(&Target::main())
         }
+        r => r,
     }
+}
+
+/// `note_about`, for a note nobody has again when it isn't taken, from where
+/// nothing may wait for long (the radar's round): at once, else on a thread
+/// of its own, once that brain's terminal is free.
+pub fn note_about_or_later(text: &str, record: bool) {
+    let space = get().and_then(|_| brains::note_space(None, text, &space_at));
+    let failed = |e: anyhow::Error| eprintln!("[questions] the brain can't take it: {e:#}");
+    match note_soon(space.as_deref(), text, record) {
+        Err(e) if e.is::<hc::NotFree>() => {
+            let text = text.to_string();
+            thread::spawn(move || note(space.as_deref(), &text, record).unwrap_or_else(failed));
+        }
+        r => r.unwrap_or_else(failed),
+    }
+}
+
+/// Hands `text` to the brain called `name` (`tower`, `tower-<space>`) and to
+/// no other: what is asked of one tower is no other's to answer.
+pub fn note_named(name: &str, text: &str) -> Result<()> {
+    let known = get().and_then(|b| lock(&b.inner).known.get(name).map(|k| Target { name: k.name.clone(), terminal: k.address.clone(), space: k.space.clone() }));
+    let to = match known {
+        Some(to) => to,
+        None if name == brain::name() => Target::main(),
+        None => anyhow::bail!("no tower called {name}"),
+    };
+    brain::note_to(&to, text, false)
 }
 
 /// The words the main brain gets when a space's own can't take what was
@@ -347,14 +396,50 @@ pub fn withdraw(at: u64) -> Result<Value> {
     let space = asked.space.clone();
     // Its brain, if that brain still runs for it (a space's that is gone is not the main one's).
     let to = target(space.as_deref());
-    let working = to.space == space && latest_request(&entries, space.as_deref()) == Some(at) && hc::get(&to.terminal).is_some_and(|t| hc::status(&t) == hc::SessionStatus::Working);
-    let stopped = working && hc::run(&["interrupt", &to.terminal]).is_ok_and(|o| o.code == 0);
+    // (The user doesn't wait for whoever is at that terminal: it is taken back now, and stopped once that is over.)
+    let mut later = false;
+    let stopped = to.space == space
+        && stop(&to.terminal, at, space.as_deref(), hc::SOON).unwrap_or_else(|e| {
+            eprintln!("[brains] the request at {at} is stopped later: {e}");
+            later = true;
+            let (terminal, space) = (to.terminal.clone(), space.clone());
+            thread::spawn(move || match stop(&terminal, at, space.as_deref(), hc::HISTORY_ENDS) {
+                Ok(stopped) => eprintln!("[brains] the request at {at}: {}", if stopped { "its brain stopped" } else { "its brain was on to something else" }),
+                Err(e) => eprintln!("[brains] the request at {at} isn't stopped: {e}"),
+            });
+            false
+        });
     if to.space.is_none() && (stopped || latest_request(&entries, None) == Some(at)) {
         crate::activity::clear();
     }
     crate::history::record_unanswered(at, "taken-back", "You took it back.", space);
     eprintln!("[brains] the request at {at} was taken back{}", if stopped { &", its brain stopped" } else { &"" });
-    Ok(json!({ "taken_back": true, "stopped": stopped }))
+    Ok(json!({ "taken_back": true, "stopped": stopped, "stops_later": later }))
+}
+
+/// Interrupts the brain in `terminal` if it works on the request at `at`.
+/// `hc::NotFree`: somebody else is at that terminal for longer than `limit`.
+fn stop(terminal: &str, at: u64, space: Option<&str>, limit: std::time::Duration) -> Result<bool, hc::NotFree> {
+    let on_it = || works_on(&crate::history::load_tail(4 << 20), space, at) && hc::get(terminal).is_some_and(|t| hc::status(&t) == hc::SessionStatus::Working);
+    stop_in(on_it, || hc::typing_within(terminal, limit), || hc::run(&["interrupt", terminal]).is_ok_and(|o| o.code == 0))
+}
+
+/// Looked at (`on_it`) once its terminal is had: by then the request may be
+/// answered, and what the brain works on another one, or a note.
+fn stop_in<T, E>(on_it: impl Fn() -> bool, typing: impl FnOnce() -> Result<T, E>, interrupt: impl FnOnce() -> bool) -> Result<bool, E> {
+    if !on_it() {
+        return Ok(false);
+    }
+    let _typing = typing()?;
+    Ok(on_it() && interrupt())
+}
+
+/// Whether the request at `at` is still what its brain was asked last, and
+/// its turn isn't over: with an answer, or without one. (That it was taken
+/// back is written down beside it, and doesn't end that turn.)
+fn works_on(entries: &[crate::history::Entry], space: Option<&str>, at: u64) -> bool {
+    let over = |e: &crate::history::Entry| e.kind == "answer" || e.kind == "unanswered" && e.status.as_deref() != Some("taken-back");
+    latest_request(entries, space) == Some(at) && !entries.iter().any(|e| e.reply_to == Some(at) && over(e))
 }
 
 /// The latest request of the user's to a brain (`space`: a space's own,
@@ -732,6 +817,66 @@ mod tests {
     use super::*;
     use crate::hc::SessionStatus;
 
+    /// "Take back" stops the brain only while it works on that request. Whoever is at its terminal is waited for,
+    /// and by then it may be answered, and the brain be on another request, or on a note: that turn isn't stopped.
+    #[test]
+    fn a_request_taken_back_never_stops_the_next_one() {
+        use crate::history::Entry;
+        use std::cell::{Cell, RefCell};
+        let request = |at: u64, space: Option<&str>, source: &str| Entry { at, kind: "request".into(), space: space.map(String::from), source: Some(source.into()), ..Default::default() };
+        let reply = |kind: &str, status: Option<&str>| Entry { at: 15, kind: kind.into(), status: status.map(String::from), reply_to: Some(10), ..Default::default() };
+        let mine = || request(10, None, "mac");
+        for (what, then, stops) in [
+            ("nothing new", vec![mine()], true),
+            ("another request", vec![mine(), request(12, None, "mac")], false),
+            ("another space's request", vec![mine(), request(12, Some("Shop"), "mac")], true),
+            ("its answer, and a note since", vec![mine(), reply("answer", None)], false),
+            ("its turn over without one, and a note since", vec![mine(), reply("unanswered", Some("empty"))], false),
+            ("failed, and a note since", vec![mine(), reply("unanswered", Some("failed"))], false),
+            ("written down as taken back", vec![mine(), reply("unanswered", Some("taken-back"))], true),
+        ] {
+            let (now, interrupted) = (RefCell::new(vec![mine()]), Cell::new(0));
+            let run = |free: bool| {
+                let typing = || {
+                    *now.borrow_mut() = then.clone();
+                    if free { Ok(()) } else { Err("not free") }
+                };
+                let interrupt = || {
+                    interrupted.set(interrupted.get() + 1);
+                    true
+                };
+                stop_in(|| works_on(&now.borrow(), None, 10), typing, interrupt)
+            };
+            assert_eq!((run(true), interrupted.take()), (Ok(stops), u32::from(stops)), "{what}");
+            *now.borrow_mut() = vec![mine()];
+            assert_eq!((run(false), interrupted.take()), (Err("not free"), 0), "{what}");
+        }
+        // Not its request to begin with: nobody is waited for.
+        assert_eq!(stop_in(|| false, || -> Result<(), &str> { panic!("it waits") }, || panic!("it stops it")), Ok(false));
+    }
+
+    #[test]
+    fn a_tower_is_in_talk_during_the_users_turn_and_a_moment_after() {
+        use crate::hc::SessionStatus as S;
+        let (now, short, long) = (10_000_000u64, 60_000u64, 3_600_000u64);
+        let at = |s: &str, ago: u64| Some((S::parse(s), now - ago));
+        for (theirs, status, asked, want) in [
+            // Their turn: as long as it runs, and also when it asks them something.
+            (true, at("working", long), Some(now - long), true),
+            (true, at("blocked", long), None, true),
+            (true, at("idle", short), Some(now - long), true),
+            (true, at("idle", long), Some(now - long), false),
+            // They asked just now (its turn hasn't begun, or a note's is on first).
+            (false, at("working", short), Some(now - short), true),
+            // A note's turn is no talk, nor is a tower that is gone or has ended.
+            (false, at("working", short), None, false),
+            (true, None, None, false),
+            (true, Some((S::Exited, now)), Some(now - long), false),
+        ] {
+            assert_eq!(in_talk(theirs, status.clone(), asked, now), want, "{theirs} {status:?} {asked:?}");
+        }
+    }
+
     #[test]
     fn a_test_daemon_restarts_no_brain() {
         // It was told of the real tower's brain (a `tower model --restart` in a sandbox finds it by its name).
@@ -796,7 +941,7 @@ mod tests {
         mark_missions(&mut missions, &BTreeMap::new());
         assert!(missions["spaces"][0]["tower"].is_null());
         // The brain itself is never one of a mission's sessions.
-        assert!(crate::missions::seen_of(&json!({ "address": "t12", "name": "tower-sandbox", "state": "live", "status": "idle", "where": "Sandbox / tower-sandbox" }), None, None).is_none());
+        assert!(crate::missions::seen_of(&crate::hc::row(json!({ "address": "t12", "name": "tower-sandbox", "state": "live", "status": "idle", "where": "Sandbox / tower-sandbox" })), None, None).is_none());
     }
 
     #[test]

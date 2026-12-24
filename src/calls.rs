@@ -5,12 +5,12 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 
-use crate::questions::{claude_notice, countdown_line, sensitive_line, ungutter};
+use crate::questions::{claude_notice, sensitive_line, steady, ungutter};
 
 /// A helper agent's transcript nobody wrote to in this long asks nothing.
 const HELPER_AGE: Duration = Duration::from_secs(3 * 3600);
@@ -87,12 +87,19 @@ struct Ledger {
     read: u64,
     /// The scratchpad Claude Code recorded last.
     scratch: Option<String>,
+    /// Those it recorded before (the session was taken up again).
+    earlier: Vec<String>,
+    /// Those of the conversation this one was copied from.
+    copied: Vec<String>,
     /// Calls that make temporary files, by id, until their result says they
     /// ran: what they name, and when they began (ms).
     pending: HashMap<String, (Vec<String>, u64)>,
     /// What calls that ran named there, with when they began and ended.
     made: Vec<(String, u64, u64)>,
 }
+
+/// What was read of each transcript so far.
+static LEDGERS: LazyLock<Mutex<HashMap<PathBuf, Ledger>>> = LazyLock::new(Default::default);
 
 /// What is a session's own in the temporary folders (`crate::command::Own`),
 /// from its transcript at `path` and a helper agent's (`helper`): the
@@ -101,8 +108,7 @@ struct Ledger {
 /// with when each ran, and when its transcript began. Read on from where it
 /// was read last.
 pub fn own(path: &Path, helper: Option<&Path>) -> crate::command::Own {
-    static LEDGERS: OnceLock<Mutex<HashMap<PathBuf, Ledger>>> = OnceLock::new();
-    let all = LEDGERS.get_or_init(Default::default);
+    let all = &*LEDGERS;
     let mut own = crate::command::Own::default();
     for (i, p) in std::iter::once(path).chain(helper.filter(|h| *h != path)).enumerate() {
         // (Read without the lock: a long transcript takes a while the first time.)
@@ -118,6 +124,26 @@ pub fn own(path: &Path, helper: Option<&Path>) -> crate::command::Own {
     own
 }
 
+/// Every scratchpad Claude Code recorded for the session whose transcript is
+/// at `path`, the one it has now first.
+pub fn scratchpads(path: &Path) -> Vec<String> {
+    let l = read_now(path);
+    l.scratch.iter().chain(l.earlier.iter().rev()).cloned().collect()
+}
+
+/// The scratchpads of the conversation the one at `path` was copied from:
+/// not its own, but what it says can refer to them.
+pub fn copied(path: &Path) -> Vec<String> {
+    read_now(path).copied
+}
+
+fn read_now(path: &Path) -> Ledger {
+    let mut l = LEDGERS.lock().unwrap_or_else(|e| e.into_inner()).get(path).cloned().unwrap_or_default();
+    read_on(path, &mut l);
+    LEDGERS.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_path_buf(), l.clone());
+    l
+}
+
 /// Reads the whole lines `path` has after where `l` was read to.
 fn read_on(path: &Path, l: &mut Ledger) {
     use std::io::{BufRead, BufReader, Seek, SeekFrom};
@@ -128,6 +154,7 @@ fn read_on(path: &Path, l: &mut Ledger) {
     if f.seek(SeekFrom::Start(l.read)).is_err() {
         return;
     }
+    let session = path.file_stem().unwrap_or_default().to_string_lossy();
     let (mut r, mut line) = (BufReader::new(f), Vec::new());
     loop {
         line.clear();
@@ -135,19 +162,21 @@ fn read_on(path: &Path, l: &mut Ledger) {
             // (A line still being written is read next time.)
             Ok(n) if n > 0 && line.ends_with(b"\n") => {
                 l.read += n as u64;
-                note(&String::from_utf8_lossy(&line), l);
+                note(&String::from_utf8_lossy(&line), &session, l);
             }
             _ => return,
         }
     }
 }
 
-/// What one line of a transcript says of what its session has.
-fn note(line: &str, l: &mut Ledger) {
+/// What one line of a transcript says of what its session (`session`: its id) has.
+fn note(line: &str, session: &str, l: &mut Ledger) {
     use crate::command::{on_disk, temporary};
     let has = |s: &str| line.contains(s);
     let parse = || serde_json::from_str::<Value>(line).ok();
     // Claude Code's own record of the session (tool output can name the key too).
+    // A copied conversation has those of the one it was copied from: that one may still run.
+    // (Such a line says so, or it has the other session's id.)
     if has("\"scratchpadDirectory\"")
         && let Some(v) = parse()
         && v["type"] == "attachment"
@@ -156,7 +185,14 @@ fn note(line: &str, l: &mut Ledger) {
         && s.ends_with("/scratchpad")
         && temporary(&on_disk(s))
     {
-        l.scratch = Some(s.to_string());
+        if !v["forkedFrom"].is_null() || v["sessionId"].as_str().is_some_and(|id| id != session) {
+            l.copied.retain(|c| c != s);
+            l.copied.push(s.to_string());
+        } else {
+            l.earlier.extend(l.scratch.take());
+            l.earlier.retain(|e| e != s);
+            l.scratch = Some(s.to_string());
+        }
     }
     if has("\"tool_use\"")
         && (has("/tmp") || has("/var/folders"))
@@ -224,13 +260,118 @@ pub(crate) fn helpers(transcript: &Path, age: std::time::Duration) -> Vec<PathBu
 
 /// A file's end (its first line there may be cut: no JSON, so left out).
 fn tail(path: &Path) -> Option<String> {
+    last_of(path, HELPER_TAIL)
+}
+
+fn last_of(path: &Path, bytes: u64) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
-    f.seek(SeekFrom::Start(len.saturating_sub(HELPER_TAIL))).ok()?;
+    f.seek(SeekFrom::Start(len.saturating_sub(bytes))).ok()?;
     let mut b = vec![];
     f.read_to_end(&mut b).ok()?;
     Some(String::from_utf8_lossy(&b).into_owned())
+}
+
+// ---- what became of a call ----
+
+/// Claude Code refused this call by itself: it may delete too much, and
+/// nobody approved it in time (`line`: the result's line in a transcript,
+/// `result`: the result in it). Not one the user said no to.
+fn by_itself(line: &Value, result: &Value) -> bool {
+    let text = match &result["content"] {
+        Value::String(s) => s.clone(),
+        c => c.as_array().into_iter().flatten().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join(" "),
+    };
+    result["is_error"] == true && (line["toolResultRemedy"]["kind"] == "removal_refused" || text.trim_start().starts_with("Permission for this command was denied by a built-in Claude Code safety check"))
+}
+
+/// Whether Claude Code refused the call `command` by itself, of the session
+/// whose transcript is at `path` or one of its helper agents, at `since`
+/// (ms) or later. None: it has no result yet. `command` empty (its prompt
+/// couldn't be read whole): any call refused like that since then.
+pub fn refused(path: &Path, command: &str, since: u64) -> Option<bool> {
+    let own = last_of(path, 2 * HELPER_TAIL).unwrap_or_default();
+    refused_in(&own, command, since).or_else(|| helpers(path, HELPER_AGE).iter().take(HELPERS).filter_map(|p| tail(p)).find_map(|t| refused_in(&t, command, since)))
+}
+
+fn refused_in(jsonl: &str, command: &str, since: u64) -> Option<bool> {
+    let mut asked: HashMap<String, bool> = HashMap::new();
+    let mut said = None;
+    for line in jsonl.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        for c in v["message"]["content"].as_array().into_iter().flatten() {
+            match c["type"].as_str() {
+                Some("tool_use") => {
+                    asked.insert(c["id"].as_str().unwrap_or("").into(), c["name"] == "Bash" && c["input"]["command"].as_str() == Some(command));
+                }
+                Some("tool_result") if v["timestamp"].as_str().and_then(crate::releases::ms_of_iso).is_some_and(|at| at >= since) => {
+                    let itself = by_itself(&v, c);
+                    if asked.get(c["tool_use_id"].as_str().unwrap_or("")) == Some(&true) || (command.is_empty() && itself) {
+                        said = Some(itself);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    said
+}
+
+/// Whether the questions a session asked in a dialog (its transcript is at
+/// `path`) were answered at `since` (ms) or later. None: no result yet.
+/// False: they were sent away (Esc, another message, the session's end).
+pub fn answered(path: &Path, since: u64) -> Option<bool> {
+    answered_in(&last_of(path, 2 * HELPER_TAIL)?, since)
+}
+
+fn answered_in(jsonl: &str, since: u64) -> Option<bool> {
+    let mut asked: Vec<String> = vec![];
+    for line in jsonl.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        for c in v["message"]["content"].as_array().into_iter().flatten() {
+            match c["type"].as_str() {
+                Some("tool_use") if c["name"] == "AskUserQuestion" => asked.extend(c["id"].as_str().map(String::from)),
+                // (The first one: it is what stood there.)
+                Some("tool_result") if v["timestamp"].as_str().and_then(crate::releases::ms_of_iso).is_some_and(|at| at >= since) && asked.iter().any(|id| c["tool_use_id"] == id.as_str()) => {
+                    return Some(c["is_error"] != true);
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// The call Claude Code refused by itself in the last step of the turn that
+/// just ended, in the session's own transcript: it ran nothing after it.
+pub fn stopped_on_refusal(path: &Path) -> Option<Call> {
+    stopped_in(&last_of(path, 2 * HELPER_TAIL)?)
+}
+
+fn stopped_in(jsonl: &str) -> Option<Call> {
+    let mut asked: HashMap<String, Call> = HashMap::new();
+    let mut last = None;
+    for line in jsonl.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let content = &v["message"]["content"];
+        // The next prompt: another turn.
+        if v["type"] == "user" && v["isMeta"] != true && !crate::questions::own_command(&v) && (content.is_string() || content.as_array().is_some_and(|a| a.iter().any(|b| b["type"] == "text"))) {
+            last = None;
+        }
+        for c in content.as_array().into_iter().flatten() {
+            match c["type"].as_str() {
+                Some("tool_use") => {
+                    last = None;
+                    let text = |k: &str| c["input"][k].as_str().unwrap_or("").to_string();
+                    asked.insert(c["id"].as_str().unwrap_or("").into(), Call { command: text("command"), what: text("description").split_whitespace().collect::<Vec<_>>().join(" "), dir: v["cwd"].as_str().unwrap_or("").into(), ..Default::default() });
+                }
+                Some("tool_result") if by_itself(&v, c) => last = c["tool_use_id"].as_str().and_then(|id| asked.get(id)).cloned(),
+                _ => {}
+            }
+        }
+    }
+    last
 }
 
 // ---- the command on screen ----
@@ -254,6 +395,42 @@ fn flat(s: &str) -> String {
     out
 }
 
+/// `tail -4 a.txt` where `s` begins (`-n 4` and `--lines=4` too, and `head`):
+/// how long that is, and how rtk says it.
+fn lines_of(s: &str) -> Option<(usize, String)> {
+    let blank = |s: &str| s.len() - s.trim_start_matches([' ', '\t']).len();
+    let past = |s: &str| (blank(s) > 0).then(|| s[blank(s)..].to_string());
+    let (name, flag) = [("tail", "--tail-lines"), ("head", "--max-lines")].into_iter().find(|(n, _)| s.starts_with(n))?;
+    let r = past(&s[name.len()..])?;
+    let r = ["--lines=", "--lines", "-n", "-"].iter().find_map(|f| r.strip_prefix(f))?;
+    let r = &r[blank(r)..];
+    let number = &r[..r.len() - r.trim_start_matches(|c: char| c.is_ascii_digit()).len()];
+    let r = past(&r[number.len()..]).filter(|_| !number.is_empty())?;
+    let file = r.split(|c: char| c.is_whitespace() || ";|&<>()".contains(c)).next().filter(|f| !f.is_empty())?;
+    Some((s.len() - (r.len() - file.len()), format!("rtk read {file} {flag} {number}")))
+}
+
+/// `command` with the words the hook has for `tail` and `head` with a number
+/// (`tail -4 a.txt` runs as `rtk read a.txt --tail-lines 4`), where the
+/// screen has them (`shown`, `flat`): it leaves some as they are, in a loop
+/// or before a pipe.
+fn hooked(command: &str, shown: &str) -> String {
+    let (mut out, mut at) = (String::with_capacity(command.len()), 0);
+    while let Some(c) = command[at..].chars().next() {
+        match lines_of(&command[at..]).filter(|(_, to)| shown.contains(&flat(to))) {
+            Some((len, to)) => {
+                out.push_str(&to);
+                at += len;
+            }
+            None => {
+                out.push(c);
+                at += c.len_utf8();
+            }
+        }
+    }
+    out
+}
+
 /// The command's lines on screen, out of their gutter, up to Claude Code's own words.
 fn lines(detail: &str) -> Vec<&str> {
     detail.lines().take_while(|l| !claude_notice(l) && !sensitive_line(l)).filter(|l| l.trim_start().starts_with('│')).map(ungutter).filter(|l| !l.is_empty()).collect()
@@ -263,8 +440,8 @@ fn lines(detail: &str) -> Vec<&str> {
 /// command line on screen (wrapped, so spaces don't count; a cut `…` taken
 /// off) is in it.
 pub fn shows(detail: &str, command: &str) -> bool {
-    let whole = flat(command);
     let shown: Vec<String> = lines(detail).iter().map(|l| flat(l.trim_end_matches('…'))).filter(|l| !l.is_empty()).collect();
+    let whole = flat(&hooked(command, &shown.concat()));
     !shown.is_empty() && shown.iter().all(|l| whole.contains(l.as_str()))
 }
 
@@ -272,7 +449,8 @@ pub fn shows(detail: &str, command: &str) -> bool {
 /// start has scrolled away, its end. What the tower says yes to itself is
 /// this command, not one that only has the same lines in it.
 pub fn shows_all(detail: &str, command: &str) -> bool {
-    let (whole, shown) = (flat(command), flat(&lines(detail).join("\n")));
+    let shown = flat(&lines(detail).join("\n"));
+    let whole = flat(&hooked(command, &shown));
     let from_the_start = detail.lines().next().is_some_and(bash_header);
     match from_the_start {
         true => whole == shown,
@@ -288,10 +466,11 @@ pub fn bash_header(line: &str) -> bool {
 
 /// What Claude Code wrote under the command, its countdown left out.
 pub fn notes(detail: &str) -> String {
+    let detail = steady(detail);
     let all: Vec<&str> = detail.lines().collect();
     // (Its notices can stand in the gutter too, over several lines.)
     let end = all.iter().position(|l| claude_notice(l)).unwrap_or(usize::MAX).min(all.iter().rposition(|l| l.trim_start().starts_with('│')).map_or(0, |i| i + 1));
-    all[end..].iter().filter(|l| !countdown_line(l)).map(|l| ungutter(l)).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")
+    all[end..].iter().map(|l| ungutter(l)).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")
 }
 
 /// Claude Code asks because somebody wants to be asked about such a command
@@ -341,6 +520,131 @@ mod tests {
         assert_eq!(commands(&t), ["make"]);
         t.push(line("m3", "/w", r#"{"type":"tool_use","id":"d","name":"Read","input":{"file_path":"/x"}}"#));
         assert!(commands(&t).is_empty());
+    }
+
+    /// A result of the call `id` at second `at`: what Claude Code says when it
+    /// refused it by itself, else `says`.
+    fn became(id: &str, at: u64, says: Option<&str>) -> String {
+        let own = "Permission for this command was denied by a built-in Claude Code safety check, not by the user. The check stops removals that can delete far more than intended.";
+        serde_json::json!({ "type": "user", "timestamp": format!("2026-03-02T10:00:{at:02}.000Z"), "message": { "content": [{ "type": "tool_result", "tool_use_id": id, "is_error": says != Some("done"), "content": says.unwrap_or(own) }] } }).to_string()
+    }
+
+    #[test]
+    fn a_call_refused_by_claude_code_itself_is_told_from_one_the_user_refused() {
+        let at = crate::releases::ms_of_iso("2026-03-02T10:00:10.000Z").unwrap();
+        let no = "The user doesn't want to proceed with this tool use.";
+        let t = |id: &str, sec: u64, says: Option<&str>| [line("m1", "/w", &bash("a", "rm -rf out", "")), line("m1", "/w", &bash("b", "ls", "")), became(id, sec, says)].join("\n");
+        assert_eq!(refused_in(&t("a", 20, None), "rm -rf out", at), Some(true));
+        assert_eq!(refused_in(&t("a", 20, Some(no)), "rm -rf out", at), Some(false));
+        assert_eq!(refused_in(&t("a", 20, Some("done")), "rm -rf out", at), Some(false));
+        // One that only prints such words was run.
+        assert_eq!(refused_in(&t("a", 20, None).replace("\"is_error\":true", "\"is_error\":false"), "rm -rf out", at), Some(false));
+        // Another call's result, or one from before: nothing is known of this one yet.
+        assert_eq!(refused_in(&t("b", 20, None), "rm -rf out", at), None);
+        assert_eq!(refused_in(&t("a", 5, None), "rm -rf out", at), None);
+        // Its command isn't known: any refusal since then, and only that.
+        assert_eq!((refused_in(&t("b", 20, None), "", at), refused_in(&t("b", 20, Some(no)), "", at)), (Some(true), None));
+        // By the mark it carries, whatever its words.
+        let marked = became("a", 20, Some("Refused.")).replacen('{', r#"{"toolResultRemedy":{"kind":"removal_refused"},"#, 1);
+        assert_eq!(refused_in(&[line("m1", "/w", &bash("a", "rm -rf out", "")), marked].join("\n"), "rm -rf out", at), Some(true));
+    }
+
+    #[test]
+    fn a_refusal_is_found_in_the_sessions_transcript_or_its_helpers() {
+        let dir = std::env::temp_dir().join(format!("tower-refusals-{}", std::process::id()));
+        let (own, helper) = (dir.join("s1.jsonl"), dir.join("s1/subagents/agent-1.jsonl"));
+        std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+        let at = crate::releases::ms_of_iso("2026-03-02T10:00:10.000Z").unwrap();
+        let refusal = |command: &str| [line("m1", "/w", &bash("a", command, "")), became("a", 20, None)].join("\n");
+        std::fs::write(&own, refusal("rm -rf out")).unwrap();
+        std::fs::write(&helper, refusal("rm -rf old")).unwrap();
+        assert_eq!((refused(&own, "rm -rf out", at), refused(&own, "rm -rf old", at), refused(&own, "rm -rf new", at)), (Some(true), Some(true), None));
+        assert_eq!(stopped_on_refusal(&own).unwrap().command, "rm -rf out");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Questions in a dialog: answered, sent away, or still there.
+    #[test]
+    fn a_dialog_of_questions_was_answered_or_sent_away() {
+        let at = crate::releases::ms_of_iso("2027-03-01T10:00:10.000Z").unwrap();
+        let asks = |id: &str, tool: &str| serde_json::json!({ "type": "assistant", "timestamp": "2027-03-01T10:00:00.000Z", "message": { "content": [{ "type": "tool_use", "id": id, "name": tool, "input": {} }] } }).to_string();
+        let result = |id: &str, s: u64, error: Option<bool>| {
+            let mut c = serde_json::json!({ "type": "tool_result", "tool_use_id": id, "content": "The user answered: \"Which boat?\"=\"The red one\"." });
+            if let Some(e) = error {
+                c["is_error"] = e.into();
+            }
+            serde_json::json!({ "type": "user", "timestamp": format!("2027-03-01T10:00:{s:02}.000Z"), "message": { "content": [c] } }).to_string()
+        };
+        for (what, lines, said) in [
+            ("no result yet", vec![asks("a", "AskUserQuestion")], None),
+            ("answered", vec![asks("a", "AskUserQuestion"), result("a", 12, None)], Some(true)),
+            ("answered, said so", vec![asks("a", "AskUserQuestion"), result("a", 12, Some(false))], Some(true)),
+            ("sent away", vec![asks("a", "AskUserQuestion"), result("a", 12, Some(true))], Some(false)),
+            ("the one before", vec![asks("a", "AskUserQuestion"), result("a", 5, None)], None),
+            ("a command's", vec![asks("a", "AskUserQuestion"), asks("b", "Bash"), result("b", 12, None)], None),
+            ("the first since then", vec![asks("a", "AskUserQuestion"), result("a", 12, None), asks("b", "AskUserQuestion"), result("b", 14, Some(true))], Some(true)),
+        ] {
+            assert_eq!(answered_in(&lines.join("\n"), at), said, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_turn_stops_on_a_refusal_only_when_nothing_ran_after_it() {
+        let first = line("m1", "/w", &bash("a", "rm -rf out", "Clear  the output"));
+        let says = line("m2", "/w", r#"{"type":"text","text":"The rest is done."}"#);
+        let stopped = |more: &[String]| stopped_in(&[&[first.clone(), became("a", 5, None)], more].concat().join("\n"));
+        let call = stopped(&[says.clone()]).unwrap();
+        assert_eq!((call.command.as_str(), call.what.as_str(), call.dir.as_str()), ("rm -rf out", "Clear the output", "/w"));
+        // Restarted on an update since: that is no turn.
+        assert!(stopped(&[vec![says.clone()], crate::questions::tests::rows_of_a_restart()].concat()).is_some());
+        // It went on with another call; or that was an earlier turn.
+        assert!(stopped(&[line("m2", "/w", &bash("b", "ls", "")), became("b", 8, Some("done")), says.clone()]).is_none());
+        assert!(stopped(&[says.clone(), r#"{"type":"user","message":{"content":"Go on"}}"#.into(), says.clone()]).is_none());
+        assert!(stopped_in(&[first.clone(), became("a", 5, Some("done")), says].join("\n")).is_none());
+    }
+
+    /// The hook runs `tail` and `head` with a number as `rtk read`, and leaves some as they are.
+    #[test]
+    fn a_prompt_shows_its_command_where_the_hook_says_tail_and_head_its_own_way() {
+        let detail = |shown: &str| format!("Bash command\nLook\n{}\nThis command requires approval", shown.lines().map(|l| format!("│ {l}")).collect::<Vec<_>>().join("\n"));
+        for (command, shown) in [
+            ("tail -4 a.txt", "rtk read a.txt --tail-lines 4"),
+            ("tail -n 4 a.txt", "rtk read a.txt --tail-lines 4"),
+            ("tail --lines=4 a.txt", "rtk read a.txt --tail-lines 4"),
+            ("tail --lines 4 a.txt", "rtk read a.txt --tail-lines 4"),
+            ("tail  -4   a.txt", "rtk read a.txt --tail-lines 4"),
+            ("head -5 a.txt", "rtk read a.txt --max-lines 5"),
+            ("head --lines=5 a.txt", "rtk read a.txt --max-lines 5"),
+            ("head -n 5 a.txt", "head -n 5 a.txt"),
+            ("tail -4 \"$S/a.txt\" 2>/dev/null; ls", "rtk read \"$S/a.txt\" --tail-lines 4 2>/dev/null; rtk ls"),
+            ("cd /w\ntail -4 a.txt && head -3 ä.txt || ls", "cd /w\nrtk read a.txt --tail-lines 4 && rtk read ä.txt --max-lines 3 || rtk ls"),
+            ("tail -4 a.txt | grep x; tail -4 b.txt", "tail -4 a.txt | rtk grep x; rtk read b.txt --tail-lines 4"),
+            ("for f in a b; do tail -4 $f; done; tail -1 c", "for f in a b; do tail -4 $f; done; rtk read c --tail-lines 1"),
+            ("time tail -4 a.txt", "time rtk read a.txt --tail-lines 4"),
+            // Wrapped in the middle of it.
+            ("tail -4 $S/runs/one.txt; ls", "rtk read $S/ru\nns/one.txt --tail-li\nnes 4; rtk ls"),
+        ] {
+            assert!(shows(&detail(shown), command) && shows_all(&detail(shown), command), "{command} | {shown}");
+        }
+        for (command, shown) in [
+            ("tail -4 a.txt", "rtk read a.txt --tail-lines 40"),
+            ("tail -40 a.txt", "rtk read a.txt --tail-lines 4"),
+            ("tail -4 a.txt", "rtk read b.txt --tail-lines 4"),
+            ("tail -4 a.txt", "rtk read a.txt --max-lines 4"),
+            ("head -4 a.txt", "rtk read a.txt --tail-lines 4"),
+            ("tail -4 a.txt", "rtk read a.txt"),
+            ("cat a.txt", "rtk read a.txt --tail-lines 4"),
+            ("tail -f a.txt", "rtk read a.txt --tail-lines 4"),
+            ("tail -c 4 a.txt", "rtk read a.txt --tail-lines 4"),
+            ("./tail -4 a.txt", "rtk read a.txt --tail-lines 4"),
+            ("tail -4 a.txt; ls", "rtk read a.txt --tail-lines 4; rtk rm a.txt"),
+            ("tail -4 a.txt", "rtk read a.txt --tail-lines 4; rm -rf b"),
+            ("rm -rf b; tail -4 a.txt", "rtk read a.txt --tail-lines 4"),
+            // One of the two only, and the screen has both the hook's way: in doubt it is no match.
+            ("tail -4 a.txt | cat; tail -4 a.txt", "rtk read a.txt --tail-lines 4 | cat; tail -4 a.txt"),
+        ] {
+            assert!(!shows_all(&detail(shown), command), "{command} | {shown}");
+        }
     }
 
     #[test]
@@ -438,7 +742,20 @@ mod tests {
         std::fs::OpenOptions::new().append(true).open(&path).and_then(|mut f| std::io::Write::write_all(&mut f, more.as_bytes())).unwrap();
         let own = super::own(&path, None);
         assert_eq!(own.scratch.as_deref(), Some("/private/tmp/claude-9/s/222/scratchpad"), "the last one it recorded");
+        assert_eq!(scratchpads(&path), ["/private/tmp/claude-9/s/222/scratchpad", "/private/tmp/claude-9/s/111/scratchpad"], "the one it has now first");
         assert_eq!(own.made.last().map(|m| m.0.as_str()), Some("/private/tmp/cart-late.txt"));
+        // A copy of this conversation has its records too: those folders are the original's.
+        let copy = dir.join("copy.jsonl");
+        let forked = env("/private/tmp/claude-9/s/222/scratchpad").replacen('{', r#"{"forkedFrom":{"sessionId":"a"},"#, 1);
+        std::fs::write(&copy, forked.clone() + "\n").unwrap();
+        assert!(scratchpads(&copy).is_empty() && super::own(&copy, None).scratch.is_none());
+        std::fs::write(&copy, forked + "\n" + &env("/private/tmp/claude-9/s/333/scratchpad") + "\n").unwrap();
+        assert_eq!((scratchpads(&copy), copied(&copy)), (vec!["/private/tmp/claude-9/s/333/scratchpad".to_string()], vec!["/private/tmp/claude-9/s/222/scratchpad".to_string()]));
+        // Or only the other session's id tells them apart.
+        let by_id = dir.join("copy-2.jsonl");
+        let of = |id: &str, s: &str| env(s).replacen('{', &format!(r#"{{"sessionId":"{id}","#), 1);
+        std::fs::write(&by_id, [of("copy-1", "/private/tmp/claude-9/s/222/scratchpad"), of("copy-2", "/private/tmp/claude-9/s/444/scratchpad")].join("\n") + "\n").unwrap();
+        assert_eq!((scratchpads(&by_id), copied(&by_id)), (vec!["/private/tmp/claude-9/s/444/scratchpad".to_string()], vec!["/private/tmp/claude-9/s/222/scratchpad".to_string()]));
         // A helper agent's calls are the session's too.
         let helper = dir.join("agent-1.jsonl");
         std::fs::write(&helper, [said("h1", &bash("h", "mkdir /tmp/cart-helper", "Make")), result("h")].join("\n") + "\n").unwrap();

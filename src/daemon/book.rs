@@ -37,6 +37,33 @@ pub struct Watch {
     /// if nobody saw it working.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn: Option<u64>,
+    /// The prompt its session stands at was reported. Over once it goes on.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub told: bool,
+    /// It was at work since it is watched, before `last`. (One written down
+    /// before this was kept: as if it had, or the end of its turn is lost.)
+    #[serde(default = "yes")]
+    pub worked: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Watch {
+    /// Its session (its turn count now: `turn`) was at work since it is
+    /// watched, seen or not: what it does after a prompt is the end of that
+    /// turn. A session that stood at a first-run question, or at a menu while
+    /// it was at rest, has its turn still to come.
+    pub fn has_worked(&self, turn: Option<u64>) -> bool {
+        self.worked
+            || match (self.turn, turn) {
+                (Some(then), Some(now)) => now > then,
+                // (Out of reach when it was watched: any turn counts.)
+                (None, now) => now != Some(0),
+                (Some(_), None) => false,
+            }
+    }
 }
 
 /// A report owed to the brain.
@@ -59,12 +86,58 @@ pub struct Pending {
     pub spoken: bool,
 }
 
+/// A session that stood at a prompt when its report went out. The line about
+/// it was only written down: the tower answers most prompts itself, and shows
+/// the others as a card in its own words. The user hears it when the session
+/// still stands there `STANDS_MS` later and no card asks them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Stand {
+    pub name: String,
+    pub space: Option<String>,
+    /// The line as it is written, and as it is said.
+    pub line: String,
+    pub said: String,
+    pub since_ms: u64,
+}
+
+/// What becomes of a `Stand` at a look.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StandNow {
+    /// Not long enough yet, or not looked at since the tower started.
+    Wait,
+    /// It went on, or a card asks the user: nothing is said.
+    Over,
+    /// It still stands there, and nobody was asked.
+    Tell,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Book {
     pub watches: BTreeMap<String, Watch>,
     pub seen: BTreeMap<String, SessionStatus>,
     pub outbox: Vec<Pending>,
+    /// By the session's address (`Stand`).
+    pub stands: BTreeMap<String, Stand>,
+}
+
+/// How long a session stands at a prompt before the plain line about it is
+/// told. Longer than the two minutes after which Claude Code refuses some
+/// prompts by itself: such a one is gone by then.
+pub const STANDS_MS: u64 = 150_000;
+
+/// What becomes of a stand now: `blocked` says whether its session is blocked
+/// (None: not looked at yet), `card` whether an open card asks about it.
+pub fn stand_now(s: &Stand, now_ms: u64, blocked: Option<bool>, card: bool) -> StandNow {
+    let age = now_ms.saturating_sub(s.since_ms);
+    match blocked {
+        None if age < STALE_MS => StandNow::Wait,
+        None | Some(false) => StandNow::Over,
+        Some(true) if card => StandNow::Over,
+        Some(true) if age < STANDS_MS => StandNow::Wait,
+        Some(true) => StandNow::Tell,
+    }
 }
 
 /// Reports older than this are dropped rather than delivered.
@@ -107,6 +180,17 @@ impl Book {
         Some(p)
     }
 
+    /// The session on `address` stands at a prompt: that is reported, once,
+    /// and the watch stays for the end of its turn. None when it was, or
+    /// nobody watches it.
+    pub fn fire_prompt(&mut self, address: &str, report: impl FnOnce(&Watch) -> Pending) -> Option<Pending> {
+        let w = self.watches.get_mut(address).filter(|w| !w.told)?;
+        w.told = true;
+        let p = report(w);
+        self.outbox.push(p.clone());
+        Some(p)
+    }
+
     /// A report owed without a watch (an open job). Once per address and
     /// status; a note (the send queue's) once per text.
     pub fn owe(&mut self, p: Pending) -> bool {
@@ -125,6 +209,10 @@ impl Book {
     pub fn note_seen(&mut self, address: &str, status: &SessionStatus) -> bool {
         if self.seen.get(address) == Some(status) {
             return false;
+        }
+        // It went on (or ended): the prompt it stood at is over, a next one counts anew.
+        if *status != SessionStatus::Blocked {
+            self.stands.remove(address);
         }
         self.seen.insert(address.to_string(), status.clone());
         if self.seen.len() > 400 {
@@ -191,11 +279,12 @@ pub fn reconcile(book: &Book, jobs: &[OpenJob], now: &BTreeMap<String, Now>, rea
         }
         let was = book.seen.get(address).cloned().unwrap_or_else(|| w.last.clone());
         let other = |n: &Now| matches!((w.created_ms, n.created_ms), (Some(a), Some(b)) if a != b);
-        let turned = |n: &Now| matches!((w.turn, n.turn), (Some(a), Some(b)) if b > a);
+        // (Up from a prompt: only the end of a turn is one.)
+        let finished = |n: &Now| was == SessionStatus::Working || w.has_worked(n.turn);
         match now.get(address) {
             None => out.push(Owed::Watch { address: address.clone(), status: SessionStatus::Gone, was }),
             Some(n) if !n.live || other(n) => out.push(Owed::Watch { address: address.clone(), status: SessionStatus::Exited, was }),
-            Some(n) if n.status.stopped() && (was == SessionStatus::Working || turned(n) || w.turn.is_none() || n.status == SessionStatus::Blocked) => {
+            Some(n) if n.status.stopped() && (finished(n) || n.status == SessionStatus::Blocked) => {
                 out.push(Owed::Watch { address: address.clone(), status: n.status.clone(), was })
             }
             // Still working, or not reporting yet (a first-run question: the trust check has it).
@@ -254,6 +343,36 @@ mod tests {
         }
     }
 
+    /// A stand is over when its session went on or a card asks about it,
+    /// waits its time, and one nobody looked at yet waits for a look.
+    #[test]
+    fn a_stand_is_told_only_when_it_still_stands_and_nobody_was_asked() {
+        let s = Stand { since_ms: 1_000, ..Default::default() };
+        let (young, old) = (1_000 + STANDS_MS - 1, 1_000 + STANDS_MS);
+        for (now, blocked, card, want) in [
+            (young, Some(true), false, StandNow::Wait),
+            (old, Some(true), false, StandNow::Tell),
+            (old, Some(true), true, StandNow::Over),
+            (young, Some(true), true, StandNow::Over),
+            (young, Some(false), false, StandNow::Over),
+            (old, Some(false), false, StandNow::Over),
+            (old, None, false, StandNow::Wait),
+            (1_000 + STALE_MS, None, false, StandNow::Over),
+        ] {
+            assert_eq!(stand_now(&s, now, blocked, card), want, "{now} {blocked:?} {card}");
+        }
+        // It is kept in the book, and leaves it when its session goes on.
+        let mut b = Book::default();
+        b.note_seen("t1", &"blocked".into());
+        b.stands.insert("t1".into(), s);
+        let again: Book = serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap();
+        assert_eq!(again, b);
+        b.note_seen("t1", &"blocked".into());
+        assert_eq!(b.stands.len(), 1);
+        b.note_seen("t1", &"working".into());
+        assert!(b.stands.is_empty());
+    }
+
     #[test]
     fn reconcile_reports_what_changed_while_down() {
         let mut b = Book::default();
@@ -275,6 +394,59 @@ mod tests {
             ],
             "t5 still works; vps didn't answer, so its session is unknown, not gone"
         );
+    }
+
+    /// A prompt that was reported isn't again after a restart of the tower,
+    /// and the end of that turn still is.
+    #[test]
+    fn a_prompt_is_reported_once_and_the_watch_outlives_a_restart() {
+        let path = std::env::temp_dir().join(format!("tower-watch-told-{}.json", std::process::id()));
+        let mut b = Book::default();
+        b.watches.insert("t5".into(), Watch { turn: Some(3), worked: true, ..watch("paint the boat shed", "blocked") });
+        assert!(b.fire_prompt("t5", |_| report("t5", "blocked")).is_some());
+        b.seen.insert("t5".into(), "blocked".into());
+        b.save_to(&path);
+        let mut b = Book::load_from(&path);
+        assert!(b.fire_prompt("t5", |_| report("t5", "blocked")).is_none());
+        let done = BTreeMap::from([("t5".to_string(), Now { live: true, status: "done".into(), created_ms: None, turn: Some(3) })]);
+        assert_eq!(reconcile(&b, &[], &done, |_| true), vec![Owed::Watch { address: "t5".into(), status: "done".into(), was: "blocked".into() }]);
+        assert!(b.fire("t5", |_| report("t5", "done")).is_some() && b.watches.is_empty());
+        assert_eq!(b.outbox.iter().map(|p| p.status.as_str()).collect::<Vec<_>>(), ["blocked", "done"]);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// The tower restarts while a session stands at a prompt: up from a
+    /// first-run question is no end of a turn, up from one in the middle is.
+    #[test]
+    fn up_from_a_prompt_over_a_restart_is_an_end_only_after_work() {
+        let path = std::env::temp_dir().join(format!("tower-watch-worked-{}.json", std::process::id()));
+        for (last, then, worked, now, turn, owed) in [
+            ("blocked", Some(0), false, "idle", 0, false),
+            ("blocked", Some(0), false, "done", 1, true),
+            ("blocked", Some(4), false, "idle", 4, false),
+            ("blocked", Some(4), true, "idle", 4, true),
+            ("blocked", Some(0), false, "blocked", 0, true),
+            ("blocked", None, false, "idle", 0, false),
+            ("blocked", None, false, "idle", 2, true),
+            // At work when it was last seen: the end of that turn, whatever its count says.
+            ("working", Some(4), false, "done", 4, true),
+            ("idle", Some(4), false, "idle", 4, false),
+        ] {
+            let mut b = Book::default();
+            b.watches.insert("t5".into(), Watch { turn: then, worked, ..watch("paint the boat shed", last) });
+            b.seen.insert("t5".into(), last.into());
+            b.save_to(&path);
+            let b = Book::load_from(&path);
+            let now = BTreeMap::from([("t5".to_string(), Now { live: true, status: now.into(), created_ms: None, turn: Some(turn) })]);
+            assert_eq!(reconcile(&b, &[], &now, |_| true).len(), usize::from(owed), "{last} {then:?} {worked} {now:?}");
+        }
+        // As a tower wrote it that didn't keep whether it worked: the end of its turn is owed.
+        std::fs::write(&path, r#"{"watches":{"t5":{"note":"paint the boat shed","since_ms":1,"last":"blocked","turn":3}},"seen":{"t5":"blocked"}}"#).unwrap();
+        let b = Book::load_from(&path);
+        assert!(b.watches["t5"].has_worked(Some(3)));
+        let now = BTreeMap::from([("t5".to_string(), Now { live: true, status: "idle".into(), created_ms: None, turn: Some(3) })]);
+        assert_eq!(reconcile(&b, &[], &now, |_| true).len(), 1);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

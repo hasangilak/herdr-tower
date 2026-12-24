@@ -8,7 +8,7 @@ use gpui_kit::{AnyElement, ClickEvent, Context, Div, FontWeight, SharedString, S
 
 use super::home::{LINE, SOFT, bay_label, mbtn, tg};
 use super::keys::{KEYS, Reach as _};
-use super::settings::{auto_merge_line, bug_cap_line, bug_memory_line, bug_sessions_line, listed, model_line, policy_line, talk_key_line, todo_tools_line, voice_line};
+use super::settings::{auto_merge_line, bug_cap_line, bug_memory_line, bug_sessions_line, listed, model_line, policy_line, restart_line, talk_key_line, todo_tools_line, voice_line};
 use super::window::whead;
 use super::{AMBER, NAVY, PALE, Panel, glass};
 use crate::orb::look::{self, fill, rgb, rgba};
@@ -397,6 +397,13 @@ impl Panel {
                 .more(todo_tools_line(steps))
                 .set(switch("todo-tools", steps).on_click(cx.listener(move |this, _, _, cx| this.set_todo_tools(!steps, cx))))
                 .under(self.said("todo-tools")),
+        );
+        let restart = now(self.full.as_mut().map(|f| &mut f.restart_on_update), crate::config::restart_on_update());
+        list.push(
+            setting("Restart sessions on a Claude Code update", if restart { "Idle sessions get the update, and ultracode comes back on." } else { "You type /restart yourself; that turns ultracode off." })
+                .more(restart_line(restart))
+                .set(switch("auto-restart", restart).on_click(cx.listener(move |this, _, _, cx| this.set_restart_on_update(!restart, cx))))
+                .under(self.said("auto-restart")),
         );
         let go = |id: &'static str, to: Scope, cx: &mut Context<Self>| mbtn(id, "Open", false, None).on_click(cx.listener(move |this, _, _, cx| this.nav_to(to.clone(), cx)));
         list.push(

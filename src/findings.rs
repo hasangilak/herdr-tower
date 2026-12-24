@@ -625,11 +625,15 @@ fn place_after(source: &str, new: &str) -> String {
     if source.is_empty() {
         return String::new();
     }
-    crate::spaces::update(|s| {
+    // (Not kept: it is placed all the same, and only its link to where it came from is missing.)
+    let linked = crate::spaces::update(|s| {
         if let Some(m) = s.missions.get_mut(new) {
             m.spun_from = Some(source.to_string());
         }
     });
+    if let Err(e) = linked {
+        eprintln!("[findings] {new} doesn't say it came from {source}: {e:#}");
+    }
     let ls = std::process::Command::new(crate::config::herdr_app_bin()).arg("ls").stdin(std::process::Stdio::null()).output();
     let Some(v) = ls.ok().and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok()).filter(|v| v["spaces"].is_array()) else {
         return "Herdr's window didn't answer: not placed".into();
@@ -1134,24 +1138,23 @@ pub fn bug_space_holds(s: &crate::spaces::Spaces, f: &Finding, procs: usize, now
 /// terminals (`list`): the sessions in it, its own tower
 /// (`brains::name_for`), and the reviewers the reviews book has for it
 /// (`reviewers`: their space and address).
-pub fn procs_in(list: &[Value], spaces: &[String], reviewers: &[(String, String)]) -> BTreeMap<String, usize> {
-    let live: Vec<&Value> = list.iter().filter(|t| matches!(t["agent"].as_str(), Some("claude-code" | "codex")) && t["state"].as_str().is_none_or(|s| s == "live")).collect();
+pub fn procs_in(list: &[crate::hc::Row], spaces: &[String], reviewers: &[(String, String)]) -> BTreeMap<String, usize> {
+    let live: Vec<&crate::hc::Row> = list.iter().filter(|t| t.live && matches!(t.agent.as_str(), "claude-code" | "codex")).collect();
     let mut out = BTreeMap::new();
     for space in spaces {
         let tower = crate::brains::name_for(space);
         let mut at: BTreeSet<&str> = BTreeSet::new();
         for t in &live {
-            let here = t["where"].as_str().and_then(|w| w.split(" / ").next()).is_some_and(|w| w.trim().eq_ignore_ascii_case(space));
-            if here || t["name"].as_str() == Some(tower.as_str()) {
-                at.insert(t["address"].as_str().unwrap_or(""));
+            let here = t.space().is_some_and(|w| w.eq_ignore_ascii_case(space));
+            if here || t.name.as_ref() == Some(&tower) {
+                at.insert(&t.address);
             }
         }
         for (sp, address) in reviewers {
-            if sp.eq_ignore_ascii_case(space) && live.iter().any(|t| t["address"].as_str() == Some(address.as_str())) {
+            if sp.eq_ignore_ascii_case(space) && live.iter().any(|t| t.address == *address) {
                 at.insert(address.as_str());
             }
         }
-        at.remove("");
         out.insert(space.clone(), at.len());
     }
     out
@@ -1584,8 +1587,8 @@ pub fn hold_for_space(space: &str) -> Option<String> {
 }
 
 /// The live Claude Code and Codex sessions among `hc ls`'s terminals.
-fn sessions_in(list: &[Value]) -> usize {
-    list.iter().filter(|t| matches!(t["agent"].as_str(), Some("claude-code" | "codex")) && t["state"].as_str().is_none_or(|s| s == "live")).count()
+fn sessions_in(list: &[crate::hc::Row]) -> usize {
+    list.iter().filter(|t| t.live && matches!(t.agent.as_str(), "claude-code" | "codex")).count()
 }
 
 impl World for Live {
@@ -1605,7 +1608,13 @@ impl World for Live {
         if space.is_empty() || !opened {
             // The launch took back what it made (`launch::open`): no space,
             // worktree or request is left with no session in it.
-            bail!("its session didn't open ({}){}", first_error(&r), if r["kept"] == false { "; nothing was kept" } else { "" });
+            let stays: Vec<String> = r["taken_back"]["worktrees"].as_array().into_iter().flatten().filter_map(|w| Some(format!("{} ({})", w["path"].as_str()?, w["kept"].as_str()?))).collect();
+            let kept = match stays.is_empty() {
+                false => format!("; its worktree stays: {}", stays.join(", ")),
+                true if r["kept"] == false => "; nothing was kept".into(),
+                true => String::new(),
+            };
+            bail!("its session didn't open ({}){kept}", first_error(&r));
         }
         // As a fork of the space it was found in would be: right after it, linked to it.
         let placed = place_after(&f.report.space, &space);
@@ -1616,8 +1625,10 @@ impl World for Live {
         queue_to(session, text).is_ok()
     }
 
-    fn working(&mut self, session: &str) -> bool {
-        crate::hc::get(session).is_some_and(|t| t["status"].as_str() == Some("working"))
+    /// (None is told: the queue gives a session the tower's line only after its
+    /// turn, and that is a turn more. The record has it.)
+    fn working(&mut self, _session: &str) -> bool {
+        false
     }
 
     fn herdr_answers(&mut self) -> bool {
@@ -1670,7 +1681,7 @@ pub fn published_in(p: &Path, w: &mut dyn World, id: &str, url: &str, now: u64) 
                     "Waiting in line for a space, number {place} ({why}). Its space opens by itself when there is room, with the same goal, worktree and write-up{}. Don't publish it again or launch it yourself, and say nothing about it.",
                     match (joined, told) {
                         (true, true) => ", and the session that found it was told to carry on",
-                        (true, false) => "; the session that found it isn't in a turn, so it isn't woken for this (the record has it)",
+                        (true, false) => "; the session that found it isn't told, so it isn't woken for this (the record has it)",
                         (false, _) => "",
                     }
                 ) }));
@@ -1695,9 +1706,9 @@ pub fn published_in(p: &Path, w: &mut dyn World, id: &str, url: &str, now: u64) 
             w.tell_user(&f, &told_user_line(&f, place, &why), false);
             Ok(json!({ "id": f.id, "state": f.state, "queued": true, "place": place, "why": why, "error": error, "url": f.url, "finder_told": told,
                 "next": format!(
-                    "Its space didn't open ({}), so nothing was left behind and it waits in line, number {place}: it opens by itself when there is room{}. Don't publish it again or launch it yourself, and say nothing about it.",
+                    "Its space didn't open ({}), so it waits in line, number {place}: it opens by itself when there is room{}. Don't publish it again or launch it yourself, and say nothing about it.",
                     clip(&error, 160),
-                    if told { ", and the session that found it was told to carry on" } else { "; the session that found it isn't in a turn, so it isn't woken for this (the record has it)" }
+                    if told { ", and the session that found it was told to carry on" } else { "; the session that found it isn't told, so it isn't woken for this (the record has it)" }
                 ) }))
         }
     }
@@ -3378,7 +3389,7 @@ mod tests {
         let space = "shop › bug-totals".to_string();
         let other = "shop › bug-totals › bug-rounding".to_string();
         let tower = crate::brains::name_for(&space);
-        let list: Vec<Value> = vec![
+        let list = [
             json!({ "address": "t1", "agent": "claude-code", "state": "live", "where": "shop › bug-totals / fix" }),
             json!({ "address": "t2", "agent": "claude-code", "state": "live", "name": tower }),
             json!({ "address": "t3", "agent": "claude-code", "state": "live", "where": "elsewhere / review" }),
@@ -3386,7 +3397,8 @@ mod tests {
             json!({ "address": "t5", "agent": "claude-code", "state": "live", "where": "shop › bug-totals › bug-rounding / fix" }),
             json!({ "address": "t6", "agent": "codex", "state": "exited", "where": "shop › bug-totals / old" }),
             json!({ "address": "t7", "agent": "claude-code", "state": "live", "where": "shop › bug-totals / reviewer" }),
-        ];
+        ]
+        .map(crate::hc::row);
         // t3 reviews it from a folder of its own; t7 is in the space and in the book: counted once.
         let reviewers = vec![(space.clone(), "t3".to_string()), (space.clone(), "t7".to_string()), (space.clone(), "t9-gone".to_string())];
         let p = procs_in(&list, &[space.clone(), other.clone()], &reviewers);
@@ -3508,7 +3520,7 @@ mod tests {
         w.idle.insert(bugs[1].report.session.clone());
         let v = published_in(&p, &mut w, "f2", &url("f2"), 20_000).unwrap();
         assert_eq!((v["queued"].as_bool(), v["finder_told"].as_bool()), (Some(true), Some(false)));
-        assert!(v["next"].as_str().unwrap().contains("isn't in a turn, so it isn't woken for this"));
+        assert!(v["next"].as_str().unwrap().contains("isn't told, so it isn't woken for this"));
         assert_eq!(w.told.len(), told, "nothing sent to the idle finder");
         // The line itself still has it, and the record says it.
         assert_eq!(place_in_line(&load_from(&p), "f2"), Some(1));

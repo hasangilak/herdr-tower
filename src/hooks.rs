@@ -256,6 +256,8 @@ pub fn agent(app: &str) {
 /// An agent hook's input as the tower's event (None: one it doesn't follow).
 pub fn agent_event(app: &str, terminal: &str, v: &Value) -> Option<crate::daemon::sessions::AgentEvent> {
     let event = match v["hook_event_name"].as_str().unwrap_or("") {
+        // The same conversation goes on, mostly in the middle of a turn.
+        "SessionStart" if v["source"] == "compact" => "compact",
         "SessionStart" => "start",
         "UserPromptSubmit" => "prompt",
         "PermissionRequest" => "permission",
@@ -473,7 +475,7 @@ fn last_prompt(path: &str) -> Option<String> {
     let mut last = None;
     for line in data.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-        if v["type"] != "user" || v["isMeta"] == true {
+        if v["type"] != "user" || v["isMeta"] == true || crate::questions::own_command(&v) {
             continue;
         }
         let c = &v["message"]["content"];
@@ -493,6 +495,9 @@ fn last_assistant_text(path: &str) -> Option<String> {
     let mut last = None;
     for line in data.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if crate::questions::own_command(&v) {
+            continue;
+        }
         match v["type"].as_str() {
             Some("assistant") => {
                 if let Some(blocks) = v["message"]["content"].as_array() {
@@ -531,6 +536,23 @@ mod tests {
         let (ppid, name) = parent_of(std::process::id()).unwrap();
         assert_eq!(ppid, std::os::unix::process::parent_id());
         assert!(!name.is_empty());
+    }
+
+    #[test]
+    fn a_restart_on_an_update_is_no_prompt_and_no_answer() {
+        let f = std::env::temp_dir().join(format!("tower-hooks-restart-{}.jsonl", crate::history::now_ms()));
+        let mut rows = vec![
+            json!({"type": "user", "message": {"content": "fix it"}}).to_string(),
+            json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Fixed."}]}}).to_string(),
+        ];
+        rows.extend(crate::questions::tests::rows_of_a_restart());
+        std::fs::write(&f, rows.join("\n")).unwrap();
+        let path = f.to_string_lossy();
+        assert_eq!((last_prompt(&path).as_deref(), last_assistant_text(&path).as_deref()), (Some("fix it"), Some("Fixed.")));
+        // `/goal …` is written the same way, and is one.
+        std::fs::write(&f, [rows, crate::questions::tests::rows_of_a_goal()].concat().join("\n")).unwrap();
+        assert!(last_prompt(&path).is_some_and(|p| p.contains("all tests pass")));
+        let _ = std::fs::remove_file(&f);
     }
 
     #[test]
@@ -606,6 +628,9 @@ mod tests {
             .unwrap();
         assert_eq!(e.text, "permission to use Bash: npm test");
         assert!(agent_event("claude", "t5", &json!({"hook_event_name":"PreToolUse"})).is_none());
+        for (source, event) in [("startup", "start"), ("resume", "start"), ("clear", "start"), ("compact", "compact")] {
+            assert_eq!(agent_event("claude", "t5", &json!({"hook_event_name":"SessionStart","source":source})).unwrap().event, event);
+        }
         // A browser tool's call: shown at once, with the site it names.
         let b = agent_event("claude", "t5", &json!({"hook_event_name":"PreToolUse","tool_name":"mcp__claude-in-chrome__navigate","tool_input":{"tabId":1,"url":"https://www.sooner.de/de"}})).unwrap();
         assert_eq!((b.event.as_str(), b.text.as_str()), ("browser", "mcp__claude-in-chrome__navigate\tsooner.de"));

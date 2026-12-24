@@ -12,7 +12,8 @@ pub const POLICIES: [&str; 3] = ["normal", "keep-moving", "ask-everything"];
 
 /// Answers a question set (`target`: its id, or a session's address) with
 /// `answers` (`[{tab, choice, attachments?}]`); `submit` sends them (else
-/// they are only filled in). The set as it is now. Pressed in a window: the
+/// they are only filled in). What became of it: the set, or its card's reply
+/// (`reading`: its words are read first). Pressed in a window: the
 /// user's (`answer_as` for a command).
 pub fn answer(target: &str, answers: Value, submit: bool) -> Result<Value> {
     answer_as(target, answers, submit, Some(crate::peers::PRESSED.into()), "")
@@ -29,16 +30,28 @@ pub fn answer_as(target: &str, answers: Value, submit: bool, from: Option<String
 
 /// The user doesn't want to answer it here (pressed in a window).
 pub fn dismiss(id: &str) -> Result<()> {
-    dismiss_as(id, Some(crate::peers::PRESSED.into()), "")
+    dismiss_shown(id, vec![]).map(drop)
+}
+
+/// `dismiss`, pressed on a card that showed the question sets `shown`: what
+/// it asks by now, unseen, isn't dismissed with it.
+/// False: it does, and stays open.
+pub fn dismiss_shown(id: &str, shown: Vec<String>) -> Result<bool> {
+    let r = send_dismiss(Request::Dismiss { id: id.into(), from: Some(crate::peers::PRESSED.into()), said: String::new(), shown })?;
+    Ok(r.state.is_none_or(|v| v["state"] != "open"))
 }
 
 /// `dismiss`, given by `from`, on what the user `said`.
 pub fn dismiss_as(id: &str, from: Option<String>, said: &str) -> Result<()> {
-    let r = protocol::send(&Request::Dismiss { id: id.into(), from, said: said.trim().into() })?;
+    send_dismiss(Request::Dismiss { id: id.into(), from, said: said.trim().into(), shown: vec![] }).map(drop)
+}
+
+fn send_dismiss(req: Request) -> Result<protocol::Response> {
+    let r = protocol::send(&req)?;
     if !r.ok {
         bail!("{}", r.error.unwrap_or_default());
     }
-    Ok(())
+    Ok(r)
 }
 
 /// How questions are handled from now on: kept in config.toml, and told to

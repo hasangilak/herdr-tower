@@ -556,12 +556,12 @@ pub fn report(cfg: &Config, running: &[Running]) -> Value {
 pub fn known_from_herdr() -> Vec<Known> {
     let mut out = vec![];
     for row in crate::hc::list_on(None).unwrap_or_default() {
-        let Some(name) = crate::hc::name(&row).map(String::from) else { continue };
+        let Some(name) = row.name.clone() else { continue };
         let main = name == brain::NAME || name == brain::name();
-        if !main && !(is_space_brain(&name) && is_brain_folder(row["cwd"].as_str().unwrap_or(""))) {
+        if !main && !(is_space_brain(&name) && is_brain_folder(&row.cwd)) {
             continue;
         }
-        if let Some(t) = crate::hc::get(row["address"].as_str().unwrap_or(&name)) {
+        if let Some(t) = row.whole() {
             out.push(crate::daemon::brains::known_of(&name, &t, None));
         }
     }
@@ -645,9 +645,9 @@ pub fn cmd_model(model: Option<String>, effort: Option<String>, restart: bool, a
 pub fn stop_space_brains() -> Vec<String> {
     let mut out = vec![];
     for row in crate::hc::list_on(None).unwrap_or_default() {
-        let Some(name) = crate::hc::name(&row) else { continue };
-        if is_space_brain(name) && is_brain_folder(row["cwd"].as_str().unwrap_or("")) && brain::stop(row["address"].as_str().unwrap_or(name)) {
-            out.push(name.to_string());
+        let Some(name) = row.name.clone() else { continue };
+        if is_space_brain(&name) && is_brain_folder(&row.cwd) && brain::stop(&row.address) {
+            out.push(name);
         }
     }
     out

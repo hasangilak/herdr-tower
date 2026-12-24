@@ -1193,6 +1193,14 @@ pub fn auto_path(pr: &Pr, on: bool) -> Path {
     if !pr.open() {
         return yours("it isn't open");
     }
+    // Its card was put on hold: theirs, until they let it go or press.
+    if let Some(held) = pr.held_line() {
+        return Path::Yours(held);
+    }
+    // Stopped while a "Merge all" had it, or behind one that came back: theirs, until they press again.
+    if pr.stopped_ms.is_some() {
+        return Path::Yours(pr.stopped_line());
+    }
     if let Some(a) = pr.auto.as_ref().filter(|a| a.state == "failed" && a.sha == pr.head_sha) {
         return Path::Yours(format!("the tower couldn't merge it: {}", a.why));
     }

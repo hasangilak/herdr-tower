@@ -104,6 +104,62 @@ card is still up.
 A turn the user stopped with Esc asks nothing: Claude Code's own line under
 it ("Interrupted · What should Claude do instead?") makes no card.
 
+**A prompt that takes itself back.** When Claude Code can't rule out a
+dangerous removal it asks, and with nobody to answer it counts down ("will
+automatically block this request in 1:56"), refuses the command and goes on.
+Such a prompt becomes no card and is told to nobody while it counts down: its
+`decision` stays null, whatever is recommended (`src/daemon/asks/withdrawn.rs`,
+`questions::passes`). Only when the countdown is on its screen, the whole
+command is known, and the possible removal is all that speaks against a yes:
+Claude Code's own warning, or removals that stay inside the session's own
+temporary files (its scratchpad, a `mktemp -d` of the same command, what an
+earlier call of it made). A command that by its own words deletes anything
+else, deploys, pushes to a shared branch, or touches money or secrets is the
+user's at once, as ever; with the policy `ask-everything` every prompt is.
+Nobody says yes to it for the user. What becomes of it:
+
+- Refused by itself (the session's transcript says so): one line in the
+  record, "… -> Claude Code refused it by itself, as nobody answered in time",
+  and a note to its space's tower, which can tell the session a way that
+  deletes nothing. Kept in `questions.json` (`withdrawn`).
+- The same removal again, or any other of that session within ten minutes:
+  the user's at once, and the card says what was refused.
+- The session's turn ends on the refusal: a card that says what was refused.
+  What it asks or waits for then has its own card, which says it too. When
+  only its own temporary files would have been deleted, they may stay: no
+  card, but its space's tower gets a `[watch]` note, tells it to go on, and
+  says so when it can't.
+- Still on the screen 20 seconds after its time: the user's. So it is at once
+  when its countdown is gone and it still stands there: any key at the prompt
+  ends the countdown for good, and nothing takes the prompt back after that.
+  (One taller than its terminal is read again then, `questions::redrawn`: the
+  user's after the usual wait.) Its card says "Its countdown is over, and it
+  still waits for an answer."
+
+The countdown is no part of what the prompt asks: ticking, gone, or only just
+begun, and on however many lines a narrow terminal draws it, it is the same
+prompt with the same id (`questions::steady`). One too tall for its terminal
+shows a few more lines of its start in the countdown's place: the same prompt
+read again (`questions::redrawn`), so its card goes on. An answer from a card ends it
+too, with the key that goes before every answer, and goes in all the same. Where
+more lines show after that key, the prompt is looked at once more: its command
+has to say that it is still the one the answer is for (`Asks::is_still`). Where
+the command isn't known, nothing is typed. The card has the new lines and says
+so, and the next press goes in.
+
+An answer is for the command it was given for (`questions::same_command`).
+Two commands can end the same, and all that shows of both in a low terminal is
+that end: where the tower knows both from the transcript and they differ, the
+second is another prompt, with an id and a card of its own
+(`Inner::own_id`), and neither the user's yes to the first nor a late one of
+the tower's goes into it. Where neither is known, the lines on the screen have
+to be the same but for the countdown. Where only the first is known, the next
+prompt may stand there before its transcript has it: it is looked for a second
+longer, and then the prompt goes on by its lines alone, without what was said
+about the command. Else nothing is typed, the card shows what is asked now, and
+the answer is given again. Keys that had to wait for the terminal look at the
+prompt once more before they go in.
+
 ## The question set
 
 ```json
@@ -177,7 +233,8 @@ sender note): the chosen recommendation's text or the user's own words
 (typed or spoken, with files attached as the panel does), several questions
 numbered `1.`, `2.`, …. If the session is working again by then, the reply
 waits (`status: queued`) and goes in when that turn ends, however long the
-turn takes, a restart of the tower included. A waiting reply is dropped when
+turn takes, a restart of the tower included: it is kept as waiting until it is
+noted as on its way in. A waiting reply is dropped when
 the session is gone, when it finished and started a turn of its own meanwhile
 (herdr-core's turn count; a dialog on the way doesn't count), or when that
 turn ended over 30 minutes ago (the tower wasn't there to type it). The
@@ -186,6 +243,97 @@ the tower gave itself goes back to the brain (`[queue] <session> didn't get
 your own answer …`), and the user isn't told. It is typed only while the
 session is idle or done (read again just before; `hc send --if idle` when
 idle), never into a dialog.
+What a session shows in place of its input box can take the reply. When Herdr
+sees no turn start on it and the session's transcript doesn't have it, it is
+typed once more; when the session takes neither, the card comes back
+(`until_in`).
+
+The turn Herdr saw may have been about something else, so the user's own
+answer is looked for in the transcript as well (`src/daemon/asks/landed.rs`),
+behind where that ended before the first key. Until it is there, nothing that hangs on it is done: its words are no request
+in that session yet, and no card beside it closes. When it still isn't there
+after 8 seconds:
+
+- its card is open again and says "Your answer didn't reach the session: …",
+  with that answer among its choices, and the user is told once. It isn't
+  typed again by itself. For another minute it may still turn up; the card
+  then closes with it. However long after that the user answers the card
+  again, the first answer is looked for once more (below). It closes as well
+  when the user gives the same answer in the session's own terminal;
+- no card comes back when the whole answer stands at the end of a longer
+  message: it went in behind something that stood in the input box already
+  (half a line, a stray key), and counts as in. The record says so. (One
+  word that only ends another one, or a number, isn't it: "1" in "#31". Right
+  behind half a word it can't be told from that, so the user hears of it);
+- none comes back either when its question is over for another reason: the
+  user typed there themselves, the session asks something else by now, or it
+  has ended. No card says so then, so the user has their words back in a note
+  ("Your reply to … didn't go in: …"), once, and the record has a line. The
+  words of another answer they gave meanwhile stand in it as well. The same
+  holds for an answer that waited for the turn's end and couldn't be typed
+  then. A line counts as typed by the user only when that is sure.
+  With a doubt their card comes back: a line that still waits in the
+  session's queue, one that waited there since before the answer, or one
+  from before the tower last started. A session that is over is asked by the
+  transcript it left, also when the tower starts again only then;
+- nobody can tell for Codex, another machine, a `/command`, a text Claude
+  Code writes down in other words, or a session that writes another
+  transcript by now (`/clear`, a move to another account). The answer counts
+  as in, and the record has a line that says so.
+
+One look that fails (Herdr doesn't answer) decides nothing: the next one
+does, and only when none of them worked can nobody tell. An answer that was
+typed and that the session didn't take is a lost answer like any other.
+
+One answer to a question goes in at a time. While the first is being typed
+and looked for, also right after a restart, a second one isn't typed. The
+same words count as answered; when the first then fails before anything was
+typed, the card says so, as whoever sent the second reads no error. Other
+words are refused as `changed` ("Not sent: your first answer is still on its
+way into …") and are among the card's choices in the moment it is open again,
+as soon as it is known what became of the first. After three minutes the
+first one holds nothing up any more. (`changed` comes only while the first is
+being typed, or after a restart. While it is looked for, the card is answered:
+another answer is refused as `answered`, and its words aren't kept.)
+
+A question the user's answer to went in is theirs, also while its card is open
+again: the word of a tower that was asked first isn't typed over it and
+doesn't close it, a restart leaves the card open while its session works, and
+it is on hold no longer. (One whose answer they took back is as it was.)
+
+The user answers a card that came back, and the first answer is there after
+all. The same answer: nothing is typed, the card closes, and it is an answer
+like any other. Another one: nothing is typed either. The card stays open,
+says "Your first answer reached … after all: …" and has the new answer among
+its choices; the answer itself is refused as `changed`, with a sentence that
+begins with "Not sent". Two seconds after that, their next answer is typed: it
+is their word, now that they know. That holds over a restart, and nothing but
+their answer, a dismissal, or the question being over closes that card. When
+nobody can tell whether the first is there, the second is typed.
+
+A dialog is answered with keys, so the result of its call tells. One that
+still stands there after 8 seconds without a result is open again; one that is
+gone and has none yet (its command runs) is left alone. While Herdr says
+nothing, neither is known: the next look decides, and after a minute without
+one the card is open again and says just that. All of this is kept in
+`questions.json` from before the first key, and looked at again after a
+restart.
+
+A tower that stopped in the middle leaves the answer to the next one, and that
+asks the session's transcript, not what the session does by then. There: the
+question is over. Not there: its card is open again, as above. Nobody can tell
+(another machine, another program, Herdr silent): nobody saw how the typing
+ended either, so its card is open and says "Your answer may have gone in
+already … Look there before you answer again", with the words. Nothing is
+typed again by itself.
+
+An answer the tower gave itself is kept there too, for as long as its typing
+takes, and isn't looked for while that tower runs: it is the tower's to notice.
+Only when the tower stopped meanwhile does the next one look for it. There: the
+question is over. Else it is the user's from then on, its card says what became
+of "The tower's own answer", and no tower answers it any more. While one is
+typed, the user's answer to the same question is refused ("answers are already
+going in").
 
 When the user replies in the session's own terminal instead (its
 `UserPromptSubmit` hook brings the words, and the tower didn't type them),
@@ -196,6 +344,14 @@ to them as it is: escalated at once (`reason`: "asked at the end of a turn
 you typed in its terminal"), with no `[question-text]` note to the brain,
 and not said. docs/quiet-tower.md, "Answered in the session's own
 terminal", has the whole of it.
+
+A question nobody has answered is open again after a restart of the tower: the
+same card, with its own answers, and not said a second time. That its session
+is at work by then says nothing, since the tower that knew on whose prompt has
+ended; it stays open while that turn runs, and from the next turn on it goes as
+always. It is over only when an answer had gone in or waits there, or when the
+session is gone. (An answer typed in the session's own terminal while no tower
+ran is one it doesn't know of: the card stays.)
 
 ## A question back
 
@@ -217,6 +373,8 @@ terminal is an answer as ever.
    answer to …". The tower of its space gets it at once as a `[card]` note,
    whoever raised the card: the session that asked may be busy for an hour. If
    no tower had it when the daemon stopped, it is asked at the next start.
+   When none can be reached, that question's line says so and why; an answer
+   that comes all the same stands there instead, and nobody is asked again.
 4. `tower explain <card> --question <n> "<answer>"` puts the answer on the card
    with who gave it, and says it to the user, at every level of telling (not in
    a muted space). Every question on a card has its number, in the note and on
@@ -227,11 +385,58 @@ answer, Undo, dismiss, other words) wins, and the reading is dropped: never
 both. Put on hold meanwhile, an answer isn't carried out: the card says so, and it is
 said aloud;
 a question is still asked. Words that were being read when the tower stopped
-count as a question.
+count as a question. When the card is over by itself before they were read, the
+user has them back in a note ([answer-endings.md](answer-endings.md) has every way
+an answer can end, and who hears of it).
 On a card with several questions the whole card stays open, and its other
 answers are given again.
 
+## A turn that a tower started
+
+"Once you have settled this, I go on" at the end of a turn means whoever gave
+the session that turn's work. When that was a tower (it queued the instruction,
+or opened the session with it), the question or the wait goes to that tower
+first, not to the user: a `[question-text]` note with `"yours": true` and the
+end of the message whole, `reason` "put to the tower whose instruction it
+works on". No card, no "waits for you", nothing said.
+
+- **Whose turn it is:** each session keeps the tower it works for
+  (`AgentSession::works_for`, in `sessions.json`). It is the tower whose
+  instruction came last; from the moment the user speaks there (in its
+  terminal, from the panel or the phone, or with their answer on a card) it is
+  nobody, for that whole turn. Notes, messages between sessions and the
+  session's own prompts change nothing.
+- **It is over** when that tower's next instruction to the session answers it
+  (a model reads both; when the tower stopped before that was read, the next
+  one reads it again, from the queue's file, and nobody else is asked until
+  then; when it can't be read, the card says "It may be answered already, a
+  tower wrote there …"), when the tower answers it with `tower recommend
+  --decision auto`, or when it says that nothing is open (`--none`).
+- **It becomes the user's card** when the tower passes it on (`--decision
+  escalate`, however sure that tower is of what it would pick: the scores don't
+  turn this one into an answer), when what it would answer is the user's after
+  all (`questions::kept`, also with `--decision auto`), when it says nothing for ten minutes (counted from when it was
+  asked, also over a restart), or at once when that tower can't be reached.
+  The card says which of these it was. One it didn't answer in time still
+  closes when the tower answers after all, in either way (its note can have
+  waited while it was busy). Its next instruction doesn't close one it passed
+  on.
+- **It takes the card back.** With `tower recommend <id> --none`, when it was
+  late, or passed it on itself though no rule kept it for the user
+  (`QuestionSet::passed_on`): that tower only, in its own terminal, and only
+  while the user has done nothing with the card (typed on it, put it on hold).
+  A card that was the user's from the start, or that a rule or the scores left
+  to them, is no tower's to take back.
+- **What stays the user's from the start** (`questions::the_users`): merging,
+  releasing, production, deleting, money, secrets, access, what goes to other
+  people, what stops or installs a program, also when that stands only in an
+  option or in the sentence after the question; and everything with `tower
+  policy ask-everything`. These are words. What they miss does reach the tower,
+  whose list of what to pass on (questions-90-10) is the same as ever.
+
 ## Waiting for you
+
+(For a turn the user started, or one nobody knows the giver of.)
 
 A turn can also end handing something to the user without asking a
 question: "PR #1250 is open; the merge command is blocked for me, so you need
@@ -272,6 +477,27 @@ card of its own.
 
 "… waits for your …" and "wartet auf dein …" are heard for such a merge and for
 a release (`decisions::no_prs_merge`), not for a PR's: its merge card asks it.
+
+A turn that ends on an open PR has that PR's merge card, and the card asks the
+merge and nothing else. What the turn asks beside it is never dropped for it
+(`beside_merges` in `src/daemon/asks.rs`), whether the PR has its card, is a
+draft, is under review or is another session's:
+
+- a question ("PR #12 is open. Should the old prices stay?") is read by the
+  brain like any other at the end of a turn, also beside "it waits for your
+  merge"; so is a sentence that may ask for something else;
+- a wait that isn't wholly the merge of one of those PRs (`merge_ask`: "Once
+  you've merged #12, may I throw the old labels away?", "Please merge dev into
+  main") is read by the brain too, before the user gets a card, also when the
+  merge is asked after it ("Please confirm the price list. Please merge #12.");
+- so is a yes to something else after which the session merges by itself
+  ("Waiting for your OK on the new prices, then I merge #12", "Wenn die Preise
+  für dich passen, werde ich #12 mergen"): that is no merge ask, though it
+  names the merge (`more_than_the_merge`).
+
+Only a turn that asks that merge ("Please review and merge #12" as well: the
+user looks at a PR on its merge card), or nothing, ends with the merge card
+alone. In doubt it is a card more.
 
 It needs the user as a blocked session does:
 
@@ -363,9 +589,21 @@ With its recommendations the brain gives a decision: `tower recommend <id>
   ("Yes, and use auto mode", "Yes, and always allow access to /tmp",
   "Yes, and don't ask again for …", "allow all edits during this session",
   bypass permissions, auto-accept edits) is swapped for the plain yes ("Yes",
-  "Yes, proceed", "Yes, manually approve edits"), and the swap is logged; with
-  no plain yes, or any other pick ("No", "Tell Claude what to change"), it
+  "Yes, proceed", "Yes, manually approve edits"); with no
+  plain yes, or any other pick ("No", "Tell Claude what to change"), it
   escalates. This holds for every policy.
+  Which yes and which no are plain is a list of what Claude Code and Codex
+  really write (`PLAIN_YES`, `PLAIN_NO`); any other is none, so a new one
+  costs a suggestion and never a permission.
+  Its buttons say what they do (`questions::plainly`): one that picks
+  anything but a plain yes or a plain no has the dialog's own words, whole,
+  whatever the brain wrote for it, and is never the tower's pick. A yes that
+  lasts makes way for the plain yes; where there is none, or for any other
+  pick, nothing is suggested and the card has the dialog's own options. A
+  plan's own no ("Tell Claude what to change") only waits for words: it says
+  so, and what the brain would ask for is its reason. A
+  question of Claude's that was read off the screen as a prompt (it has a
+  line for an answer of one's own) keeps its suggestion.
 - **escalate**: the card stays for the user, who hears one sentence: "The
   web session asks: Should I deploy to production? I'd say: Not yet." (held
   for later if another space is in focus, as notices are).
@@ -386,7 +624,15 @@ clean`, `git checkout -- .`, `git reset`, `git restore`, `docker rm`, `docker
 system prune`, `DROP`, `DELETE FROM`), rewriting git history (`git rebase`),
 running as root or changing permissions (`sudo`, `chmod -R`, `chown`), killing
 processes (`kill -9`, `pkill`), skipping the checks (`--no-verify`),
-infrastructure, secrets or money always escalates. Right before an answer is
+infrastructure, secrets or money always escalates. Money is read in a module of
+its own (`src/spend.rs`): buying, booking, ordering, renting, upgrading or
+renewing a plan, subscribing, paying, an answer with a price, in English and
+German, in the question, its options and the sentence before it. What has been
+paid already ("the run cost 2 dollars, shall I commit?") and what a shop's
+software is made of ("the buy button") doesn't count, nor what the session's
+task says. No yes of the tower's own (a PR, a dev deploy, "Always do this")
+covers such a question. Beside these words the brain reads each question
+itself, and money is the user's there as well. Right before an answer is
 typed for the user the dialog is read again, and the policy, this rule and
 the menu check run on what it shows now; if one fails, it escalates instead.
 
@@ -530,13 +776,17 @@ borderline ones too, never the hard list); `ask-everything` (nothing is
 answered for the user).
 
 If the brain gives no decision within 40 seconds (it's away or busy), a
-dialog escalates by itself. A dialog the tower can't read gets the plain
-notice, as before.
+dialog escalates by itself (one that takes itself back: 20 seconds after its
+time, see above). A dialog the tower can't read gets the plain notice, as
+before.
 
 ## Answering
 
 `POST /v1/questions/{id}/answer` (phone), the panel through the daemon
-(`Request::Answer`), or `tower answer <id> --json '[…]'`:
+(`Request::Answer`), or `tower answer <id> --json '[…]'`. All of them, and an
+answer to the question's card, come in by one door (`askback::given`): it finds
+the card, has words read first that may ask something back, and says what
+becomes of what was typed there before (docs/answer-endings.md):
 
 ```json
 {"answers": [
@@ -568,7 +818,10 @@ key:
    unanswered, and must show every answer given; then "Submit answers".
    Never blind: anything else stops it.
 5. Menus (permission, plan, Codex): the option's number, and Enter if the
-   number only moved the cursor; done when the prompt is gone.
+   number only moved the cursor; done when the prompt is gone. Claude Code's
+   permission prompt takes the number at once, so one that still shows is
+   waited for first: its screen may be slow. One whose start is out of sight
+   gets no Enter at all.
 
 What was answered in the dialog already stands: answers for tabs it shows
 answered are left out, and the keys start from the tab it is on. When every
@@ -594,8 +847,12 @@ characters (C0, DEL, C1; line breaks and tabs stay).
 One answer at a time: a set is marked `answering` in the same step that
 checks it isn't already, so the phone, the panel and the tower can't type
 into one dialog together, and keys for a session go in under its typing
-guard (`hc::typing(address)`), held while a dialog is driven or a reply is
-typed.
+guard (`hc::typing_within`), held while a dialog is driven or a reply is
+typed. A look above that screen holds it too. Whoever
+types one thing waits for that (90 seconds at most); a round that has other
+sessions to look after waits five (`hc::SOON`). A
+terminal that isn't free by then is left alone (`hc::NotFree`): an answer, a
+message or a report waits, and goes in at a later round.
 
 ## By voice
 

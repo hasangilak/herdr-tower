@@ -102,6 +102,10 @@ pub fn from_terminals_agent(ev: &AgentEvent, foreground_pid: Option<u64>) -> boo
     }
 }
 
+/// A turn the user spoke in that ended, as the session's own hook said. (Herdr
+/// doesn't count one that ends with a background job still going.)
+const OVER: u64 = u64::MAX;
+
 /// An agent session as its hooks describe it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct AgentSession {
@@ -135,6 +139,15 @@ pub struct AgentSession {
     /// limit lifted (`crate::daemon::failover::Turn`).
     #[serde(default, skip_serializing_if = "is_zero_ms")]
     pub limited_ms: u64,
+    /// The tower on whose instruction it works (`tower-shop`), until the
+    /// user speaks there: what it asks at the end of a turn is that tower's
+    /// to answer first (`Asks::asked_first`). Empty: the user's words, or
+    /// nobody knows.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub works_for: String,
+    /// The turn (its count) the user spoke in last: theirs, whoever else writes into it. `OVER` once it ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub users_turn: Option<u64>,
     pub event: String,
     pub event_ms: u64,
     #[serde(default)]
@@ -184,6 +197,10 @@ struct Book {
     /// gone (`forget`): by session id, the terminal and when it went.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     ended: BTreeMap<String, (String, u64)>,
+    /// The tower that opened a session with its first task, by the terminal,
+    /// until its first hook event is here (`given`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    opened: BTreeMap<String, String>,
 }
 
 pub struct Sessions {
@@ -258,7 +275,14 @@ impl Sessions {
         let ours = |s: &str| s == id || (!origin.is_empty() && s == origin);
         let mut changed = false;
         if b.sessions.get(from).is_some_and(|s| id.is_empty() || ours(&s.session_id)) {
-            b.sessions.remove(from);
+            // Whose word it works on goes with it, unless it has a new one there.
+            if let Some(was) = b.sessions.remove(from)
+                && let Some(s) = b.sessions.get_mut(to)
+                && s.works_for.is_empty()
+                && s.users_turn.is_none()
+            {
+                s.works_for = was.works_for;
+            }
             changed = true;
         }
         if !id.is_empty() && b.ended.remove(&id).is_some() {
@@ -273,6 +297,28 @@ impl Sessions {
         }
     }
 
+    /// Whose words the session in `terminal` works on from here: a tower's
+    /// (`Some`: its name) or the user's (`None`), in the turn it is on
+    /// (`turn`: its count). A turn the user spoke in stays theirs when a
+    /// tower's instruction comes into it as well, until it ends (`OVER`).
+    pub fn given(&self, terminal: &str, tower: Option<&str>, turn: Option<u64>) {
+        let mut b = self.lock();
+        let Some(s) = b.sessions.get_mut(terminal) else {
+            // Just opened: none of its hooks has said a word yet.
+            if let Some(t) = tower {
+                b.opened.insert(terminal.to_string(), t.to_string());
+                self.save(&b);
+            }
+            return;
+        };
+        match tower {
+            Some(_) if turn.is_some() && s.users_turn == turn => return,
+            Some(t) => (s.works_for, s.users_turn) = (t.to_string(), None),
+            None => (s.works_for, s.users_turn) = (String::new(), turn),
+        }
+        self.save(&b);
+    }
+
     /// Takes in one event; says what changed.
     pub fn apply(&self, ev: &AgentEvent) -> Change {
         if ev.terminal.is_empty() {
@@ -280,11 +326,14 @@ impl Sessions {
         }
         let now = if ev.at_ms > 0 { ev.at_ms } else { crate::history::now_ms() };
         let mut b = self.lock();
+        let opened = b.opened.remove(&ev.terminal);
         let s = b.sessions.entry(ev.terminal.clone()).or_default();
         // A copy of the conversation it had (Claude Code went on with it under
         // a new id, as on another account): the same conversation, so what it
         // asked and said stays.
-        let copy = ev.event == "start" && !ev.session_id.is_empty() && !ev.forked_from.is_empty() && ev.forked_from == s.session_id;
+        // (So does one whose conversation was compacted.)
+        let forked = ev.event == "start" && !ev.forked_from.is_empty() && ev.forked_from == s.session_id;
+        let copy = !ev.session_id.is_empty() && (ev.event == "compact" || forked);
         if copy {
             s.session_id = ev.session_id.clone();
         }
@@ -300,6 +349,9 @@ impl Sessions {
                 port: s.port.take(),
                 ..Default::default()
             };
+        }
+        if let Some(tower) = opened {
+            s.works_for = tower;
         }
         // An event older than what we have (a spooled one) only fills gaps.
         let stale = now < s.event_ms;
@@ -328,6 +380,8 @@ impl Sessions {
                 }
                 Change::Started
             }
+            // Its conversation was compacted: it goes on with what it does, or stays idle.
+            "compact" => Change::Nothing,
             "prompt" => {
                 s.state = SessionStatus::Working;
                 s.prompt = text;
@@ -348,6 +402,7 @@ impl Sessions {
             "stop" | "stop-failed" => {
                 s.state = SessionStatus::Done;
                 s.limited_ms = 0;
+                s.users_turn = s.users_turn.map(|_| OVER);
                 if !text.is_empty() {
                     s.said = text.clone();
                     s.said_ms = now;
@@ -395,6 +450,7 @@ impl Sessions {
     /// terminal that later gets the same address starts clean.
     pub fn forget(&self, terminal: &str) {
         let mut b = self.lock();
+        b.opened.remove(terminal);
         if let Some(s) = b.sessions.remove(terminal) {
             // Its conversation may go on in another terminal: where it was is kept a while.
             let now = crate::history::now_ms();
@@ -503,6 +559,50 @@ mod tests {
         let _ = std::fs::remove_file(&p);
     }
 
+    /// Whose word a session works on: the tower's that opened it or told it something, until the
+    /// user speaks there, and then the user's for that whole turn. Kept in the file, and through
+    /// a move to another terminal; its own prompts and turns change nothing.
+    #[test]
+    fn a_session_works_for_whoever_spoke_to_it_last() {
+        let (r, p) = reg();
+        let of = |r: &Sessions, t: &str| r.get(t).map(|s| s.works_for).unwrap();
+        // Opened by a tower with its first task, before any of its hooks said a word.
+        r.given("t5", Some("tower-harbour"), None);
+        let r = { drop(r); Sessions::at(p.clone()) };
+        r.apply(&ev("start", "", 100));
+        r.apply(&ev("prompt", "Sort the boat list.", 110));
+        r.apply(&ev("stop", "Sorted.", 120));
+        assert_eq!(of(&r, "t5"), "tower-harbour");
+        // The user speaks there: theirs, also when the tower's instruction comes into that turn.
+        r.given("t5", None, Some(2));
+        r.given("t5", Some("tower-harbour"), Some(2));
+        assert_eq!(of(&r, "t5"), "");
+        // The tower's next instruction starts a turn of its own.
+        r.given("t5", Some("tower-harbour"), Some(3));
+        assert_eq!(of(&Sessions::at(p.clone()), "t5"), "tower-harbour", "also after a restart");
+        // The user joins in later in that turn: theirs.
+        r.given("t5", None, Some(3));
+        assert_eq!(of(&r, "t5"), "");
+        // Something still runs as that turn ends, so Herdr doesn't count it: over all the same.
+        r.given("t5", Some("tower-harbour"), Some(3));
+        assert_eq!(of(&r, "t5"), "", "it goes on");
+        r.apply(&ev("stop", "Sorted, and the labels are printing.", 130));
+        assert_eq!(of(&r, "t5"), "", "their word was the last one");
+        r.given("t5", Some("tower-harbour"), Some(3));
+        assert_eq!(of(&r, "t5"), "tower-harbour");
+        // It goes on in another terminal: with whose word it works on.
+        r.given("t5", Some("tower-harbour"), Some(4));
+        r.apply(&AgentEvent { terminal: "t9".into(), ..ev("start", "", 200) });
+        r.moved("t5", "t9", "");
+        assert_eq!(of(&r, "t9"), "tower-harbour");
+        // One that was opened and closed again before it said a word leaves nothing behind.
+        r.given("t12", Some("tower-harbour"), None);
+        r.forget("t12");
+        r.apply(&AgentEvent { terminal: "t12".into(), session_id: "s12".into(), ..ev("start", "", 300) });
+        assert_eq!(of(&r, "t12"), "");
+        let _ = std::fs::remove_file(&p);
+    }
+
     /// Where a session works (its worktree, its dev port) is its
     /// terminal's: kept through another agent session in the same terminal,
     /// in the file, and gone with the terminal.
@@ -573,6 +673,28 @@ mod tests {
         assert_eq!(Sessions::at(p.clone()).get("t5").unwrap().said, "Fixed it; tests pass.");
         // An idle reminder after the turn is no question.
         assert_eq!(r.apply(&ev("notify", "Claude is waiting for your input", t0 + 4)), Change::Nothing);
+        let _ = std::fs::remove_file(p);
+    }
+
+    /// A long turn's conversation is compacted on the way: the session works
+    /// on, and what it says of itself then still counts. After a turn, it stays done.
+    #[test]
+    fn a_compaction_leaves_the_session_as_it_is() {
+        let (r, p) = reg();
+        let t0 = crate::history::now_ms();
+        r.apply(&ev("start", "", t0));
+        r.apply(&ev("prompt", "paint the boat shed", t0 + 1));
+        assert_eq!(r.apply(&ev("compact", "", t0 + 2)), Change::Nothing);
+        let s = r.get("t5").unwrap();
+        assert_eq!((s.state, s.prompt.as_str(), s.event_ms), (SessionStatus::Working, "paint the boat shed", t0 + 2));
+        assert_eq!(r.apply(&ev("notify", "Claude needs your permission to use Bash", t0 + 3)), Change::Waiting);
+        r.apply(&ev("stop", "Painted.", t0 + 4));
+        r.apply(&AgentEvent { session_id: "s2".into(), ..ev("compact", "", t0 + 5) });
+        let s = r.get("t5").unwrap();
+        assert_eq!((s.state, s.said.as_str(), s.session_id.as_str()), (SessionStatus::Done, "Painted.", "s2"));
+        // One that doesn't say which conversation it is: it stays the one it was.
+        r.apply(&AgentEvent { session_id: String::new(), ..ev("compact", "", t0 + 6) });
+        assert_eq!(r.get("t5").unwrap().session_id, "s2");
         let _ = std::fs::remove_file(p);
     }
 

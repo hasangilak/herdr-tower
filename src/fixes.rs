@@ -4,11 +4,11 @@
 //! - **Its session is told**, through the queue, once for each new conflict
 //!   (`ask_text`): bring the branch up to date with its base, resolve the
 //!   conflicts keeping what both sides meant, run its checks again, push.
-//!   A session that is gone: another of the space in the PR's repo, else one
-//!   started there (the daemon's `fixes`). That one is told whose branch it
-//!   is, and to work on it in a worktree of its own (`own_worktree`): it has
-//!   a branch, and work, of its own. None is started while the disk has too
-//!   little room (`crate::disk`), only when the user presses for it.
+//!   By itself the tower asks no other: one that is gone leaves the PR to the
+//!   user. At their press it is another of the space in the PR's repo that is
+//!   free, else one started there (the daemon's `fixes`). That one is told
+//!   whose branch it is, and to work on it in a worktree of its own
+//!   (`on_its_branch`): it has a branch, and work, of its own.
 //! - **Only while it is true, once per head**: GitHub's "unknown" (still
 //!   working out whether it merges) is no conflict. A notice still waiting
 //!   in the session's queue when the PR merges cleanly again is taken back,
@@ -21,32 +21,50 @@
 //!   that waits for a merge.
 //! - **Back to the user, once**: the session says it can't (`tower pr
 //!   cant-fix`), or two tries didn't fix it (it pushed and it still
-//!   conflicts), or it pushed nothing within `FIX_MS` of reading it; or
-//!   nobody could be asked. Then it is on its merge card, with why.
+//!   conflicts), or it pushed nothing within `FIX_MS` of reading it; or its
+//!   session is gone for `reopen::GRACE_MS`, or ended before it pushed. Then
+//!   it is on its merge card, with why.
+//! - **A notice unread for `FIX_MS`** (its session is busy, or waits for the
+//!   user itself) is on that card too, and stays in the queue: whichever
+//!   comes first has it (`Fix::busy`). Has the session a card of its own with
+//!   the user, that one says it instead (`beside_line`).
+//!
+//! A check that failed is repaired much the same way (`crate::failed`): by
+//! itself only with `[prs] repair_failed_checks` on; at the user's press always.
 //!
 //! A PR the user's "Merge all N" is merging is the chain's (`crate::merges`,
 //! which asks its session itself): left alone here.
 
 use serde::{Deserialize, Serialize};
 
+use crate::failed::CHECKS;
 use crate::prs::Pr;
 
 /// A try with nothing pushed counts as failed after this long.
 pub const FIX_MS: u64 = 60 * 60_000;
 /// Tries before it is the user's.
 pub const TRIES: u32 = 2;
+/// Why a PR nobody was asked about by itself is the user's. (Gone, or Herdr
+/// didn't answer for it: the same to the user.)
+pub const NOBODY: &str = "its session can't be reached, and nobody else was asked";
+pub const ENDED: &str = "the session on it ended before it pushed anything";
+/// Why it is the user's too while its notice still waits (`Fix::busy`).
+pub const BUSY: &str = "its session is busy and hasn't read it yet";
 
 /// Its session asked to fix it, and how that goes.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Fix {
-    /// `conflicts` or `behind`.
+    /// `conflicts`, `behind` or `checks` (`crate::failed`).
     pub what: String,
     /// The session asked (its address) and its name.
     pub to: String,
     pub to_name: String,
     /// Its head commit when asked: a new one is its push.
     pub head_asked: String,
+    /// The branch it went into when asked, as the request names it (empty: not known).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub base: String,
     /// When it was asked (when the notice reached the session, once it waited in its queue).
     pub asked_ms: u64,
     pub tries: u32,
@@ -61,6 +79,14 @@ pub struct Fix {
     /// takes minutes, and meanwhile the PR is nobody else's to ask about.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asking: Option<u64>,
+    /// Since when the session it was given to has been gone, with nothing
+    /// pushed; or, with `to` empty, its own, so that nobody could be asked yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gone_ms: Option<u64>,
+    /// Unread for `FIX_MS`, and its session has a card of its own with the
+    /// user (this decision): that one says it too, and there is no second.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub beside: Option<String>,
 }
 
 /// How long starting a session to fix one may take, until it is given up.
@@ -85,13 +111,43 @@ impl Fix {
         self.asking.is_some_and(|by| by == run() || now.saturating_sub(self.asked_ms) < START_MS)
     }
 
+    /// The user has it too while its notice still waits for a session that is
+    /// busy: whichever comes first has it.
+    pub fn busy(&self) -> bool {
+        self.queued.is_some() && self.back.as_deref() == Some(BUSY)
+    }
+
+    /// Nobody has it yet: its session wasn't there to be asked, and is looked for again.
+    pub fn unasked(&self) -> bool {
+        self.to.is_empty() && self.back.is_none() && self.gone_ms.is_some()
+    }
+
+    /// Nobody was ever asked about it, and nobody is: its session has it, as it
+    /// never handed it to the user, but isn't there (`daemon::fixes::left_alone`).
+    pub fn looked_for(&self) -> bool {
+        self.unasked() && self.tries == 0
+    }
+
+    /// `what` of `pr` with nobody asked about it: its session hasn't been there since `since`.
+    /// `tries`: 0 when nobody is to be (`looked_for`).
+    pub fn nobody(pr: &Pr, what: &str, tries: u32, since: u64, now: u64) -> Fix {
+        Fix { what: what.into(), head_asked: pr.head_sha.clone(), asked_ms: now, tries, gone_ms: Some(since), ..Default::default() }
+    }
+
+    /// Its session has read the notice: it is on it from now on, and the user no longer.
+    pub fn read(self, now: u64) -> Fix {
+        Fix { queued: None, beside: None, back: self.back.filter(|b| b != BUSY), asked_ms: now, ..self }
+    }
+
     /// Somebody has it or is being asked, and it isn't back with the user.
     pub fn taken(&self) -> bool {
         self.back.is_none() && (!self.to.is_empty() || self.asking.is_some())
     }
 }
 
-/// What keeps it from merging that its session fixes: `conflicts` or `behind`.
+/// What keeps it from merging that its session fixes: `conflicts` or
+/// `behind`, else `checks` that failed, while the tower asks about those by
+/// itself or a session was asked already.
 pub fn trouble(pr: &Pr) -> Option<&'static str> {
     // GitHub still working it out (after a push, or a change of its base) is no conflict yet.
     if !pr.open() || pr.draft || unknown(pr) {
@@ -101,9 +157,78 @@ pub fn trouble(pr: &Pr) -> Option<&'static str> {
         Some("conflicts")
     } else if pr.merge_state == "behind" {
         Some("behind")
+    } else if crate::failed::by_itself(pr) || crate::failed::real(pr) && repair(pr).is_some() {
+        Some(CHECKS)
     } else {
         None
     }
+}
+
+/// What the user's press has fixed: `trouble`, and a failed check whatever the switch says.
+pub fn for_press(pr: &Pr) -> Option<&'static str> {
+    trouble(pr).or_else(|| (!pr.draft && crate::failed::real(pr)).then_some(CHECKS))
+}
+
+/// The button a merge card's PR gets for its conflicts: "Resolve conflicts"
+/// (or "Bring up to date", only behind its base; "Have it repaired" for a
+/// check that really failed) while nobody is on them; None when it merges
+/// cleanly or its session is fixing it.
+pub fn button(pr: &Pr) -> Option<&'static str> {
+    let what = for_press(pr)?;
+    // (Or somebody is being asked right now.)
+    if pr.fix.as_ref().is_some_and(|f| f.taken()) {
+        return None;
+    }
+    Some(match what {
+        "conflicts" => "Resolve conflicts",
+        CHECKS => "Have it repaired",
+        _ => "Bring up to date",
+    })
+}
+
+/// What stands for a log's lines on the card: they are read when the button is pressed.
+const LOG: &str = "[the lines of its log that say what failed]";
+
+/// What that button sends (`daemon::fixes::resolve`): to its own session, as
+/// far as that is there. (Another one at its address by now is told as any other: `Pr::strangers`.)
+pub fn sends(pr: &Pr) -> Option<crate::decisions::Sends> {
+    let label = button(pr)?;
+    let (checks, own) = (for_press(pr) == Some(CHECKS), !pr.session.is_empty() && !pr.strangers.contains(&pr.session));
+    let text = if checks {
+        let quotes: Vec<_> = crate::failed::to_repair(pr).map(|r| (r.clone(), Some(LOG.to_string()))).collect();
+        crate::failed::ask_text(pr, 1, own, &quotes)
+    } else {
+        ask_text(pr, for_press(pr)?, 1, &pr.key(), own)
+    };
+    let log = if checks { "The log is read when you press." } else { "" };
+    let other = if own { "If another session gets this, because its own is gone, it hears that the PR isn't its own." } else { "" };
+    crate::decisions::Sends::more(&pr.key(), label, text, format!("{log} {other}").trim())
+}
+
+/// A press on that button, which would send another text than the card showed.
+#[derive(Debug)]
+pub struct Other;
+
+impl std::fmt::Display for Other {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Not sent: the PR changed since its card was shown, and so did what this button sends. Please look again.")
+    }
+}
+
+impl std::error::Error for Other {}
+
+/// `shown`: the text the card showed for it, when its sender says so. (With
+/// no button any more, the press itself says why.)
+pub fn still(pr: &Pr, shown: Option<&str>) -> Result<(), Other> {
+    match (shown, sends(pr)) {
+        (Some(shown), Some(now)) if now.text != shown => Err(Other),
+        _ => Ok(()),
+    }
+}
+
+/// Its session's repair of failed checks, asked for or back with the user.
+fn repair(pr: &Pr) -> Option<&Fix> {
+    pr.fix.as_ref().filter(|f| f.what == CHECKS)
 }
 
 /// GitHub is still working out whether it merges cleanly (right after a push, or a change of its base).
@@ -122,6 +247,10 @@ fn fixing(pr: &Pr) -> bool {
 pub fn with_user(pr: &Pr) -> bool {
     if pr.fix.as_ref().is_some_and(|f| f.back.is_some()) {
         return true;
+    }
+    // A repair of its checks is over once they passed, not while they run again.
+    if repair(pr).is_some() || crate::failed::reading(pr) {
+        return false;
     }
     trouble(pr).is_none() && !(fixing(pr) && pr.open() && !pr.draft && unknown(pr))
 }
@@ -146,6 +275,10 @@ pub fn step(pr: &Pr, now: u64, unread: bool) -> Act {
     let trouble = trouble(pr);
     let Some(f) = &pr.fix else {
         return match trouble {
+            Some(CHECKS) => match crate::failed::may_ask(pr) {
+                Ok(tries) => Act::Ask { what: CHECKS, tries },
+                Err(why) => Act::Back(why),
+            },
             Some(what) => Act::Ask { what, tries: 1 },
             None => Act::Nothing,
         };
@@ -154,19 +287,22 @@ pub fn step(pr: &Pr, now: u64, unread: bool) -> Act {
     if f.held(now) {
         return Act::Nothing;
     }
-    let Some(what) = trouble else {
+    if f.what == CHECKS {
+        return crate::failed::step(pr, f, trouble, now, unread);
+    }
+    let Some(what) = trouble.filter(|t| *t != CHECKS) else {
         // Pushed, and GitHub hasn't worked it out again yet: wait for it.
-        if pr.open() && !pr.draft && unknown(pr) && f.back.is_none() {
+        if pr.open() && !pr.draft && unknown(pr) && (f.back.is_none() || f.busy()) {
             return Act::Nothing;
         }
         // Fixed (or closed, merged, back to a draft): done with; a new conflict is asked anew.
         return Act::Clear;
     };
-    if f.back.is_some() {
+    if f.back.is_some() && !f.busy() {
         return Act::Nothing;
     }
-    // The tower ended while it was asking: asked again.
-    if f.asking.is_some() {
+    // The tower ended while it was asking, or its session wasn't there: asked again.
+    if f.asking.is_some() || f.unasked() {
         return Act::Ask { what, tries: f.tries.max(1) };
     }
     let pushed = pr.head_sha != f.head_asked;
@@ -292,8 +428,18 @@ fn beside(prs: &[On], base: bool) -> String {
     )
 }
 
+/// Where a session asked to repair a PR works on it. `own`: it is the PR's
+/// own; another one always works beside its own branch. `base`: it is to bring in the base.
+pub(crate) fn place(on: On, own: bool, base: bool) -> String {
+    if own {
+        return on_its_branch(&[on], base);
+    }
+    format!("Whatever branch you are on, {}{}\n\n{}", beside(&[on], base), on.find(base), crate::merges::capital(&always(on.branch())))
+}
+
 /// What a session is told (`tries`: this is the second time). `own`: it is
 /// the PR's own session.
+/// (Failed checks have their own: `failed::ask_text`.)
 pub fn ask_text(pr: &Pr, what: &str, tries: u32, key: &str, own: bool) -> String {
     let on = On::from(pr);
     let (head, base) = (on.branch(), on.target());
@@ -307,15 +453,8 @@ pub fn ask_text(pr: &Pr, what: &str, tries: u32, key: &str, own: bool) -> String
         (_, false) => " The last update didn't fix it: GitHub still says so.",
     };
     let resolve = if what == "conflicts" { format!(", resolve the conflicts keeping what both sides meant ({} and what landed on the base)", if own { "yours" } else { "the PR's" }) } else { String::new() };
-    let (whose, over, place) = if own {
-        ("Your PR", "", on_its_branch(&[on], true))
-    } else {
-        (
-            "PR",
-            " It isn't your PR: its own session is gone, and you take it over.",
-            format!("Whatever branch you are on, {}{}\n\n{}", beside(&[on], true), on.find(true), crate::merges::capital(&always(head))),
-        )
-    };
+    let (whose, over) = if own { ("Your PR", "") } else { ("PR", " It isn't your PR: its own session can't take it up, and you take it over.") };
+    let place = place(on, own, true);
     format!(
         "{whose} #{n} ({repo}, branch {head}) {why}, so it can't be merged.{again}{over} \
          On the PR's branch, bring {head} up to date: fetch and merge the latest {base} into it{resolve}, \
@@ -327,15 +466,40 @@ pub fn ask_text(pr: &Pr, what: &str, tries: u32, key: &str, own: bool) -> String
     )
 }
 
+/// What the card its session has with the user says of it (`Fix::beside`).
+pub fn beside_line(pr: &Pr) -> Option<String> {
+    let f = pr.fix.as_ref().filter(|f| f.beside.is_some() && pr.open())?;
+    Some(match f.what.as_str() {
+        "conflicts" => format!("Its PR #{} has a conflict, too.", pr.number),
+        CHECKS => format!("Its PR #{} has a failed check, too.", pr.number),
+        _ => format!("Its PR #{} is behind {}, too.", pr.number, pr.base),
+    })
+}
+
 /// Its chip's line while a session fixes it, or once that came back: None otherwise.
 pub fn line(pr: &Pr) -> Option<String> {
     let f = pr.fix.as_ref()?;
-    trouble(pr)?;
+    if f.what == CHECKS {
+        return crate::failed::line(pr, f);
+    }
+    trouble(pr).filter(|t| *t != CHECKS)?;
     let who = if f.to_name.is_empty() { f.to.as_str() } else { f.to_name.as_str() };
     if f.asking.is_some() && f.back.is_none() {
         return Some(match f.what.as_str() {
             "conflicts" => format!("A session is being asked to resolve its conflicts with {}.", pr.base),
             _ => format!("A session is being asked to bring it up to date with {}.", pr.base),
+        });
+    }
+    if f.unasked() {
+        return Some(match f.what.as_str() {
+            "conflicts" => format!("Its session isn't there right now: it is looked for again, to resolve its conflicts with {}.", pr.base),
+            _ => format!("Its session isn't there right now: it is looked for again, to bring it up to date with {}.", pr.base),
+        });
+    }
+    if f.queued.is_some() && f.back.is_none() {
+        return Some(match f.what.as_str() {
+            "conflicts" => format!("{who} is asked to resolve its conflicts with {} once its turn is over.", pr.base),
+            _ => format!("{who} is asked to bring it up to date with {} once its turn is over.", pr.base),
         });
     }
     let doing = match f.what.as_str() {
@@ -373,6 +537,10 @@ mod tests {
         let p = asked(dirty, 1, 1_000);
         assert_eq!(step(&p, 1_000 + 30 * 60_000, false), Act::Nothing);
         assert_eq!(line(&p).as_deref(), Some("Being fixed by eyzflow: resolving its conflicts with dev."));
+        // The notice still waits for its turn to end: nothing is being fixed yet.
+        let queued = |merge_state: &str, what: &str| Pr { fix: p.fix.clone().map(|f| Fix { queued: Some(7), what: what.into(), to_name: "cart".into(), ..f }), merge_state: merge_state.into(), mergeable: if what == "behind" { "mergeable" } else { "conflicting" }.into(), ..p.clone() };
+        assert_eq!(line(&queued("dirty", "conflicts")).as_deref(), Some("cart is asked to resolve its conflicts with dev once its turn is over."));
+        assert_eq!(line(&queued("behind", "behind")).as_deref(), Some("cart is asked to bring it up to date with dev once its turn is over."));
         // It pushed; GitHub works it out again: wait.
         let pushed = Pr { head_sha: "a2".into(), mergeable: "unknown".into(), merge_state: "unknown".into(), ..p.clone() };
         assert_eq!((step(&pushed, 2_000, false), with_user(&pushed)), (Act::Nothing, false), "not the user's until GitHub says it merges");
@@ -467,7 +635,7 @@ mod tests {
     fn another_session_is_told_whose_branch_it_is_and_to_keep_off_its_own() {
         let t = ask_text(&photos(), "conflicts", 1, "acme/shop#12", false);
         assert!(t.starts_with("PR #12 (acme/shop, branch menu-photos) conflicts with dev, so it can't be merged."), "{t}");
-        assert!(t.contains("It isn't your PR: its own session is gone") && t.contains("`tower pr cant-fix acme/shop#12"), "{t}");
+        assert!(t.contains("It isn't your PR: its own session can't take it up") && t.contains("`tower pr cant-fix acme/shop#12"), "{t}");
         let again = ask_text(&photos(), "behind", 2, "k", false);
         assert!(again.contains("The last update didn't fix it"), "{again}");
     }

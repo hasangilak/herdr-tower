@@ -294,6 +294,13 @@ fn asker(caller: &Caller, from: Option<&str>, to: &str) -> Option<Asker> {
     }
 }
 
+/// What waits under the decision `id`. (One that is over waits for nothing; put on `hold`, a merge card
+/// that went is back with that, so it goes by the user's word as an open one does.)
+fn waits_at(decisions: &super::decisions::Decisions, id: &str, hold: bool) -> Waits {
+    let gone = || decisions.gone_since(id).filter(|_| hold).map(|at| (at, at));
+    decisions.asked_since(id).or_else(gone).map_or(Waits::Over, |(since, held)| Waits::Decision { since, held })
+}
+
 impl Daemon {
     /// `tower take-back <id> --why`: a tower takes back its own raise that is
     /// moot. It needs no word of the user's: nothing is answered or sent.
@@ -333,9 +340,10 @@ impl Daemon {
         }
         let (Request::Answer { from, .. } | Request::Dismiss { from, .. } | Request::Hold { from, .. }) = &req else { return Ok(req) };
         let (caller, word) = giver(from.as_deref());
+        let hold = matches!(req, Request::Hold { unhold: false, .. });
         as_theirs(req, &caller, &word, &|target| {
             if crate::decisions::is_id(target) {
-                return self.decisions.asked_since(target).map_or(Waits::Over, |(since, held)| Waits::Decision { since, held });
+                return waits_at(&self.decisions, target, hold);
             }
             match self.asks.asked_since(target) {
                 Some((id, since)) => Waits::Set { id, since },
@@ -410,6 +418,20 @@ mod tests {
         assert!(may(Act::Answer, &s, &w(true, &[(UP + 5, "answer the tower's card: yes")]), UP, "").is_ok());
     }
 
+    /// A merge card that went is back when it is put on hold, so that goes by the user's word as on an open one. Anything
+    /// else on it changes nothing, and is told that it is over.
+    #[test]
+    fn a_hold_on_a_card_that_went_goes_by_their_word() {
+        let d = super::super::decisions::Decisions::new(super::super::Shared::new(crate::daemon::state::State::new("off", "test", "test")));
+        d.sync_prs(&[crate::prs::Pr { repo: "o/app".into(), number: 7, base: "dev".into(), state: "open".into(), waiting: true, found_ms: UP, ..Default::default() }]);
+        let id = d.merge_card();
+        assert_eq!(waits_at(&d, &id, true), waits_at(&d, &id, false));
+        d.sync_prs(&[]);
+        assert_eq!((waits_at(&d, &id, true), waits_at(&d, &id, false), waits_at(&d, CARD, true)), (Waits::Decision { since: UP, held: UP }, Waits::Over, Waits::Over));
+        let hold = |word: &Word| as_theirs(Request::Hold { id: id.clone(), reason: String::new(), unhold: false, by: String::new(), from: Some("t1".into()) }, &tower(true), word, &|t| waits_at(&d, t, true));
+        assert!(hold(&word(true, &[(UP - 1, "merge what is ready")])).is_err() && hold(&word(true, &[(UP + 5, "not now")])).is_ok());
+    }
+
     const CARD: &str = "d0123456789ab";
     const SET: &str = "q0123456789ab";
 
@@ -428,7 +450,7 @@ mod tests {
     }
 
     fn dismiss(id: &str, said: &str) -> Request {
-        Request::Dismiss { id: id.into(), from: Some("t1".into()), said: said.into() }
+        Request::Dismiss { id: id.into(), from: Some("t1".into()), said: said.into(), shown: vec![] }
     }
 
     fn hold(id: &str, reason: &str, unhold: bool) -> Request {

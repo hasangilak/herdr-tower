@@ -1,6 +1,7 @@
 //! One session, opened from its space in the full window (W20 in the
 //! design): what it was asked, what it last said, its screen as it is now
-//! (read again every couple of seconds), and a button that shows it in Herdr.
+//! (read again every couple of seconds; what is above it once, when it is
+//! opened), and a button that shows it in Herdr.
 //! A decision that waits on it is named, with the way to its card.
 
 use std::time::{Duration, Instant};
@@ -51,9 +52,59 @@ pub(super) struct SessionUi {
     screen: String,
     read_at: Option<Instant>,
     reading: bool,
+    /// What was above it, once that was looked for.
+    above: Option<Above>,
     /// A session that couldn't be shown in Herdr, and why (said where its
     /// button is: a card, the session view, the planner's row).
     note: Option<(String, String)>,
+}
+
+/// What was above a session's screen when it was opened, and the upper half
+/// of the screen then: while that stands, it is still what comes before.
+#[derive(Default)]
+struct Above {
+    lines: String,
+    under: String,
+}
+
+fn upper_half(screen: &str) -> String {
+    let all: Vec<&str> = screen.lines().collect();
+    all[..all.len() / 2].join("\n")
+}
+
+impl Above {
+    /// From a look above the screen, and the `screen` right after it.
+    fn of(history: &str, screen: &str) -> Above {
+        let (all, under) = (history.lines().collect::<Vec<_>>(), upper_half(screen));
+        let at = all.len().saturating_sub(screen.lines().count());
+        // (It went on in between: they don't join any more.)
+        let joins = all[at..].join("\n").starts_with(&under);
+        Above { lines: if joins { all[..at].join("\n") } else { String::new() }, under }
+    }
+
+    /// The `screen` as it is now, with what is above it.
+    fn with(&self, screen: &str) -> String {
+        if self.lines.is_empty() || upper_half(screen) != self.under { screen.to_string() } else { format!("{}\n{screen}", self.lines) }
+    }
+}
+
+/// What the session view reads next.
+#[derive(Debug, PartialEq)]
+enum Look {
+    Screen,
+    Above,
+}
+
+/// The screen at once and then every couple of seconds; what is above it
+/// once, after the first: what is typed into the session may wait behind that
+/// look (`hc::history`). `read`: how long ago the last one was.
+fn next_look(reading: bool, read: Option<Duration>, above: bool) -> Option<Look> {
+    match read {
+        _ if reading => None,
+        None => Some(Look::Screen),
+        Some(_) if !above => Some(Look::Above),
+        Some(ago) => (ago >= Duration::from_millis(1900)).then_some(Look::Screen),
+    }
 }
 
 impl Panel {
@@ -112,19 +163,22 @@ impl Panel {
         self.session_tick(cx);
     }
 
-    /// Every couple of seconds while a session shows: its screen again.
+    /// Every second while a session shows: what `next_look` says.
     pub(super) fn session_tick(&mut self, cx: &mut Context<Self>) {
         let Some(addr) = self.session.addr.clone() else { return };
-        if self.session.reading || self.session.read_at.is_some_and(|t| t.elapsed() < Duration::from_millis(1900)) {
-            return;
-        }
+        let Some(look) = next_look(self.session.reading, self.session.read_at.map(|t| t.elapsed()), self.session.above.is_some()) else { return };
         self.session.reading = true;
         let task = cx.background_executor().spawn({
             let addr = addr.clone();
-            async move { crate::hc::run(&["read", &addr, "--lines", "40"]).map(|o| if o.code == 0 { o.stdout } else { String::new() }).unwrap_or_default() }
+            async move {
+                let said = |o: anyhow::Result<crate::hc::Output>| o.ok().filter(|o| o.code == 0).map(|o| o.stdout).unwrap_or_default();
+                let history = (look == Look::Above).then(|| said(crate::hc::history(&addr, 40)));
+                let screen = said(crate::hc::screen(&addr));
+                (history.map(|h| Above::of(&h, &screen)), screen)
+            }
         });
         cx.spawn(async move |this, cx| {
-            let screen = task.await;
+            let (above, screen) = task.await;
             let _ = this.update(cx, |this, cx| {
                 // Another session was opened meanwhile: this isn't its screen.
                 if this.session.addr.as_deref() != Some(addr.as_str()) {
@@ -132,7 +186,8 @@ impl Panel {
                 }
                 this.session.reading = false;
                 this.session.read_at = Some(Instant::now());
-                this.session.screen = screen.trim_end().to_string();
+                this.session.above = above.or(this.session.above.take());
+                this.session.screen = screen;
                 cx.notify();
             });
         })
@@ -303,8 +358,8 @@ impl Panel {
                         .text_size(px(11.5))
                         .line_height(px(17.0))
                         .text_color(fill(PALE))
-                        .child(match (self.session.screen.is_empty(), self.session.read_at.is_some()) {
-                            (false, _) => self.session.screen.clone(),
+                        .child(match (self.session.screen.trim().is_empty(), self.session.read_at.is_some()) {
+                            (false, _) => self.session.above.as_ref().map_or(self.session.screen.clone(), |a| a.with(&self.session.screen)).trim_end().to_string(),
                             (true, true) => "Nothing to read: it isn’t on this Mac, or Herdr isn’t open.".to_string(),
                             (true, false) => "Reading…".to_string(),
                         }),
@@ -345,6 +400,33 @@ mod tests {
         assert_eq!((last_words(&entries, "t3"), last_words(&entries, "t9"), last_words(&entries[..1], "t1")), (None, None, None));
         let long = vec![e("job", "t1", Some("failed"), &"x".repeat(300), 1)];
         assert_eq!(last_words(&long, "t1").unwrap().chars().count(), 241);
+    }
+
+    /// Opened: its screen, then once what is above it, and from then on only the screen.
+    #[test]
+    fn what_is_above_a_screen_is_read_once() {
+        let s = |n: u64| Some(Duration::from_secs(n));
+        assert_eq!(next_look(false, None, false), Some(Look::Screen));
+        assert_eq!(next_look(true, None, false), None, "one at a time");
+        assert_eq!(next_look(false, s(0), false), Some(Look::Above));
+        assert_eq!(next_look(true, s(5), false), None, "one at a time");
+        assert_eq!((next_look(false, s(1), true), next_look(false, s(2), true), next_look(false, s(60), true)), (None, Some(Look::Screen), Some(Look::Screen)));
+    }
+
+    /// What is above stays there while the upper half of the screen does: the lines at its foot may change.
+    #[test]
+    fn what_is_above_a_screen_shows_while_it_joins() {
+        let rows = |n: std::ops::Range<u32>, foot: &str| n.map(|i| format!("row {i}\n")).collect::<String>() + foot + "\n";
+        let (screen, all) = (rows(40..50, "12:00"), rows(1..50, "12:00"));
+        let above = Above::of(&all, &screen);
+        assert_eq!(above.with(&screen), all.trim_end().to_string() + "\n");
+        assert_eq!(above.with(&rows(40..50, "12:07")), rows(1..50, "12:07"));
+        // It went on: the first rows would be missing between them.
+        assert_eq!(above.with(&rows(43..53, "12:09")), rows(43..53, "12:09"));
+        assert_eq!(Above::of(&all, &rows(43..53, "12:01")).with(&rows(43..53, "12:01")), rows(43..53, "12:01"));
+        // Nothing above it was to be had, or nothing at all.
+        assert_eq!(Above::of(&screen, &screen).with(&screen), screen);
+        assert_eq!((Above::of("", &screen).with(&screen), Above::of("", "").with("")), (screen, String::new()));
     }
 
     #[test]

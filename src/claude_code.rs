@@ -273,6 +273,15 @@ pub const TOUCH: &[Touch] = &[
         weight: 3,
     },
     Touch {
+        surface: "restarting on an update",
+        file: "src/restart.rs",
+        patterns: &["Update installed", "Current effort level: ", "Ultracode on", "Successfully updated from", "Successfully downgraded from", "Session resumed", "Resume full session"],
+        words: &["/restart", "ultracode", "update installed", "effort level"],
+        reads: true,
+        binary: true,
+        weight: 4,
+    },
+    Touch {
         surface: "headless calls",
         file: "src/ticket.rs",
         patterns: &["--output-format", "--no-session-persistence", "--strict-mcp-config", "disableAllHooks"],
@@ -339,7 +348,7 @@ pub const TOUCH: &[Touch] = &[
     Touch {
         surface: "the /btw panel",
         file: "src/daemon/progress.rs",
-        patterns: &["/btw", "Esc to close", "Esc to dismiss"],
+        patterns: &["/btw", "Esc to close", "Esc to dismiss", "waiting for your answer", "earlier /btw"],
         words: &["side question", "side chat"],
         reads: true,
         binary: true,
@@ -362,6 +371,15 @@ pub const TOUCH: &[Touch] = &[
         reads: true,
         binary: true,
         weight: 4,
+    },
+    Touch {
+        surface: "the plan's usage kept in .claude.json",
+        file: "src/failover.rs",
+        patterns: &["cachedUsageUtilization", "fetchedAtMs"],
+        words: &["usage credits", "limit reset", "/limit-reset"],
+        reads: true,
+        binary: true,
+        weight: 3,
     },
 ];
 
@@ -1207,6 +1225,9 @@ pub fn own_repo() -> Option<String> {
     let built = Path::new(env!("CARGO_MANIFEST_DIR"));
     built.join("Cargo.toml").is_file().then(|| built.display().to_string())
 }
+
+/// What "Look into it" does with the words it files (`finding_of`), on its card.
+pub const LOOK_DOES: &str = "This is filed as a finding in the tower's own repo. The main tower publishes it as a page, and opens a space whose session works on it.";
 
 /// The finding for a card's changes (`version`, its words `text`): in the
 /// tower's own repo, found by the watch (no session, no space).

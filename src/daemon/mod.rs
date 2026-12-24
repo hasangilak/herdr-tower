@@ -2,6 +2,8 @@
 
 pub mod acts;
 pub mod agendas;
+mod arrived;
+mod aside;
 pub mod automerge;
 pub mod askback;
 pub mod asks;
@@ -11,6 +13,7 @@ mod book;
 pub mod claude_code;
 pub mod decisions;
 mod desk;
+mod failed;
 pub mod failover;
 pub mod goals;
 pub mod herdr;
@@ -27,6 +30,7 @@ pub mod progress;
 pub mod queue;
 pub mod releases;
 pub mod reopen;
+mod restart;
 pub mod reviews;
 pub mod running;
 pub mod sendq;
@@ -40,12 +44,14 @@ pub mod stt;
 pub mod timing;
 pub mod tts;
 pub mod typed;
+pub mod unread;
 pub mod watch;
 mod word;
 pub mod youtrack;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::Arc;
 use std::sync::mpsc::channel;
 use std::thread;
 use std::time::Duration;
@@ -98,6 +104,8 @@ pub fn run() -> Result<()> {
         anyhow::bail!("the tower's voice is already running ({})", sock.display());
     }
     let _ = std::fs::remove_file(&sock);
+    // From here on it knows what it typed itself.
+    typed::remembers_since();
 
     let model_name = cfg.whisper_model.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let shared = Shared::new(State::new(&cfg.mode, &cfg.voice, &model_name));
@@ -105,6 +113,8 @@ pub fn run() -> Result<()> {
     // What only the user can decide, one decision each, as the last run left them.
     let decisions = decisions::Decisions::open(shared.clone());
     let asks = asks::Asks::new(shared.clone(), hub.clone(), &cfg.question_policy).stored_at(asks::Asks::path()).with_decisions(decisions.clone());
+    // (Before any card closes: an answer that is noted there as going in isn't its card's to give back.)
+    decisions.noted_there(&asks.noted());
     if !voiceless {
         eprintln!("[tower] loading Kokoro ({}) ...", cfg.voice);
     }
@@ -149,6 +159,8 @@ pub fn run() -> Result<()> {
     // The PRs sessions open: every change goes to the phones (`pr` event),
     // and those that wait for a merge are one decision per repo and space.
     let prs = crate::prs::Prs::open_daemon();
+    // One found while the reviews can't be read (or before they are) is taken in later: it would get no reviewer.
+    prs.hold_new(Box::new(|| reviews::running().map_or(Some("the reviews aren't read yet".into()), |r| r.waits())));
     // Before anyone hears of them: a review's word kept by an older tower lacks what this one reads of it.
     reviews::bring(&prs, &crate::reviews::path());
     {
@@ -177,7 +189,13 @@ pub fn run() -> Result<()> {
     let ears = mic::start(cfg.mode.clone(), cfg.input_device.clone(), cfg.vad.clone(), shared.clone(), mouth.clone(), utt_tx)?;
     hotkey::start(&cfg.talk_key, ears.clone(), shared.clone(), mouth.clone());
     let watches = watch::Watches::default();
+    // Before anything looks at the sessions: those in the middle of a restart are held.
+    restart::hold_again();
     watch::start(shared.clone(), mouth.clone(), cfg.alerts.clone(), watches.clone(), asks.clone(), decisions.clone());
+    {
+        let asks = asks.clone();
+        aside::start(move |address| drop(asks.refresh(address)));
+    }
     // The cards the last run left are decisions again by now, and so are the
     // PRs that wait: what is open at the start was told before, and isn't again.
     sync_merges(&decisions, &prs);
@@ -186,10 +204,13 @@ pub fn run() -> Result<()> {
     {
         let watches = watches.clone();
         decisions.on_back(move |d, line| {
-            let address = d.sessions.first().map(|w| w.address.clone()).unwrap_or_default();
+            // (One that is over has none any more: whose question it was.)
+            let address = d.sessions.first().map(|w| &w.address).or(d.asked_by.first()).cloned().unwrap_or_default();
             watches.raise(&address, line);
         });
     }
+    // An answer no session is there for: the tower that raised its card hears so, else its space's.
+    decisions.on_nobody(|name, d, note| name.map_or_else(|| brains::note(d.space.as_deref(), note, true), |name| brains::note_named(name, note)));
     decisions.start();
     // Words that were being read when the daemon stopped: nobody reads them on, so their cards stay open.
     askback::resume(&decisions, |space, text| brains::note(space, text, true));
@@ -301,7 +322,7 @@ pub fn run() -> Result<()> {
         // Open PRs looked at gently; those the tower may merge itself (`[prs]
         // auto_merge_low_risk`, off unless the user turns it on) merged.
         let (prs, decisions, shared) = (prs.clone(), decisions.clone(), shared.clone());
-        let merger = automerge::AutoMerger::new(prs.clone(), auto_merge_on).with_roots(crate::impact::roots);
+        let merger = automerge::AutoMerger::new(prs.clone(), auto_merge_on).with_roots(crate::impact::roots).with_cards(decisions.clone());
         thread::Builder::new().name("prs".into()).spawn(move || {
             let mut was: Option<bool> = None;
             loop {
@@ -330,6 +351,14 @@ pub fn run() -> Result<()> {
         std::sync::Arc::new(reviews::Real { sendq: sendq.clone(), decisions: decisions.clone(), watches: watches.clone() }),
     );
     reviews.start();
+    // The files the user's word is kept in: tried again while one can't be read, and told on a card.
+    {
+        let (d, all) = (decisions.clone(), prs.clone());
+        let known = std::sync::Arc::new(move || {
+            sync_merges(&d, &all);
+        });
+        unread::start(unread::Files { ui: crate::config::ui_dir(), prs: prs.clone(), reviews: reviews.clone(), decisions: decisions.clone(), known });
+    }
     // A push note to a reviewer says the PR's head as GitHub has it when it goes in (or nothing).
     {
         let r = reviews.clone();
@@ -357,6 +386,8 @@ pub fn run() -> Result<()> {
     disk::start(decisions.clone());
     // Claude Code updates: what of each may touch what the tower reads, on one card per version.
     claude_code::start(decisions.clone());
+    // And the sessions that wait for a restart on one: restarted while they are idle, ultracode on again.
+    restart::start(decisions.clone(), asks.clone(), sendq.clone());
     // A session or a tower at its Claude account's usage limit, moved to the next account with usage.
     let failover = failover::Failover::open(decisions.clone(), sendq.clone());
     failover.start();
@@ -376,7 +407,7 @@ pub fn run() -> Result<()> {
     };
     running.start();
     // "Merge all N": a merge card's PRs, merged in order by the tower.
-    merges::Merges::new(shared.clone(), prs.clone(), sendq.clone()).start();
+    merges::Merges::new(shared.clone(), prs.clone(), sendq.clone(), decisions.clone()).start();
     // What each PR in the merge queue does, in words (its description summarized); one without asks its session for one.
     describe::start(prs.clone(), sendq.clone());
     // What each question in front of the user is about, in a sentence or two.
@@ -384,7 +415,7 @@ pub fn run() -> Result<()> {
     // A YouTrack ticket for each PR sessions open in the owners' repos (`[youtrack]`, off unless turned on).
     youtrack::start(prs.clone());
     // A PR in the user's merge queue that conflicts with its base (or fell behind it): its session fixes it first.
-    fixes::start(prs.clone(), std::sync::Arc::new(fixes::Real { sendq: sendq.clone() }));
+    fixes::start(prs.clone(), std::sync::Arc::new(fixes::Real { sendq: sendq.clone(), gh: prs.gh().to_path_buf(), decisions: decisions.clone() }));
     // What the tower opened for the user lately, to show with the reply and to undo.
     let acts = acts::Acts::open(shared.clone(), hub.clone());
     // Where each space's changes stand: open, on dev, on prod (from GitHub, never from what sessions say).
@@ -510,7 +541,17 @@ impl Daemon {
         }
         let given = typed::given_task(t);
         let whose = typed::whose(&ev.terminal, &ev.text, given.as_deref(), ev.at_ms);
+        // What it asks at the end of this turn is whose word it works on.
+        match whose.order(brains::name_at) {
+            typed::Order::User => sessions::registry().given(&ev.terminal, None, crate::hc::turn(t)),
+            typed::Order::Tower(tower) => sessions::registry().given(&ev.terminal, Some(&tower), crate::hc::turn(t)),
+            typed::Order::Same => {}
+        }
         if whose != typed::Whose::User {
+            // The words of an answer that never arrived, its card open again: the user gives it there themselves (or it came late).
+            if self.asks.said_there(&whose, &ev.terminal, &ev.text, crate::hc::turn(t), ev.at_ms) {
+                return;
+            }
             eprintln!("[terminal] {}: a prompt from {whose:?}, not the user's", ev.terminal);
             self.asks.typed_by_tower(&ev.terminal, crate::hc::turn(t));
             return;
@@ -536,6 +577,17 @@ impl Daemon {
         });
     }
 
+    /// The brain `brain` handed `session` an instruction (`text`): it may
+    /// answer what the session asked at the end of a turn of that tower's
+    /// (`Asks::told_by_tower`, in a thread: it asks the model).
+    fn answered_by_tower(&self, brain: &str, session: &str, text: &str) {
+        if !self.asks.list().iter().any(|s| s.session == session && s.asks_tower == brain) {
+            return;
+        }
+        let (asks, brain, session, text) = (self.asks.clone(), brain.to_string(), session.to_string(), text.to_string());
+        thread::spawn(move || asks.told_by_tower(&brain, &session, &text));
+    }
+
     /// A session's turn ended with `said`. When what started that turn was
     /// a message of the user's (typed in its terminal, or their answer on
     /// its card) or one the tower queued for it, its reply is kept as one
@@ -558,6 +610,8 @@ impl Daemon {
         let prs = self.prs.carry_over(from, to, &name, space.as_deref());
         let reviews = self.reviews.carry_over(from, to, t.and_then(crate::hc::created_ms));
         self.decisions.carry_over(from, to, space.as_deref());
+        // What waits for it goes with it (a notice about one of those PRs, too).
+        self.sendq.follow(from, to);
         sessions::registry().moved(from, to, origin);
         eprintln!(
             "[sessions] {to} goes on with {from}'s conversation: {} PR(s) and {} review(s) are its now{}",
@@ -786,6 +840,9 @@ fn impact_report(prs: &crate::prs::Prs, pr: &str, verdict: &str, text: &str, fro
 /// own), as its key; one the tower doesn't know yet is looked up on GitHub
 /// now as the caller's, as its turn's end would.
 fn pr_key(prs: &crate::prs::Prs, pr: &str, from: Option<&str>) -> anyhow::Result<String> {
+    if let Some(e) = prs.unread() {
+        anyhow::bail!("the tower's file of its PRs can't be read ({e}): say it again once it can");
+    }
     let Some((repo, n)) = crate::reviews::pr_of(pr) else { anyhow::bail!("give the PR: its key (owner/repo#12), its link, or #12") };
     let key = match repo {
         Some(r) => crate::prs::key(&r, n),
@@ -798,6 +855,9 @@ fn pr_key(prs: &crate::prs::Prs, pr: &str, from: Option<&str>) -> anyhow::Result
             .ok_or_else(|| anyhow::anyhow!("no open PR #{n} the tower knows: give its key (owner/repo#{n}) or its link"))?,
     };
     if prs.get(&key).is_none() {
+        if let Some(why) = prs.shut() {
+            anyhow::bail!("the tower takes in no new PR now, {key} neither: {why}. Say it again once it does");
+        }
         let caller = from.ok_or_else(|| anyhow::anyhow!("the tower doesn't know {key} yet: run this from the session that opened it"))?;
         let t = crate::hc::get(caller).unwrap_or_default();
         let (name, space) = (crate::hc::spoken_name(&t), crate::spaces::space_of(&t));
@@ -879,7 +939,30 @@ fn auto_merge_on() -> bool {
 /// The PRs that wait for the user's merge, as decisions: those the tower
 /// is on its way to merging itself (auto-merge on) wait for nobody.
 fn sync_merges(decisions: &decisions::Decisions, prs: &crate::prs::Prs) {
-    decisions.sync_prs(&crate::prscore::for_the_user(&prs.list(), auto_merge_on()));
+    sync_merges_as(decisions, prs, auto_merge_on());
+}
+
+/// `sync_merges`, with the tower's own merges `on` or off.
+fn sync_merges_as(decisions: &decisions::Decisions, prs: &crate::prs::Prs, on: bool) {
+    // (While the PRs aren't known, their cards stay as they are: none known isn't none open.)
+    if prs.unread().is_some() {
+        return;
+    }
+    if decisions.holds_lost() {
+        if !decisions.holds_marked() {
+            prs.holds_unknown(crate::history::now_ms());
+        }
+        decisions.mark_holds(prs.saved());
+    }
+    // (Before what is asked there goes into the merge card its PR gets now.)
+    for (keys, since) in decisions.held_among(&prs.list()) {
+        prs.hold_merging(&keys, since);
+    }
+    decisions.sync_prs(&crate::prscore::for_the_user(&prs.list(), on));
+    // What a card on hold has is held, those too that weren't known when it was put there, or that an older tower's card has.
+    for (keys, since) in decisions.held_merges() {
+        prs.hold_merging(&keys, since);
+    }
 }
 
 /// A PR's review score when it is found: the prediction it is in the plan
@@ -891,21 +974,21 @@ fn sync_merges(decisions: &decisions::Decisions, prs: &crate::prs::Prs) {
 /// and every checkout under `roots`), which makes it a breaking change
 /// when anything uses what it removes or changes.
 fn score_found(plans: &plans::Plans, gh: &std::path::Path, pr: &crate::prs::Pr, roots: &[std::path::PathBuf]) -> crate::prscore::Scored {
-    let (files, sha, impact) = match crate::prs::fetch_merging(gh, &pr.repo, pr.number) {
+    let (files, names, sha, impact) = match crate::prs::fetch_merging(gh, &pr.repo, pr.number) {
         Ok(m) => {
             let i = crate::impact::of_pr(&pr.repo, &m, roots);
             eprintln!("[prs] {}: {}", pr.key(), i.line());
-            (m.paths(), m.head, Some(i))
+            (m.paths(), m.names(), m.head, Some(i))
         }
         Err(e) => {
             eprintln!("[prs] {}: couldn't read what merging it changes: {e:#}", pr.key());
-            (vec![], String::new(), None)
+            (vec![], vec![], String::new(), None)
         }
     };
     // Its prediction, by its title and its files: none when it shows it is none. Matched last,
     // just before it is kept: a revision while its diff was read (a second or two) is seen here,
     // and one after it is kept offers it its predictions (`Plans::late_link`).
-    let predicted = plans.match_pr(pr, &files);
+    let predicted = plans.match_pr(pr, &names);
     let mut real = crate::prscore::real_score(&pr.title, &files);
     if let Some(i) = &impact {
         real = crate::prscore::union(&real, &i.score());
@@ -1138,9 +1221,9 @@ impl Daemon {
                     Err(e) => Response::err(format!("{e:#}")),
                 };
             }
-            Request::ResolvePr { pr, by } => {
+            Request::ResolvePr { pr, sends, by } => {
                 let by = if by.trim().is_empty() { "cli".to_string() } else { by };
-                return match pr_key(&self.prs, &pr, None).and_then(|k| self.resolve_pr(&k, &by)) {
+                return match pr_key(&self.prs, &pr, None).and_then(|k| self.resolve_pr(&k, sends.as_deref(), &by)) {
                     Ok(v) => Response { ok: true, error: None, state: Some(v) },
                     Err(e) => Response::err(format!("{e:#}")),
                 };
@@ -1208,9 +1291,10 @@ impl Daemon {
                 return self.queue(&action, &session, &text, id, &after, tag, from.as_deref());
             }
             Request::Agenda { ledger } => return self.agendas.request(&ledger),
-            Request::MergeChain { action, id, card, prs, by } => {
+            Request::MergeChain { action, id, card, prs, shown, by } => {
+                let now = self.decisions.get(&card).into_iter().flat_map(|d| d.prs).map(|p| p.key).collect();
                 return match merges::get() {
-                    Some(m) => match m.request(&action, &id, &card, &prs, if by.is_empty() { "mac" } else { &by }) {
+                    Some(m) => match m.request(&action, &id, &card, &merges::Press { prs: &prs, shown: &shown, now }, if by.is_empty() { "mac" } else { &by }) {
                         Ok(v) => Response { ok: true, error: None, state: Some(v) },
                         Err(e) => Response::err(format!("{e:#}")),
                     },
@@ -1281,7 +1365,7 @@ impl Daemon {
                     let v = self.failover.limited(hit);
                     eprintln!("[failover] {}: {v}", event.terminal);
                 }
-                // A turn that went through on an account the tower has out: it has usage again (a limit reset).
+                // A turn that went through on an account that is out: a limit reset used, or paid usage credits.
                 if let Some(turn) = failover::Turn::of(&event, &change, was.as_ref(), sessions::registry().get(&event.terminal).as_ref()) {
                     let v = self.failover.worked(&failover::Turn { t: terminal.clone(), ..turn });
                     if v["back"] == true {
@@ -1336,7 +1420,7 @@ impl Daemon {
                 let v = match action.as_str() {
                     "" | "status" | "list" => Ok(self.failover.status()),
                     "move" => self.failover.move_by_hand(target.trim(), Some(account.trim()).filter(|a| !a.is_empty())),
-                    "clear" => Ok(self.failover.clear()),
+                    "clear" => self.failover.clear(&target),
                     other => Err(anyhow::anyhow!("tower failover {other}: use status, move or clear")),
                 };
                 return match v {
@@ -1344,8 +1428,8 @@ impl Daemon {
                     Err(e) => Response::err(format!("{e:#}")),
                 };
             }
-            Request::Progress { session, question, by } => {
-                return match progress::ask(&session, &question, if by.is_empty() { "user" } else { &by }) {
+            Request::Progress { session, question, by, from } => {
+                return match progress::ask(&session, &question, if by.is_empty() { "user" } else { &by }, Some(from.as_str()).filter(|f| !f.is_empty())) {
                     Ok(v) => Response { ok: true, error: None, state: Some(v) },
                     Err(e) => Response::err(format!("{e:#}")),
                 };
@@ -1365,9 +1449,9 @@ impl Daemon {
                 self.decisions.refresh();
                 return Response { ok: true, error: None, state: Some(self.decisions.list(space.as_deref(), all)) };
             }
-            // A decision's id: its question sets, its sessions or its task get the answer.
-            Request::Answer { target, answers, submit, .. } if crate::decisions::is_id(&target) => return self.answer_decision(&target, &answers, submit),
-            Request::Dismiss { id, .. } if crate::decisions::is_id(&id) => return self.dismiss_decision(&id),
+            // A decision's id (its question sets, its sessions or its task get the answer), a question set's, or a session's address.
+            Request::Answer { target, answers, submit, from, .. } => return self.answer_decision(&target, &askback::signed(answers, from.as_deref()), submit),
+            Request::Dismiss { id, shown, .. } if crate::decisions::is_id(&id) => return self.dismiss_decision(&id, &shown),
             // With a reason: a tower's own raise that is moot. Else an answer that is still on its way.
             Request::TakeBack { id, why, from, .. } if !why.trim().is_empty() => return self.take_back_raise(&id, &why, from.as_deref()),
             Request::TakeBack { id, said, by, from, .. } => return self.take_back_said(&id, &said, &by, from.as_deref()),
@@ -1375,16 +1459,6 @@ impl Daemon {
                 return askback::explain(&self.decisions, &id, question, &text, &self.who_is(from.as_deref())).map_or_else(Response::err, |v| Response { ok: true, error: None, state: Some(v) });
             }
             Request::Hold { id, reason, unhold, by, from } => return self.hold(&id, &reason, unhold, &by, from.as_deref()),
-            Request::Answer { target, answers, submit, .. } => {
-                let answers: Vec<crate::questions::Answer> = match serde_json::from_value(answers) {
-                    Ok(a) => a,
-                    Err(e) => return Response::err(format!("answers: {e}")),
-                };
-                return match self.asks.answer(&target, &answers, submit) {
-                    Ok(set) => Response { ok: true, error: None, state: Some(serde_json::to_value(set).unwrap_or_default()) },
-                    Err(e) => Response::err(format!("{e:#}")),
-                };
-            }
             Request::BehaviorsChanged { by, change, from } => self.behaviors_changed(&by, &change, from.as_deref()),
             Request::PrMerged { pr, by } => {
                 // GitHub says whether it is merged; only then is anyone told.
@@ -1405,9 +1479,10 @@ impl Daemon {
                 }
                 self.asks.set_policy(&policy);
             }
-            Request::Recommend { id, recs, decision, reason, none, risk, risk_why, confidence, confidence_why, asks } => {
+            Request::Recommend { id, recs, decision, reason, none, risk, risk_why, confidence, confidence_why, asks, from } => {
+                let who = from.as_deref().and_then(brains::name_at);
                 let said = crate::questions::Said { risk: risk.as_deref().and_then(crate::scoring::Risk::parse), risk_why, confidence, confidence_why, asks };
-                return match self.asks.recommend_scored(&id, &recs, decision.as_deref(), &reason, none, &said) {
+                return match self.asks.recommend_from(who.as_deref(), &id, &recs, decision.as_deref(), &reason, none, &said) {
                     Ok(set) => Response { ok: true, error: None, state: Some(serde_json::to_value(set).unwrap_or_default()) },
                     Err(e) => Response::err(format!("{e:#}")),
                 };
@@ -1545,7 +1620,7 @@ impl Daemon {
     fn queue(&self, action: &str, session: &str, text: &str, id: Option<u64>, after: &[u64], tag: Option<crate::agenda::Tag>, from: Option<&str>) -> Response {
         let ok = |v: serde_json::Value| Response { ok: true, error: None, state: Some(v) };
         match action {
-            "retarget" => match id.map(|id| self.sendq.retarget(id, session)) {
+            "retarget" => match id.map(|id| self.sendq.retarget(id, session, by_a_session(from))) {
                 Some(Ok(item)) => ok(serde_json::json!({ "retargeted": item })),
                 Some(Err(e)) => Response::err(format!("{e:#}")),
                 None => Response::err("retarget needs an id and a session"),
@@ -1597,10 +1672,11 @@ impl Daemon {
                         self.sendq.add_from(session, &text, after, from)
                     }
                     crate::peers::Route::Instruction { text } => {
-                        let added = self.sendq.add(session, text, after);
+                        let added = self.sendq.add_by(session, text, after, caller.as_ref().and_then(brain::brain_of));
                         // A brain passing something on after the user spoke to it: maybe their answer to the session's question.
                         if let (Ok((_, address, _)), Some(brain)) = (&added, caller.as_ref().and_then(brain::brain_of)) {
                             self.relayed(brain, address, text);
+                            self.answered_by_tower(brain, address, text);
                         }
                         added
                     }
@@ -1639,8 +1715,8 @@ impl Daemon {
                     }
                 }
             }
-            "list" => ok(serde_json::json!({ "items": self.sendq.items() })),
-            "cancel" => match id.map(|id| self.sendq.cancel(id)) {
+            "list" => ok(serde_json::json!({ "items": self.sendq.items(), "in_the_way": self.sendq.covered_up() })),
+            "cancel" => match id.map(|id| self.sendq.cancel_by(id, by_a_session(from))) {
                 Some(Ok(item)) => ok(serde_json::json!({ "cancelled": item })),
                 Some(Err(e)) => Response::err(format!("{e:#}")),
                 None => Response::err("cancel needs an id"),
@@ -1650,13 +1726,21 @@ impl Daemon {
     }
 }
 
+/// Whether a session (a tower too) asks, as far as anybody can tell: in a
+/// terminal of Herdr's one may run that the tower doesn't know (yet). A
+/// window's button and a plain shell are the user's.
+fn by_a_session(from: Option<&str>) -> bool {
+    from.is_some() && !crate::peers::by_button(from)
+}
+
 impl Daemon {
     /// The user's "Resolve conflicts" on PR `key` (`fixes::resolve`), with
     /// this daemon's queue and sessions: the PR's view, its fix, its chip's
     /// line, and whether someone was asked now (false: one is on it already).
-    pub fn resolve_pr(&self, key: &str, by: &str) -> anyhow::Result<serde_json::Value> {
-        let hands = fixes::Real { sendq: self.sendq.clone() };
-        let (pr, asked) = fixes::resolve(&self.prs, &hands, key, by, crate::history::now_ms())?;
+    /// `shown`: what the card showed that button to send, when its sender says so.
+    pub fn resolve_pr(&self, key: &str, shown: Option<&str>, by: &str) -> anyhow::Result<serde_json::Value> {
+        let hands = fixes::Real { sendq: self.sendq.clone(), gh: self.prs.gh().to_path_buf(), decisions: self.decisions.clone() };
+        let (pr, asked) = fixes::resolve(&self.prs, &hands, key, shown, by, crate::history::now_ms())?;
         Ok(serde_json::json!({ "pr": pr.view(), "fix": pr.fix, "line": crate::fixes::line(&pr), "asked": asked }))
     }
 
@@ -1899,22 +1983,22 @@ impl Daemon {
     /// Mac's cards and the phone come through here alike.
     /// Words typed on a card that may ask something back are read first
     /// (`askback`): a question leaves it open and goes to its space's tower.
-    fn decide(&self, id: &str, body: &serde_json::Value, submit: bool) -> Result<serde_json::Value, decisions::Refused> {
-        let (me, i, b) = (self.clone(), id.to_string(), body.clone());
-        let then = askback::Then {
-            answer: Box::new(move || me.decide_now(&i, &b, submit)),
+    /// An answer to a question set (`target`) is its card's (`askback::given`).
+    fn decide(&self, target: &str, body: &serde_json::Value, submit: bool) -> Result<serde_json::Value, decisions::Refused> {
+        let me = self.clone();
+        let hands = askback::Hands {
+            reads: askback::model(),
             ask: Box::new(|space, text| brains::note(space, text, true)),
+            carry: Arc::new(move |id, body| me.decide_now(id, body, submit)),
         };
-        match askback::first(&self.decisions, id, body, submit, askback::model(), then) {
-            Some(v) => Ok(v),
-            None => self.decide_now(id, body, submit),
-        }
+        askback::given(&self.decisions, &self.asks, target, body, submit, hands)
     }
 
     /// Carries an answer out, as it stands.
     fn decide_now(&self, id: &str, body: &serde_json::Value, submit: bool) -> Result<serde_json::Value, decisions::Refused> {
+        let asked_ms = self.decisions.get(id).map_or(0, |d| d.asked_ms());
         let send = |session: &str, text: &str| -> Result<serde_json::Value> {
-            let (added, address, name) = self.sendq.add(session, text, &[])?;
+            let (added, address, name) = self.sendq.add_for_card(session, text, id, asked_ms)?;
             let (queue_id, now) = match added {
                 sendq::Added::Sent { id } => (id, true),
                 sendq::Added::Queued { id, .. } => (id, false),
@@ -1922,7 +2006,7 @@ impl Daemon {
             self.ledger(queue_id, &address, &name, text, None);
             Ok(serde_json::json!({ "session": address, "name": name, "queue_id": queue_id, "sent": now }))
         };
-        let agenda = |c: &crate::agenda::Cmd| self.agendas.request(c);
+        let agenda = |c: &crate::agenda::Cmd| self.agendas.by_the_user(c);
         let reopen = |p: &crate::reopen::Pick| -> anyhow::Result<serde_json::Value> {
             match reopen::get() {
                 Some(r) => r.answer(p),
@@ -1968,6 +2052,8 @@ impl Daemon {
         };
         match self.decisions.hold_with(id, reason, unhold, &by) {
             Ok(v) => Response { ok: true, error: None, state: Some(v) },
+            // (It is over, and their word counts for its merge.)
+            Err(decisions::Refused::MergeWaits(says)) => Response { ok: true, error: None, state: Some(serde_json::json!({ "id": id, "hold": null, "says": says })) },
             Err(e) => Response::err(e),
         }
     }
@@ -2027,8 +2113,8 @@ impl Daemon {
         }
     }
 
-    fn dismiss_decision(&self, id: &str) -> Response {
-        match self.decisions.dismiss_with(id, &self.asks) {
+    fn dismiss_decision(&self, id: &str, shown: &[String]) -> Response {
+        match self.decisions.dismiss_shown(id, shown, &self.asks) {
             Ok(v) => Response { ok: true, error: None, state: Some(v) },
             Err(e) => Response::err(e),
         }
@@ -2101,27 +2187,120 @@ fn ack_delay(cfg: &Config) -> Option<Duration> {
 }
 
 /// The session `who` names for a relayed message from `me` in `space`: an
-/// address (here, or `machine/t2`), or the name of a session in that space.
-/// None: nobody it can be (`To do: …`), or `me` itself.
+/// address (here, or `machine/t2`), or the whole name of a session in that
+/// space. None: nobody it can be (`To do: …`), or `me` itself.
 fn relay_target(space: Option<&str>, who: &str, me: &str) -> Option<String> {
     let who = who.trim();
     let address = |w: &str| w.starts_with('t') && w.len() > 1 && w[1..].chars().all(|c| c.is_ascii_alphanumeric());
-    let found = if address(who) || who.split_once('/').is_some_and(|(m, a)| !m.is_empty() && address(a)) {
-        crate::hc::get(who).and_then(|t| t["address"].as_str().map(String::from)).or_else(|| who.contains('/').then(|| who.to_string()))
+    let there = who.split_once('/').is_some_and(|(m, a)| !m.is_empty() && address(a));
+    let found = if there {
+        crate::hc::get(who).and_then(|t| t["address"].as_str().map(String::from)).or_else(|| Some(who.to_string()))
     } else {
-        let list = crate::hc::list_on(None).ok()?;
-        list.iter().find(|t| {
-            let in_space = space.is_none_or(|s| crate::spaces::space_of(t).as_deref() == Some(s));
-            let name = crate::hc::name(t).unwrap_or("");
-            in_space && (name.eq_ignore_ascii_case(who) || crate::hc::spoken_name(t).eq_ignore_ascii_case(who))
-        }).and_then(|t| t["address"].as_str().map(String::from))
+        // (`theme` looks like an address, and Herdr finds a terminal by its name too: only one of this space is meant by a name.)
+        crate::hc::get(who).filter(|t| address(who) && t["address"] == who).map(|_| who.to_string()).or_else(|| named(&crate::hc::list_on(None).ok()?, &crate::hc::Row::whole, space, who))
     };
     found.filter(|a| a != me)
+}
+
+/// The address of the session called `who` in `space`, when it is one alone.
+/// What it is called is in its whole record only (`whole`): a session of a
+/// space has its name as a label. Its own name, letter for letter, not what it
+/// is called for short nor its folder's: a line for the user ("To deploy: run
+/// …") must not reach the session that happens to work in `deploy`.
+fn named(rows: &[crate::hc::Row], whole: &dyn Fn(&crate::hc::Row) -> Option<serde_json::Value>, space: Option<&str>, who: &str) -> Option<String> {
+    let mut fit = rows
+        .iter()
+        // (A plain program takes no message.)
+        .filter(|r| r.live && r.status.is_some() && space.is_none_or(|s| r.space() == Some(s)))
+        .filter(|r| whole(r).is_some_and(|t| crate::hc::name(&t) == Some(who)));
+    let one = fit.next()?;
+    if let Some(two) = fit.next() {
+        eprintln!("[relay] {} and {} are both called {who}: the line to it goes to neither", one.address, two.address);
+        return None;
+    }
+    Some(one.address.clone())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_terminal_nobody_knows_may_have_a_session_in_it() {
+        for (from, session) in [(None, false), (Some(crate::peers::PRESSED), false), (Some("t9"), true), (Some("tower-sandbox"), true)] {
+            assert_eq!(by_a_session(from), session, "{from:?}");
+        }
+    }
+
+    /// No PR known isn't no PR open: while the store can't be read, a merge card stays as it is.
+    #[test]
+    fn a_merge_card_stays_while_the_prs_cant_be_read() {
+        let dir = std::env::temp_dir().join(format!("tower-merge-card-stays-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("prs.json");
+        let pr = crate::prs::Pr { repo: "acme/web".into(), number: 7, title: "Total on the cart".into(), state: "open".into(), base: "main".into(), space: Some("Shop".into()), waiting: true, ..Default::default() };
+        let decisions = decisions::Decisions::new(state::Shared::new(state::State::new("off", "test", "test")));
+        let cards = || decisions.open_merges().len();
+        let whole = serde_json::json!({ "prs": [pr] }).to_string();
+        std::fs::write(&file, &whole).unwrap();
+        sync_merges(&decisions, &crate::prs::Prs::at(file.clone(), "/usr/bin/false".into()));
+        assert_eq!(cards(), 1);
+        std::fs::write(&file, &whole[..whole.len() / 2]).unwrap();
+        let blind = crate::prs::Prs::at(file.clone(), "/usr/bin/false".into());
+        sync_merges(&decisions, &blind);
+        assert_eq!(cards(), 1, "still there");
+        // It reads again, and the PR is gone from it: so is its card.
+        std::fs::write(&file, "{}").unwrap();
+        assert!(blind.read_again());
+        sync_merges(&decisions, &blind);
+        assert_eq!(cards(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A PR a session names while none is known, or none is taken in: it hears which file it is, and
+    /// to say it again; not that GitHub knows no such PR. One that is known goes on.
+    #[test]
+    fn a_pr_named_while_none_is_taken_in_says_why() {
+        let dir = std::env::temp_dir().join(format!("tower-pr-named-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("prs.json");
+        std::fs::write(&file, "{").unwrap();
+        let blind = crate::prs::Prs::at(file.clone(), "/usr/bin/false".into());
+        for named in ["acme/web#7", "#7"] {
+            let e = pr_key(&blind, named, Some("tw-named")).unwrap_err().to_string();
+            assert!(e.contains("file of its PRs can't be read") && e.contains("say it again"), "{named}: {e}");
+        }
+        std::fs::write(&file, serde_json::json!({ "prs": [crate::prs::Pr { repo: "acme/web".into(), number: 7, state: "open".into(), ..Default::default() }] }).to_string()).unwrap();
+        assert!(blind.read_again());
+        blind.hold_new(Box::new(|| Some("the tower's file of its reviews can't be read".into())));
+        assert_eq!(pr_key(&blind, "#7", None).unwrap(), "acme/web#7");
+        let e = pr_key(&blind, "acme/web#8", None).unwrap_err().to_string();
+        assert!(e.contains("takes in no new PR now, acme/web#8 neither: the tower's file of its reviews can't be read"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `To menu: …` from a session of a space reaches the one called so
+    /// there: its name is a label, which no row of `hc ls` has.
+    #[test]
+    fn a_line_to_a_session_finds_it_by_its_name_in_its_space() {
+        use serde_json::json;
+        let mut rows = [("t1", "Shop / shop-menu"), ("t2", "Docs / menu"), ("t3", "Shop / prices"), ("t4", ""), ("t5", "Office / menu"), ("t6", "Shop / prices")].map(|(a, w)| crate::hc::row(json!({ "address": a, "agent": "claude-code", "cwd": "/w/deploy", "state": "live", "status": "idle", "where": w })));
+        // (A shell in its tab: no session.)
+        rows[5].status = None;
+        let whole = |r: &crate::hc::Row| {
+            let label = r.place.split(" / ").nth(1)?;
+            Some(json!({ "address": r.address, "cwd": "/w/deploy", "labels": { "where": r.place, "tower.name": label } }))
+        };
+        let to = |space: Option<&str>, who: &str| named(&rows, &whole, space, who);
+        for (who, address) in [("shop-menu", Some("t1")), ("menu", None), ("deploy", None), ("prices", Some("t3")), ("Prices", None), ("To do", None), ("t2", None)] {
+            assert_eq!(to(Some("Shop"), who).as_deref(), address, "{who}");
+        }
+        assert_eq!(to(Some("Docs"), "menu").as_deref(), Some("t2"), "each space has its own");
+        assert_eq!(to(None, "menu"), None, "two are called so: neither is guessed");
+        assert_eq!(named(&rows, &|_| None, Some("Shop"), "prices"), None, "Herdr doesn't answer");
+    }
 
     /// The PRs a revision may give a prediction late: those of its space
     /// that took none, open or merged. Not one closed unmerged, one another

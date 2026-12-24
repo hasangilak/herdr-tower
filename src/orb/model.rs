@@ -119,6 +119,12 @@ pub struct Opt {
     #[serde(deserialize_with = "or_default")]
     pub why: String,
     pub pick: bool,
+    /// The words it sends to its sessions, when those are others than its label.
+    #[serde(deserialize_with = "or_default")]
+    pub text: String,
+    /// Its place in the tower's list, when the open card has it in another one (`panel::held`).
+    #[serde(skip)]
+    pub place: Option<usize>,
 }
 
 /// Whether a PR can be merged now and what to mind, as its decision says
@@ -247,6 +253,9 @@ pub struct Decision {
     /// A merge card's: what the user asked to add to its PRs, as sent to their sessions (`crate::decisions::PrNote`).
     #[serde(deserialize_with = "or_default")]
     pub notes: Vec<crate::decisions::PrNote>,
+    /// What else waits for its session, a line each (`crate::decisions::Decision::too`).
+    #[serde(deserialize_with = "or_default")]
+    pub too: Vec<String>,
 }
 
 /// A decision's hold as the state carries it.
@@ -260,6 +269,9 @@ pub struct HoldOf {
     pub since_ms: u64,
     /// The PRs it waits for: one merged, it comes back.
     pub until_prs: Vec<String>,
+    /// The PRs whose merge waits with it, when it is no merge card (`crate::decisions::Hold::merges`).
+    #[serde(deserialize_with = "or_default")]
+    pub merges: Vec<String>,
 }
 
 /// A question of the user's on a card: its answer, once it has one.
@@ -278,6 +290,11 @@ pub struct BackOf {
 }
 
 impl HoldOf {
+    /// What is held with it, when that isn't on the card already.
+    pub fn merges_line(&self) -> Option<String> {
+        (!self.merges.is_empty()).then(|| format!("Not merged until you say so: {}.", crate::decisions::in_numbers(&self.merges)))
+    }
+
     /// Who held it, in words: "you" (here, the phone, a command), or the tower that heard you say so.
     pub fn who(&self) -> String {
         match self.by.as_str() {
@@ -351,6 +368,12 @@ impl Decision {
         self.state == Stage::Open
     }
 
+    /// Why it came back from hold. (An answer that never arrived sets `back` too, so that the
+    /// phone rings for it: `again` says the very same then, and that is the card's line.)
+    pub fn from_hold(&self) -> Option<&BackOf> {
+        self.back.as_ref().filter(|b| self.again.as_ref() != Some(*b))
+    }
+
     /// In `space` (any case, as the daemon matches a space's name).
     pub fn in_space(&self, space: &str) -> bool {
         !self.space.is_empty() && self.space.eq_ignore_ascii_case(space.trim())
@@ -422,6 +445,7 @@ impl Decision {
         match (self.kind, self.waiting) {
             (_, 0) if self.why == crate::decisions::HERDR_WHY => "The tower can't reach Herdr".into(),
             (_, 0) if self.why == crate::decisions::DISK_WHY => "Everything stops on a full disk".into(),
+            (_, 0) if self.why == crate::decisions::UNREAD_WHY => "What depends on that file waits".into(),
             (_, 0) => "Nothing is blocked".into(),
             (Kind::Failed, 1) => "1 session stopped".into(),
             (Kind::Failed, n) => format!("{n} sessions stopped"),
@@ -536,7 +560,7 @@ pub fn adapt(sets: &[QuestionSet], prs: &BTreeMap<String, Pr>, agents: &Value, s
                 .iter()
                 .take(3)
                 .enumerate()
-                .map(|(i, r)| Opt { label: r.label.clone(), why: r.why.clone(), pick: i == 0 })
+                .map(|(i, r)| Opt { label: r.label.clone(), why: r.why.clone(), pick: i == 0, ..Default::default() })
                 .collect(),
             _ => vec![],
         };
@@ -580,6 +604,7 @@ pub fn adapt(sets: &[QuestionSet], prs: &BTreeMap<String, Pr>, agents: &Value, s
             again: None,
             asked_back: vec![],
             notes: vec![],
+            too: vec![],
         });
     }
 
@@ -637,7 +662,7 @@ pub fn adapt(sets: &[QuestionSet], prs: &BTreeMap<String, Pr>, agents: &Value, s
             why: "Merge".into(),
             pick: Some(merge_label(&refs, refs.len())),
             scores: None,
-            options: vec![Opt { label: merge_label(&refs, refs.len()), why: String::new(), pick: true }],
+            options: vec![Opt { label: merge_label(&refs, refs.len()), pick: true, ..Default::default() }],
             prs: refs,
             question_id: None,
             task: None,
@@ -651,6 +676,7 @@ pub fn adapt(sets: &[QuestionSet], prs: &BTreeMap<String, Pr>, agents: &Value, s
             again: None,
             asked_back: vec![],
             notes: vec![],
+            too: vec![],
         });
     }
     out
@@ -1884,6 +1910,8 @@ pub struct Deck {
     given: u64,
     /// Cards whose answer didn't go, and why.
     trouble: HashMap<String, String>,
+    /// Cards whose answer went, and what the tower said to it (a PR of the card that it left out).
+    word: HashMap<String, String>,
 }
 
 /// How long an answer given here waits for an Undo before it goes.
@@ -1891,41 +1919,45 @@ pub const TAKE_BACK_MS: u64 = 4000;
 /// How long a card taken back may take to be in the queue again and still open by itself.
 const COMING_MS: u64 = 5000;
 
+/// What a card says of a "Merge all" the tower took and gave no answer to: it may merge them.
+pub const UNANSWERED: &str = "The tower has your press and hasn't said what came of it. If it merges them, this card shows it.";
+
 /// What an answer sends to the daemon once it goes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Send {
     /// `tower answer`: a decision's or a question set's.
     Answer { target: String, body: Value },
     /// These PRs of a merge card, in order (`crate::daemon::merges`).
-    Merge { card: String, prs: Vec<String> },
-    /// One PR, at the commit its card showed (`sha`): with another one there
+    Merge { card: String, prs: Vec<String>, shown: crate::merges::Shown },
+    /// One PR, at the commit and into the `base` its card showed (`sha`): with another there
     /// by now it is refused, and its card is back (`crate::prs::merge`).
     /// `anyway`: although a check fails.
-    MergeOne { key: String, repo: String, number: u64, sha: String, anyway: bool },
+    MergeOne { key: String, repo: String, number: u64, sha: String, base: String, anyway: bool },
 }
 
 impl Send {
-    /// Sends it (blocking: from the background).
-    pub fn go(self) -> anyhow::Result<()> {
+    /// Sends it (blocking: from the background). What the tower says to it, if anything.
+    pub fn go(self) -> anyhow::Result<String> {
         match self {
-            Send::Answer { target, body } => crate::answers::answer(&target, body, true).map(|_| ()),
-            Send::Merge { card, prs } => {
-                let r = crate::protocol::send(&crate::protocol::Request::MergeChain { action: "start".into(), id: String::new(), card, prs, by: "mac".into() })?;
+            Send::Answer { target, body } => crate::answers::answer(&target, body, true).map(|_| String::new()),
+            Send::Merge { card, prs, shown } => {
+                let r = crate::protocol::send(&crate::protocol::Request::MergeChain { action: "start".into(), id: String::new(), card, prs, shown, by: "mac".into() })
+                    .map_err(|e| if crate::protocol::unanswered(&e) { anyhow::anyhow!(UNANSWERED) } else { e })?;
                 if !r.ok {
                     anyhow::bail!("{}", r.error.unwrap_or_else(|| "the tower said no".into()));
                 }
-                Ok(())
+                Ok(r.says())
             }
-            Send::MergeOne { key, repo, number, sha, anyway } => {
+            Send::MergeOne { key, repo, number, sha, base, anyway } => {
                 if sha.is_empty() {
                     anyhow::bail!("Not merged: the tower hasn't looked at this pull request yet.");
                 }
-                if let Err(e) = crate::prs::merge(&crate::prs::gh_bin(), &repo, number, &sha, anyway) {
+                if let Err(e) = crate::prs::merge(&crate::prs::gh_bin(), &repo, number, &sha, &base, anyway) {
                     anyhow::bail!("Not merged: {}", e.message());
                 }
                 // The daemon asks GitHub too, then tells the session and the brain.
                 let _ = crate::protocol::send(&crate::protocol::Request::PrMerged { pr: key, by: "mac".into() });
-                Ok(())
+                Ok(String::new())
             }
         }
     }
@@ -1985,7 +2017,7 @@ impl Deck {
         for l in &mut self.left {
             l.rule = None;
         }
-        self.trouble.remove(id);
+        self.settle(id);
         self.look_away();
         self.given += 1;
         self.left.push(Left { id: id.to_string(), n: self.given, said, rule, at_ms: now_ms, send: Some(send) });
@@ -2012,14 +2044,34 @@ impl Deck {
         self.trouble.insert(id.to_string(), why);
     }
 
+    /// The state was read again. A press the tower gave no answer to (`UNANSWERED`): its merging
+    /// runs, so the card shows what came of it.
+    pub fn begun(&mut self, state: &Value) {
+        let runs = |id: &str| state["merges"].as_array().into_iter().flatten().any(|c| c["card"] == id && c["over"] != true);
+        self.trouble.retain(|id, why| why != UNANSWERED || !runs(id));
+    }
+
     /// Why the last answer to `id` didn't go.
     pub fn trouble(&self, id: &str) -> Option<&str> {
         self.trouble.get(id).map(String::as_str)
     }
 
-    /// A new try: what went wrong before is over.
+    /// It went, and the tower had a word to say to it: that is on its card while the card stays.
+    pub fn told(&mut self, id: &str, word: String) {
+        if !word.is_empty() {
+            self.word.insert(id.to_string(), word);
+        }
+    }
+
+    /// What the tower said to the last answer to `id`.
+    pub fn word(&self, id: &str) -> Option<&str> {
+        self.word.get(id).map(String::as_str)
+    }
+
+    /// A new try: what went wrong before is over, and what was said to it.
     pub fn settle(&mut self, id: &str) {
         self.trouble.remove(id);
+        self.word.remove(id);
     }
 
     /// The answer to `id` that waits for its Undo to pass, as it will be sent.
@@ -2159,6 +2211,7 @@ impl Deck {
             self.focus = self.coming.take().map(|(c, _)| c);
         }
         self.trouble.retain(|id, _| live.contains(id));
+        self.word.retain(|id, _| live.contains(id));
         self.going = all.iter().filter(|d| d.state == Stage::Answering).map(|d| d.id.clone()).collect();
         self.seen = live;
         added
@@ -2178,6 +2231,15 @@ pub fn receipt_text(what: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// An answer that never arrived sets `back` for the phone's sake: here its own line is shown.
+    #[test]
+    fn a_lost_answer_is_not_back_from_hold() {
+        let line = |why: &str| Some(super::BackOf { why: why.into(), at_ms: 7 });
+        let of = |back, again| super::Decision { back, again, ..Default::default() }.from_hold().is_some();
+        assert!(of(line("the oars are counted"), None) && of(line("the oars are counted"), line("Asked again.")));
+        assert!(!of(line("Your answer didn't arrive."), line("Your answer didn't arrive.")) && !of(None, line("Asked again.")));
+    }
+
     use super::*;
 
     /// The user's answers that wait, one line for each card, each taken back by its card's id; the tower's own have none.
@@ -2416,7 +2478,7 @@ mod tests {
             "dev before main"
         );
         assert_eq!(shop.title, "2 pull requests ready to merge");
-        assert_eq!(shop.options, [Opt { label: "Merge #1273 and #1277, dev first".into(), why: String::new(), pick: true }]);
+        assert_eq!(shop.options, [Opt { label: "Merge #1273 and #1277, dev first".into(), pick: true, ..Default::default() }]);
         assert_eq!((shop.first_ms, shop.last_ms), (5000, 9000));
         assert_eq!(shop.sessions.iter().map(|s| s.address.as_str()).collect::<Vec<_>>(), ["t1", "t2"]);
         assert_eq!(shop.waiting, 1, "only the blocked session waits");
@@ -2549,7 +2611,7 @@ mod tests {
         assert_eq!((first.kind, first.count, first.waiting, first.muted), (Kind::Permission, 3, 2, true));
         assert_eq!(first.sessions.iter().map(|s| (s.label(), s.waiting, s.question_id.as_deref())).collect::<Vec<_>>(), [("shop", true, Some("q9")), ("api", true, Some("q10")), ("docs", false, Some("q11"))]);
         assert_eq!((first.badge().as_str(), first.reason(), first.pick.as_deref()), ("Production data", None, Some("Allow once")));
-        assert_eq!(first.options[1], Opt { label: "No".into(), why: String::new(), pick: false });
+        assert_eq!(first.options[1], Opt { label: "No".into(), ..Default::default() });
         assert_eq!((first.lead().map(|s| s.label()), first.stake().as_str()), (Some("shop"), "2 sessions wait"));
         // Raised about several: it names them, those that wait when some work on.
         let about = |waits: &[bool]| Decision { kind: Kind::Choice, sessions: waits.iter().zip(["web", "api", "docs"]).map(|(w, n)| SessionRef { waiting: *w, ..SessionRef::new(n, n) }).collect(), ..Default::default() };

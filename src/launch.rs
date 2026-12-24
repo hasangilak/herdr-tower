@@ -24,7 +24,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
 
 use crate::accounts::Account;
@@ -244,6 +244,8 @@ pub struct World {
     pub projects: Vec<std::path::PathBuf>,
     /// Every account's MCP servers (`crate::mcps`), as last read.
     pub mcps: crate::mcps::Map,
+    /// Which accounts are out of usage (`crate::failover`).
+    pub book: crate::failover::Book,
     /// What a session starts on when nothing was asked (`[sessions] model`, `effort`).
     pub session_model: (Option<String>, Option<String>),
 }
@@ -678,11 +680,18 @@ pub fn plan_with(goal: &str, ask: &Ask, w: &World) -> Result<Plan> {
         Err(_) if w.accounts.is_empty() => (None, format!("the setup's is \"{}\", but no accounts are known (cca isn't installed): plain claude", want.unwrap_or_default())),
         Err(e) => return Err(e),
     };
+    // A setup's account that is out of usage gives way to one that has some: nobody named it for this.
+    let now = crate::history::now_ms();
+    let own = account.as_deref().filter(|_| given(ask.account).is_none() && !setup.account.trim().is_empty());
+    let (account, account_why) = match own.and_then(|own| crate::accounts::in_place_of(own, &w.book, &w.accounts, now)) {
+        Some(to) => (Some(to), format!("the setup's, {}, is out of usage", own.unwrap_or_default())),
+        None => (account, account_why),
+    };
     // The MCP servers the work needs (`--needs-mcp`, and the services the goal names): an account
     // that has them connected, unless one was given (the setup's stays when it has them too).
     let needs = crate::mcps::needs_of(ask.needs_mcp, &ticket, &w.mcps);
     let want = crate::mcps::Want { needs: &needs, asked: given(ask.account).and(account.as_deref()), fallback: account.as_deref(), folder: None };
-    let choice = crate::mcps::choose(&want, &w.accounts, &w.mcps, &|a| !crate::failover::usable(a));
+    let choice = crate::mcps::choose(&want, &w.accounts, &w.mcps, &|a| crate::failover::account_out(&w.book, None, a, now).is_some());
     let (account, account_why) = match &choice {
         Some(c) if c.moved => (Some(c.account.clone()), c.why.clone()),
         Some(c) if !c.why.is_empty() => (account, format!("{account_why}; {}", c.why)),
@@ -897,13 +906,14 @@ fn world() -> Result<World> {
         setups: cfg.setups,
         spaces,
         open,
-        names: crate::hc::list_on(None).unwrap_or_default().iter().filter_map(|t| crate::hc::name(t).map(String::from)).collect(),
+        names: crate::dispatch::names_of(&crate::hc::list_on(None).unwrap_or_default(), &crate::hc::Row::whole).into_iter().collect(),
         accounts: crate::accounts::list().unwrap_or_default(),
         worktrees: cfg.spaces.worktrees,
         standing: kept.missions.iter().filter(|(_, m)| m.standing).map(|(n, _)| n.clone()).collect(),
         no_review: kept.missions.iter().filter(|(_, m)| !m.review).map(|(n, _)| n.clone()).collect(),
         projects: crate::projects::candidates(&crate::projects::roots()),
         mcps: crate::mcps::load(),
+        book: crate::failover::load_from(&crate::failover::path()),
         session_model: cfg.sessions.runs_on(),
     })
 }
@@ -969,7 +979,8 @@ pub fn open(p: &Plan, by: Option<&str>, each: &mut dyn FnMut(&Value)) -> Result<
         // Whether its PRs get a reviewer: as asked, else as it was (on for a new space).
         m.review = p.review;
         (made, was)
-    });
+    })
+    .context("nothing was opened")?;
     // One request: the whole ticket, under its title; each session's first task joins it.
     let agenda = match crate::protocol::is_running() {
         true => {
@@ -1036,7 +1047,11 @@ pub fn open(p: &Plan, by: Option<&str>, each: &mut dyn FnMut(&Value)) -> Result<
 /// when nothing would be lost), its goal (the one it had before, if any)
 /// and its request.
 fn take_back(p: &Plan, was_goal: &str, agenda: Option<&str>) -> Value {
-    let places = crate::spaces::update(|s| forget_made(s, &p.space, was_goal));
+    let places = match crate::spaces::update(|s| forget_made(s, &p.space, was_goal)) {
+        Ok(places) => places,
+        // (Nothing is taken from a space that is still kept.)
+        Err(e) => return json!({ "error": format!("{} is still kept: {e:#}", p.space) }),
+    };
     let worktrees: Vec<Value> = places
         .iter()
         .map(|place| match crate::worktrees::take_back(place, true) {
@@ -1249,6 +1264,7 @@ mod tests {
             no_review: vec![],
             projects: vec![],
             mcps: Default::default(),
+            book: Default::default(),
             session_model: (Some("claude-opus-5-6".into()), Some("xhigh".into())),
         };
         let p = plan("  Fix the   login redirect on eyzflow ", None, None, &w).unwrap();
@@ -1549,6 +1565,24 @@ mod tests {
         let p = plan_with("Tidy the checkout page", &ask(None, &[]), &w).unwrap();
         assert_eq!((p.account.as_deref(), p.assumed["account_why"].as_str()), (Some("default"), Some("the setup's")));
         assert!(p.assumed.get("mcp_needs").is_none() && !said(&receipt(&p, &[], None, true)).contains("MCP:"));
+    }
+
+    /// The setup's account is out of usage, and paid usage credits would let
+    /// its sessions work there all the same: they open on one with usage.
+    #[test]
+    fn a_launch_leaves_the_setups_account_while_it_is_out_of_usage() {
+        let base = temp("launch-out");
+        let app = base.join("app").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&app).unwrap();
+        let mut w = World { setups: vec![setup("App", "work", &[&app])], accounts: accounts(&["default", "work"]), ..Default::default() };
+        let on = |w: &World, account: Option<&'static str>| {
+            let p = plan_with("Tidy the checkout page", &Ask { setup: Some("App"), account, ..Default::default() }, w).unwrap();
+            (p.account.unwrap_or_default(), p.assumed["account_why"].as_str().unwrap_or("").to_string())
+        };
+        assert_eq!(on(&w, None), ("work".to_string(), "the setup's".to_string()));
+        w.book.spent.insert("work".into(), crate::history::now_ms() + 3_600_000);
+        assert_eq!(on(&w, None), ("default".to_string(), "the setup's, work, is out of usage".to_string()));
+        assert_eq!(on(&w, Some("work")), ("work".to_string(), "as given".to_string()), "named for this launch: there");
     }
 
     #[test]

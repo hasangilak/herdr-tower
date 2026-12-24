@@ -148,8 +148,11 @@ At level `decisions` or `results`:
 - "X is done" alerts are record entries, not chat items and not spoken.
   So are the other finishes: a watch's report unless the session is
   blocked or hit an error, a `tower job done` line, a question the tower
-  answered by itself. What needs the user (`blocked`, `error`, `failed`)
-  is shown at every level.
+  answered by itself. What needs the user (`error`, `failed`) is shown at
+  every level. A session of this Mac that is `blocked` at a prompt is shown
+  as the tower's own card; the plain line about it is written down, and told
+  only when the session still stands there after two and a half minutes and
+  no card asks about it.
 - Every note the brain gets at these levels ends with one sentence saying
   it is for the record and how to answer it (`tell::NOTE_TAIL`), since the
   notes' own words still say "tell me what happened".
@@ -306,13 +309,13 @@ question set behind it (a raise) has that block now too.
 
 | Source | Kind | Key | Options |
 |---|---|---|---|
-| A question set that is the user's (`decision: escalate`; a "waits for you" card is one) | `permission` for a permission, plan or approval menu; `question` otherwise | `ask:<space>:<what it asks>` | The tower's recommendations, the first one the pick (for a set with several questions, option *i* answers each with its recommendation *i*); with none, a menu's own options and no pick. A wait card, and a question after a turn the user typed, gets "Go ahead" and "Not yet" at once and then two or three of its own (`crate::choices`) |
+| A question set that is the user's (`decision: escalate`; a "waits for you" card is one) | `permission` for a permission, plan or approval menu; `question` otherwise | `ask:<space>:<what it asks>` | The tower's recommendations, the first one the pick (for a set with several questions, option *i* answers each with its recommendation *i*); with none, a menu's own options and no pick. A wait card, and a question after a turn the user typed, comes with two or three of its own, else with "Go ahead" and "Not yet" (`crate::choices`) |
 | The PRs of one repo that wait for a merge in one space (`waiting` and open in `prs.json`) | `merge` | `merge:<space>:<owner/repo>` | One per PR, in order. The pick is the first, when it can be merged, its checks pass and its base is not production |
 | `tower raise` | `raised`; `choice` with `--options` | `raise:<space>:<the line>` | As given, the first one the pick |
 | A PR's review stuck after three rounds ("PR review") | `choice` (`why` `review`), about the owner and the reviewer | `raise:<space>:<its line>` | "Side with the owner", "Side with the reviewer", "I'll look"; no pick |
 | An agenda task that failed again after a retry | `failed` | `failed:<space>:<task id>` | "Try again", "Drop it"; no pick |
 | Sessions a restart of the Mac or Herdr closed ("After a restart") | `choice` (`why` `reopen`), in no space and naming no session | `reopen` (one at a time) | "Reopen all" (the pick; "Reopen it" for one), "Only <space>" for each space when there are several (up to three), "Forget them". The tower carries the answer out itself: nothing is sent to a session, and it is never made a rule |
-| A session blocked on something the tower can't read (no question set comes of it: no menu on its screen; a dialog with numbered options is a question set, even one it doesn't know by its question) | `blocked` | `blocked:<space>:<address>` | None. It is answered in the session itself ("Show in Herdr"); it closes by itself, as `answered`, once the session is no longer blocked, and as `stopped` when the session is gone. Told once at a quiet level, as the plain notice was; every time at `everything` |
+| A session blocked on something the tower can't read (no question set comes of it: no menu on its screen, and not a side question's panel, which is nobody's (`aside`) until the session was blocked behind one for two minutes; a dialog with numbered options is a question set, even one it doesn't know by its question) | `blocked` | `blocked:<space>:<address>` | None. It is answered in the session itself ("Show in Herdr"); it closes by itself, as `answered`, once the session is no longer blocked, and as `stopped` when the session is gone. Told once at a quiet level, as the plain notice was; every time at `everything` |
 
 - Text in a key is normalised: lowercased, every run of punctuation and
   whitespace one space, cut to 300 characters. What a question set asks is
@@ -362,6 +365,7 @@ question set behind it (a raise) has that block now too.
   ```toml
   [agenda]
   retry_failed = true   # false: the tower sends nothing again by itself
+  read_claims = true    # false: whether handed-out work is finished is judged by shared words, not read by a model
   ```
 
   With `retry_failed = false` a first failure is neither retried nor a
@@ -480,8 +484,26 @@ What the tower counts by (`q14`, `s5 p2`, `c2`) is left out of a headline
   the tower's own answers) wait behind "New details" in its first line. When
   what it says isn't so any more (another text, another pick, something new
   to mind) that word is "This changed", and a press then sends nothing and
-  shows what is. With nobody at the window for a minute everything shows at
-  once (`orb/panel/held.rs`, `stay.rs`).
+  shows what is. Its question and its answers stay too: a number or a place
+  never comes to mean another answer than the one that was read there, by its
+  label and by the words behind it. A card that is gone for a moment and back
+  is the same one. With nobody at the window for a minute everything shows at
+  once; for whoever sat there reading, the first press on other answers, or on
+  another card, only shows them (`orb/panel/held.rs`, `over.rs`, `stay.rs`).
+- **One gate for every press.** What a press does is noted when the card is
+  drawn: the question and the answer's own words, or the PRs with their
+  commits and bases (`held::Does`). Right before anything is sent or kept it
+  is compared with what would go out now, for a click, a number key, Enter in
+  a field of the card, Back and "Send" alike (`Panel::other_by_now`). If it is
+  something else, nothing goes out, the card shows what is and says so, and
+  the next press counts. A card that went on by itself (its question answered
+  in the terminal, or asked anew) takes a press first that only shows it.
+- **A merge card merges what it showed.** A PR that becomes ready while the
+  card is open is named in its first line ("#58 came since"); the button is
+  about the others until that word is clicked, also when the card had said it
+  leaves that PR out. Another commit, or another branch to merge into, is
+  "This changed". What the tower leaves out of a merge because GitHub knows
+  better stands on the card that is left, as long as that PR is on it.
 - **The next card waits.** After your own answer the next card stands there at
   once, and the line over it says what you did. Its answers are paler until
   they take a press: once they have stood still for 0.7 s, for a click and a
@@ -508,18 +530,55 @@ A card the brain doesn't read used to come with nothing to tap: a turn
 that ended waiting for the user ("waits for you", `questions::WAITS`) and
 a question at the end of a turn they typed in the session's terminal
 (`questions::TYPED_THERE`), and one escalated without answers. Such a text
-set (one question, no recommendations, the user's) now gets them
-(`Asks::give_buttons`, `crate::choices`), once:
+set (one question, no recommendations, the user's) now comes with them
+(`Asks::give_buttons`, `crate::choices`):
 
-- at once, "Go ahead" ("Go ahead with what you proposed.") and "Not yet"
-  ("Not yet: hold off and wait for me.");
-- a few seconds later, two or three of its own, read from what the
-  session said by one headless call (the default account, `[brains] model`
-  at low effort, no tools, nothing kept): a short label and the
-  instruction it sends, the tower's pick first with why ("Push and open
-  the PR", "Push only, no PR", "Not yet"). They take the generic ones'
-  place while nobody is answering; when the call fails or brings fewer
-  than two, the generic ones stay.
+- two or three of its own, read from what the session said by one
+  headless call (the default account, `[brains] model` at low effort, no
+  tools, nothing kept): a short label each, the tower's pick first with
+  why ("Push and open the PR", "Push, no PR yet", "Not yet"). A button
+  sends its label, word for word, and nothing else: a label is never cut,
+  a reason may be. The same goes for a card kept from before an update
+  (`choices::labelled`; where a label was cut there, the button has the
+  whole reply, and where a tower put the question in its own words, it goes
+  in front: "Delete the old menu? Yes"), and for an answer pressed on it
+  that still waits for its session. A tower's own answers may say more in the reply,
+  how the work is done, but decide nothing the label doesn't
+  say (`assets/tower-core.md`). For every button that sends more than it says, the
+  card carries the whole text beside it (`sends`, `docs/mobile-api.md`):
+  a recommended answer's reply, a raised option's, what every session on a
+  card for the whole account hears, a plan answer with its reason, and the
+  tower's own "Try again", "Look into it", "Resolve conflicts" and "Have it
+  repaired". It is made by the code that sends it, when the card is shown,
+  and is no part of what the card is about: raises are compared, and PRs
+  found in them, without it;
+- "Go ahead" ("Go ahead with what you proposed.") and "Not yet" ("Not
+  yet: hold off and wait for me."), when the call fails, brings fewer than
+  two, or takes longer than fifteen seconds (`OWN_MS`). Of those made here
+  only these two send more than their label: the same thing in a whole
+  sentence.
+
+**The answers on a card never change once somebody can see it.** (22 Dec:
+a card came with the generic ones, and its own took their place seconds
+later: a tap or a number key sent an answer nobody had read. The one
+exception is the first start of a tower that sends labels, `labelled`.) So until its
+answers are there the card is still to come (`QuestionSet::coming`): it is
+no decision, isn't said and isn't counted, and panels and phones read its
+set as undecided. It comes once (`Asks::comes`), and what is read later is
+thrown away. When the tower restarts in between, it comes at once with the
+generic ones, and is said.
+
+Asked again in the same words, a card that is up keeps its answers (and its
+questions, when the brain made two of them). One that went away with nobody's
+answer comes back with the answers it had (`Book::left_open`, for an hour),
+whoever has read the question again since; once it was answered or dismissed,
+they are read anew. With other answers it never comes back: it is a new card,
+under an id of its own, and is said. A tower that was asked first and answers
+late takes the card away; when its answer doesn't go in, at once or after
+waiting for the turn to end, the card is there again as the user saw it
+(`QuestionSet::seen`). When the user's own answer never arrived, or another
+one they gave wasn't sent, those words stand behind the answers it had, which
+keep their places (`landed.rs`, `offer_again`).
 
 They are the set's recommendations for its one question, so the card's
 rows, the decision's `options` (the phone's buttons) and the reply typed
@@ -628,6 +687,10 @@ stays in step:
   tower held for that session (answered on the card while it was busy) is
   not typed: the record has a `queue` entry with `status: not-sent`, "Not
   sent: you answered it in the terminal (the reply was "…")". Never said.
+- **Whose question it is** follows from whose words the session works on
+  (`typed::Whose::order`): what it asks at the end of a turn a tower's
+  instruction started goes to that tower first (docs/questions.md, "A turn
+  that a tower started").
 - **Whose a prompt is** (`daemon::typed`): the tower writes down every
   text it types into a session (the send queue: instructions, messages
   between sessions, introductions; a reply to a question) before typing
@@ -651,9 +714,15 @@ stays in step:
   space's mission requests count it. Its turn's end settles it (verified,
   or failed when it says it couldn't; the user saw it end there). No brain
   hears of it: no `[agenda]` note, no retry or decision when it fails, no
-  receipt owed, no watch. A question at the end of such a turn is the
+  receipt owed, no watch. What a brain handed to other sessions for it ends
+  where the user doesn't see it: once all of it is settled, the brain of its
+  space hears so and tells them (`news_while`); what it hands out after that
+  is told the same way, by itself. A question at the end of such a turn is the
   user's card at once (`TYPED_THERE`: no note to the brain, nothing said),
   and so is a wait.
+- **What is typed in a tower's own window** reaches that tower, but it is no
+  request: no agenda, no last word, nothing in the chat. A request belongs in
+  the panel or on the phone, or in a session's window.
 - **What the tower had queued** for that session stays queued and goes in
   when the session is free, as before; only a reply to a question the user
   just answered there is dropped (above).
@@ -717,6 +786,14 @@ is asked for, and `state.json` carries them marked `muted: true`.
   levels the tower says it itself, the plain "<name> is waiting for you"
   beside it is only written down, and the brain's `[watch]` note says the
   tower has put it to the user and not to raise it again.
+- A watched session of this Mac that stops at a prompt: the tower answers it
+  itself, or shows it as a card in its own words, so at the quiet levels that
+  plain line is only written down, too. When the session still stands there
+  two and a half minutes later and no open card asks about that prompt, the line is told
+  then, once (`Stand` in `src/daemon/book.rs`, kept in `watches.json`). The
+  merge card of its PR, or a question from the end of an earlier turn, is
+  about something else. A session on another machine is told of at once: the
+  tower doesn't read its prompts.
 - A merge decision made beside a wait for something else (a session asks
   for a review of its PR) is in the queue without a sentence of its own.
 - What is open when the daemon starts was told by the run before: nothing
@@ -795,6 +872,64 @@ card, means the card is still the user's but not now. Holding it
   --reason "…"`; the phone's `POST /v1/decisions/{id}/hold`; or a tower,
   told so in chat: its instructions say to hold, never dismiss, with the
   user's words (`assets/tower-core.md`, "On hold, not dismissed").
+- **A merge card on hold holds its merges**, all of the card's:
+  - The tower merges none of them by itself, whatever is pushed, agreed or
+    turns green, and a "Merge all" that is under way stops. Asked right before
+    `gh pr merge` goes out: the card (`Decisions::holds_merge`), and the PR,
+    which carries it too (`Prs::hold_merging`: `held_ms` in `prs.json`), so it
+    stands over a restart. A press that was still asking GitHub as the card
+    went on hold merges nothing and says so.
+  - It ends when the user presses to merge (the card is on hold no longer).
+    Back to waiting, whoever let it go and whatever brought it back, the card
+    waits for that press: its PRs are the user's to merge, also those the tower
+    would merge by itself.
+  - Put on hold a moment after its card went (the tower takes its PR over, say),
+    that word counts all the same (`Decisions::hold_over`): what of it is still
+    open is held from then on and has its card again, on hold. From a tower or a
+    session only on the user's word, as on an open card.
+  - The last question before `gh pr merge` and the merge are one step
+    (`Prs::sets_out`): a hold either stops it or finds it out. Then the answer
+    says so (`says`): GitHub is merging it at this moment, and it is on hold if
+    that comes to nothing. With all of it merged or closed before, nothing is put
+    on hold, and the answer says what became of each.
+  - The card stays while a PR of it is open, as a draft or under review again
+    too, and also when its space is closed (so does a later card of such a PR,
+    `PrRef::held`: the tower doesn't merge it any more). It comes back by itself once one is
+    ready for the user (`Hold::resting`, and `Hold::due` for what brought it).
+    Its PRs merged or closed elsewhere: it is over, says how, and that is said
+    once ("No longer on hold: …").
+  - `decisions.json` can't be read: every PR open then may be on hold, so they
+    are all the user's to merge, and say why (`Book::holds_lost`,
+    `Pr::held_unknown`). That stays so, over a restart too, until `prs.json` has
+    it: on a full disk that can be a while.
+- **So does what a session asks for a merge** ("merge #61, please"), or a
+  tower's raise about one, when the user puts that on hold: the PRs it means
+  are held as a merge card's own are (`Decision::merges_meant`,
+  `Hold::merges`).
+  - The one it names, when each word of the question is about the merge of just
+    that one ("Is PR #61 ready to be merged?"; `asks_just_that_merge`). Any
+    other word may mean another one ("… and the docs", "… first?"), and so may
+    an answer. Then, as with a question that names none, every open PR of its
+    session waits, and those it or an answer names, whosever they are; its
+    session has none, and it names none of its space: every open one of its
+    space, beside one from elsewhere that is named. A PR too many waits for a
+    press; one too few would be merged against the user's word. The one it names
+    is merged: nothing waits with it any more.
+  - It asks for a merge when it, its message or an answer says so ("merge",
+    "be merged"), and in other words ("go in", "land", "into dev", …) where a PR
+    is named. A PR that another question names waits with that one, alone; so
+    does one that the message names in one sentence with such other words ("#61
+    can land now"), or right before one that goes on about it ("#61 is green. It
+    can land now").
+  - Its row under "On hold", `tower hold`'s answer and the phone's `hold` say
+    which. They are looked up again at each look, so a PR that comes later is
+    held too, and while none is known, each one it may mean is.
+  - The merge card that it goes into takes the hold over, with the user's
+    words, when it is about nothing else (`Book::hold_for_card`). Any other
+    merge card comes as ever and asks them; its held PRs are theirs to press.
+  - Put on hold when it is over already (its session went on, or it is on its
+    merge card), the word counts for the merge: those PRs are the user's to press,
+    and the answer says so (`Decisions::merge_held`). It isn't back itself.
 - **Held**: still open, still listed, but out of the queue and every count
   (the state has it in `decisions_held`, not `decisions`; not in
   `decisions_count`, the orb's badge, the phone's `count`, a mission's
@@ -819,7 +954,7 @@ card, means the card is still the user's but not now. Holding it
     `covered` makes; `Hold::weighed` keeps each read once) and found to
     be what it waited for;
   - let go: `tower unhold`, "Back to waiting", `/unhold`, or a tower that
-    saw what it waited for done.
+    saw what it waited for done. (A merge then waits for the user's press.)
 - History: a `decision` entry with `status` `on hold` or `back`, for the
   record.
 
@@ -842,9 +977,10 @@ card, means the card is still the user's but not now. Holding it
 - `questions` is unchanged.
 
 `decisions.json`: `{"open": [Decision], "closed": [Decision], "settled_prs":
-{"owner/repo#n": "dismissed"|"stopped"}}`, each decision as stored (the
+{"owner/repo#n": "dismissed"|"stopped"}, "labels": true}`, each decision as stored (the
 shape below plus `told`, `tabs`, `left`, `answer`, `closed_ms`, and each
-option's `answers` or `text`).
+option's `answers` or `text`). `labels`: its answers send what their
+labels say; a file without it is an older tower's (`Decision::labelled`).
 
 ## A command gets a receipt: acts, and undo
 
@@ -917,7 +1053,10 @@ Act { "id": "r" + 12 hex digits, "kind": "start" | "launch",
     `hc rm`) after its agenda task is dropped, what waits for it in the
     queue is cancelled and its watch is forgotten (so nothing is told as
     stalled or failed), and each worktree the act made (`fresh`) is removed
-    when nothing in it would be lost and no other live session works in it.
+    when nothing in it would be lost and nobody works in it any more. Whoever
+    does is named, also one opened there by hand; its own session gets 8
+    seconds to end. When Herdr doesn't say who is in it, it stays. Files that
+    git ignores don't keep it, but `closing` names them (build output aside).
     A worktree that was there before is left there;
   - it is **refused**, naming the session and why, when a session was given
     more work than its first instruction (a prompt its hooks report, or an
@@ -930,7 +1069,8 @@ Act { "id": "r" + 12 hex digits, "kind": "start" | "launch",
     "worktrees_removed": [path], "kept_worktrees": [{"path","why"}],
     "space_closed": bool}`, and the act is `undone` with its `closing`
     ("Closed it. Nothing else changed.", or "Closed it. Kept its worktree:
-    … (1 uncommitted change (notes.txt)).").
+    … (1 uncommitted change (notes.txt)).", or "Closed it. Files that git
+    ignores went with it: web/local/.").
 - **The reply.** Both windows show the act with the reply to its request
   (`home::last_reply_with`): its line, what was assumed as chips (why, on
   hover), the tower's own words under it, and **Undo** (`tower undo <id>`).
@@ -1895,12 +2035,70 @@ worktree with the same `worktrees::add`).
 ## Merge all: the tower merges the chain
 
 A merge card's button names the PRs that can go cleanly ("Merge all 3").
-For one PR it asks, and "Confirm" merges it from the window, as before.
+For one PR it asks, and "Confirm" merges it from the window, as before: at
+the commit and into the branch its card showed (`prs::merge`), or not at all.
 For several, the one confirmation ("Confirm: merge all 3 in order") is
 for the whole chain, and the daemon merges it (`crate::merges`,
-`daemon::merges`; `{"cmd":"merge_chain","action":"start","card":…,"prs":[keys],"by":"mac"}`),
+`daemon::merges`; `{"cmd":"merge_chain","action":"start","card":…,"prs":[keys],"shown":{key:{"head","base"}},"by":"mac"}`),
 each chain on a thread of its own with a look every 15 s:
 
+- **Only what the card showed.** An open card changes in place: a PR joins
+  it, one gets a new commit, or goes into another branch. So the press names
+  the PRs to merge (`prs`) and what the card showed of each of its PRs
+  (`shown`: head commit and base), and GitHub is asked about each before
+  anything is merged (`merges::unseen`). A PR that isn't named is never
+  merged. One that is another by now stops the chain there: it and those
+  after it stay on the card, whose row says why, and the answer's `says`
+  names it, as it does one that came to the card since. Is it the first in
+  turn, nothing is merged. A press that doesn't say what its card showed (a
+  window from before it did) is refused whole, and so is one GitHub has no
+  answer to: that is said within a minute, and no chain starts later. A
+  window that hears nothing at all (the tower stopped just then) says that
+  it doesn't know what came of the press, not that nothing did.
+- **What comes after the press.** The merge is seen through, but not past
+  something nobody has looked at. A head commit the card didn't show is
+  weighed before it is merged, and before a fix is asked for on it
+  (`merges::weigh`): what merging it changes is compared with what the commit
+  on the card did.
+  - The same change, its base merged in: it goes along. The same means the
+    same lines at the same place, the same mode, and for a file that isn't
+    text the same content (`impact::same`); when that can't be told, it is
+    another change.
+  - What the chain itself merged into the PR's branch: it goes along. What
+    goes into main comes last on a card, so a PR stacked on it goes into its
+    branch first and gives it a new commit (`merges::grew` follows them by
+    their first parents; after a merge that rewrites the commits, `--rebase`,
+    the changes are compared).
+  - A guarded file the card didn't show (a migration, auth, secrets, …), or a
+    break of something that wasn't broken: back to the user with that reason,
+    the fix the chain asked for too. A file that moves counts where it was, too. In a commit nobody asked for, a guarded
+    file the card did show counts as well when it is changed again. What
+    another PR of the same stack showed counts as shown, but only just as that
+    one showed it; what goes into dev was not shown for a PR into main. A
+    stacked PR is compared with the commit the card showed of the one below it.
+  - Anything else: it goes along, unless a review is on. A commit nobody
+    asked for is back when its reviewer hasn't agreed to it. The chain's own
+    fix waits for its reviewer, an hour at most; it doesn't when the user had
+    confirmed the PR without the reviewer's word.
+  - GitHub can't say what it changes for fifteen minutes: back.
+
+  Another base after the press is back as well, except the one GitHub gives a
+  PR when the PR it was stacked on lands. A branch that lives on (dev, main, …)
+  leads nowhere else.
+- **Never into the branch of a PR of the same chain that is in.** A PR
+  stacked on it would stay behind there, also when somebody pushed to that
+  branch since. The chain waits for GitHub to move it on, five minutes, then
+  it is back: "part-1 is in dev already, and GitHub hasn't moved it there:
+  change its base to dev first". One somebody merged there after that isn't
+  called merged; the chain stops with what is missing. The same when the PR
+  below it was closed. Not for a branch that lives on (`prs::landed`: dev,
+  main, the repo's default, one ten PRs went into, or one with another PR of
+  its own open). A PR with nothing of its stack on the card goes where the
+  card says: that a branch was merged once says nothing about it, since
+  those that live on have all sorts of names.
+- **Its card stays.** While a chain still has to merge a PR, the card keeps
+  it, whatever it waits for (`Book::in_chain`): its reviewer reading the
+  repair doesn't take the card away and bring it again.
 - **In order, one at a time.** The next PR starts only once GitHub says
   the one before is merged.
 - **Waits are not failures.** Right after a merge GitHub works out again
@@ -1914,26 +2112,77 @@ each chain on a thread of its own with a look every 15 s:
   that only fell behind and has no session left is brought up to date on
   GitHub (`gh pr update-branch`). Its push is waited for (up to an hour),
   then GitHub and its checks, then it is merged at its new head. The rest
-  of the chain is never put back to the user for it.
+  of the chain is never put back to the user for it. A session that ended
+  isn't waited for: is it not there again within three minutes, in another
+  terminal, the PR is back. Did it never read the request, that is taken back
+  at once, and asked anew when it is there. One it was asked before your
+  press and hasn't read stands, and nothing more is sent, when it is for the
+  same repair and the same branch; else it is taken back, and the right one
+  is asked. The same when it pushed its fix,
+  and its reviewer wants changes to it. A request unread for an hour, as the
+  session is busy: the PR is back too, and the request waits on in its queue
+  (see "A PR that conflicts"). It is taken back when nobody needs it any
+  more: the chain is stopped, somebody merged or closed the PR, or somebody
+  else's push did what it asked for.
 - **Back to the user, once.** Only what can't be fixed: checks that still
   fail after its fix, conflicts still there after it, a draft, a rule of
   GitHub's that blocks it (a required review), a merge GitHub refuses three
   times, or a wait that ran out. The chain stops there; the PRs after it
   stay on the card, which says why ("Merging in order stopped: #1376 back
   to you: …"), and a line goes into the record (kind `merge`, status
-  `back`).
+  `back`). The order was yours, so the tower merges none of them past it by
+  itself, over a restart too, until you press again (`stopped_ms` and
+  `stopped_behind` in `prs.json`; the PR says "Yours to merge: it was to go in
+  after #1376, which came back to you").
 - Each merge is the repo's own method, pinned to the head commit looked
   at, never `--admin`; one that lands is reported as a merge from the Mac
   (`Prs::report_merged`): its chip moves, its session and the brain are told.
 - While it runs, each row of the card says where its PR stands ("GitHub is
   working out whether it merges cleanly", "its session is bringing its
   branch up to date with dev", "merged"), and the card's one button is
-  **Stop merging** (`"action":"stop"`: nothing more is merged). The state
+  **Stop merging** (`"action":"stop"`: nothing more is merged, nor anything
+  asked of a session; a look under way asks for it once more right before it
+  acts, and a merge once more after GitHub's last answer, right before `gh pr
+  merge` goes out). The PRs it still had to merge stay the user's
+  (`stopped_ms` in `prs.json`): the tower merges none of them by itself,
+  over a restart too, whatever is pushed or agreed meanwhile, until the user
+  presses to merge them again. The state
   carries every chain as `merges` (`{id, card, space, by, links: [{key,
   number, base, step: {step, why}, line}], over, stopped}`), the ones that
   ended for an hour.
 - A daemon restart ends a running chain (what merged stays merged); the
   card's button starts it again with what is left.
+
+## A file of the tower's that can't be read
+
+What the user said is kept in files: goals, closed and muted spaces
+(`spaces.json`), PRs with their stops (`prs.json`), reviews
+(`reviews.json`). No file is "nothing yet". One that is there and can't be
+read (closed to the tower, cut off, written by a later one) is **not
+known** (`src/kept.rs`), and that is never taken for empty:
+
+- It is never written over, and no new one is begun in its place.
+- What depends on it waits. Spaces: none moves, closes or opens a brain,
+  and a command that would change one says why it doesn't (spaces read
+  earlier in this run are shown as they were). PRs: none is taken in or
+  merged by the tower, the merge cards stay as they are, and no space
+  counts as finished. Reviews: none begins, moves or ends, and no new PR is
+  taken in, as it would have no reviewer. A PR found meanwhile is taken in
+  afterwards.
+- That is about a file the tower doesn't know. What it read once in this
+  run it knows better than the file (nobody else writes them): PRs and
+  reviews spoiled meanwhile are written anew from that, without a card.
+- It is tried every five seconds (`src/daemon/unread.rs`). After a minute
+  one card per file says which one, since when and why, and what waits. It
+  closes by itself once the file reads.
+- **Go on without it** on that card is the user's own choice, never
+  suggested: the file is put aside whole as `<name>.bad-<time>.json` beside
+  the folder, never deleted, and a new one begins. Without the reviews the
+  open PRs lose theirs and are the user's to merge; without the PRs those
+  of the last day are found again.
+
+A write that fails (a full disk) is tried again until it is kept, and
+nothing of a failed try stays on the disk.
 
 ## PR review: every PR gets a reviewer, and the two agree
 
@@ -2289,7 +2538,10 @@ functionality (`src/impact.rs`):
   was merged. Read is GitHub's own test merge, when it is of the PR's head
   into the base's newest commit; else the head compared with that commit,
   without the files that are the same in both and, when the two merge
-  without a conflict, without removed lines the base no longer has. The
+  without a conflict, without removed lines the base no longer has. Its
+  files are those in that diff and those in GitHub's own list for the same
+  commits, a file that moved by its old name too; a PR whose list isn't
+  whole counts as not read. The
   base's newest commit is asked once a minute: when it moved, the PR is
   read again (searched again only when what it changes differs), and the
   reasons its files gave before are replaced; its plan's stay, and so does
@@ -2383,6 +2635,92 @@ worked out from GitHub and git, never from what sessions say:
   a merge commit) kept in `releases-cache.json` in the state folder, so a
   restart starts warm. Measured on the user's tracked PRs (9 spaces, 3
   repos): about 12 s the first time, about 4 s after a restart.
+
+### A PR that conflicts
+
+A PR that conflicts with its base, or fell behind it where the repo wants
+branches up to date, is its session's to fix first (`crate::fixes`). It is on
+no merge card for as long as that session has it.
+
+- **By itself** the tower asks only the PR's own session, once for each
+  commit and twice at most, through its queue.
+- **The card comes** once GitHub says the PR merges cleanly, or when the
+  session says it can't, its second try didn't do it, or an hour went by
+  without a push since it read the message. It also comes when nobody has the
+  PR. Is its session gone, or Herdr doesn't answer for it, it is looked for
+  again for three minutes, as it may go on in another terminal, and asked if
+  it is there. The same when it ended before it read the message, which is
+  taken back at once, or with nothing pushed. A PR the tower knows no session
+  of has its card at once. The card says which, and has the button. Is
+  another session at that address by now, that one is never asked, neither by
+  itself nor at your press, nor by a "Merge all".
+- **Not handed to you yet**, a PR is its session's own work, conflict or not:
+  nobody is asked, and there is no card. Did that session end with it in
+  conflict, nobody has it: it is looked for for the same three minutes, and
+  then the card comes, with the same words. Is it there again before that, it
+  has the PR as before, and nothing is sent to it.
+- **A session that is busy** for an hour, or waits for you itself, and hasn't
+  read the message: the card comes and says "its session is busy and hasn't
+  read it yet". The message stays in its queue, and whichever comes first has
+  the PR: takes the session it up, the card goes by itself, and the hour for
+  its push counts from then. A message that was typed in and never arrived
+  counts as not read, and isn't sent a second time beside the first.
+- **One card, not two.** Has that session a card of its own with you, no
+  second one comes: that card says "Its PR #12 has a conflict, too." Dismiss
+  it or put it on hold, and the conflict has its own card. Answer it, and the
+  session goes on: its hour counts anew.
+- **"Resolve conflicts"** (`tower pr resolve <pr>`) asks the PR's own
+  session. Is that gone, or was it too busy to read the message (which is
+  taken back first; is it being typed in that moment, the card goes, and is
+  back soon if the message didn't arrive), another one of the space in the PR's repo has it
+  that is free: at its prompt, nothing running or waiting for it, no reviewer
+  and no planner. Else a new one is started.
+
+### A check that failed
+
+GitHub calls two different things a failed check: one that ran and found
+something, and one that never ran at all (no test minutes left, no free
+machine, cancelled, stopped because its time was up). The tower reads once
+for each commit which it was (`crate::failed`), by what the job did and not
+by GitHub's words: it had a machine, and one of its steps ended in failure.
+
+- **The card says it**: "CI / test never ran: it was cancelled". When
+  GitHub starts nothing until somebody pays, that is said in plain words,
+  once for all of them, and GitHub's own sentence stands behind it: "GitHub
+  didn't start these 12 checks: the test minutes are used up or a payment is
+  missing (CI / lint, CI / test, CI / types and 9 more). GitHub says: …". A
+  check that never ran is still no pass: merging takes the same extra step
+  as before. For another service's check GitHub doesn't show whether it ran;
+  the card says that. Run again on the same commit, a check is read again.
+- **"Have it repaired"** is there when a check really failed (`tower pr
+  resolve <pr>`), as the first answer and the suggested one; merging anyway
+  stands below it and is never suggested. The PR's session is told which
+  check, in which step, and the lines of its log that say what failed. It
+  goes through the session's queue. Is that session gone, another one of the space in the PR's repo has
+  it that is free: at its prompt, nothing running or waiting for it, no
+  reviewer and no planner. Else a new one is started. Meanwhile the PR is on
+  no merge card.
+- **Two tries**, once for each commit, so one press can send two messages:
+  the second when the repair is pushed and a check fails again, whatever the
+  switch below says. The card comes back once the checks
+  passed (not while they run again), or after the second try, or an hour
+  without a push, or when the session says it can't (`tower pr cant-fix`) or
+  ended, each with the reason on it. A session that isn't there, or is too
+  busy to read the message: as for a conflict (above).
+- **By itself** the tower asks only with `[prs] repair_failed_checks =
+  true` in config.toml, and only the PR's own session. Is that gone, nobody
+  else is asked and none is started: the card is there, says so, and has the
+  button. Off (the default, and as long as the file can't be read) nobody is
+  asked unless you press, and no card waits for anything. Switched off
+  while a repair of its own goes on, the card is there again within seconds
+  and a notice not read yet is taken back; one you pressed for goes on.
+- **Never asked**: about a check that never ran or that it can't read, a
+  draft, or a PR whose branch is `dev` or `main` itself (a release), where a
+  repair would be a push straight to it. If GitHub doesn't answer, the card
+  comes as it always did.
+- A "Merge all" chain asks for repairs itself, as before, once it is read
+  what the checks did. Did none of them ever run, nobody is asked: the PR
+  comes back to you with the reason.
 
 ### Merging without asking
 
@@ -3001,8 +3339,10 @@ which, whatever came between them and in whatever order they came back:
     the README, "When an account hits its usage limit");
   - you took it back: "You took it back." (**Take back** sends
     `{"cmd":"withdraw","at":…}`; the daemon stops the brain with `hc
-    interrupt` if that request is still the latest it was given and it is
-    working);
+    interrupt` if that request is still the latest it was given, its turn
+    isn't over, and the brain is working. While somebody else is at the
+    brain's terminal that waits, and is looked at again then: another
+    request, or a note, is never stopped for it);
   - the main brain isn't running: "No answer: the tower isn't running.";
   - half an hour passed: "No answer came."
 
