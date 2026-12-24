@@ -17,6 +17,8 @@ history; "note" is said to the user (`tower history` keeps it too).
 | A1 | Pressed too soon, the card changed, it is over, answered already, or the words mean nothing on it | Whoever pressed reads why; the card is as it was | `an_answer_says_how_long_its_card_was_in_view`, `the_queue_is_read_answered_and_dismissed` |
 | A2 | Typing fails before the first key | Whoever pressed reads why; the card is as it was | `an_answer_that_was_never_typed_leaves_the_card_as_it_was` |
 | A3 | As A2, and it was given again meanwhile (a phone that sends twice) | The card says so, told once | the same |
+| A5 | Its question isn't the last one any more: the session asks another by now, or it was answered there, settled, or its session is gone (looked at right before the keys) | Whoever pressed reads why, and never that it is answered; the words come back in a note. A tower's own: nothing for the user | `an_answer_never_goes_in_under_the_next_question`, `the_last_look_is_right_before_the_keys` |
+| A6 | What its session said last can't be read, so nobody can tell whether it still asks that | Whoever pressed reads why; the card is open with the words on it, told once | `an_answer_goes_in_at_once_while_its_question_stands_there` |
 | A4 | The Mac's window stops within the four seconds it holds an answer for Undo | Nothing was sent: the card is open, as it was. The words are gone with the window. Known, by reading | |
 
 ## B. In words, typed (at once, or when the turn it waited for ends)
@@ -43,6 +45,7 @@ history; "note" is said to the user (`tower history` keeps it too).
 | C3 | The user typed the same in the terminal, or what a reader says answers it too | Record only, on purpose: the session has an answer of theirs | questions.md |
 | C4 | An answer to the session's next question takes its place | The words come back in a note; a tower's own: that tower | `an_answer_that_loses_its_place_comes_back_in_words`, `a_towers_own_answer_that_loses_its_place_is_its_own_to_hear` |
 | C8 | Another answer to the same question, given in the same moment from another place, takes its place | The words come back in a note | `two_answers_that_wait_at_once_lose_neither` |
+| C9 | The turn it waited for ended with another question, or nobody can tell what it said | As A5 and A6; a tower's own goes back to the tower. While that isn't known yet, it waits on | `an_answer_that_waited_is_held_against_what_the_turn_said` |
 | C5 | The tower starts again | It waits on; when its session is gone, the words come back in a note | `a_restart_picks_the_cards_up_where_they_were` |
 | C6 | The tower stops as it takes the answer out to type it | It waits still, and is typed once after the start. Noted as going in by then, it is D | `an_answer_that_waited_is_in_the_file_until_it_is_noted_as_going_in` |
 | C7 | Not a key of it goes: a side question's panel is open there, or its session began to work just then, or its restart on an update did (which waits in its turn for an answer on its way: `answer_on_its_way`), or somebody else is at its terminal (a look above its screen, or typing). (One to a session at rest too, which waited for nothing before) | It waits for that and goes in once, or it is C1 to C5. What the user did while it was tried counts: they answered in the terminal, C3 or A1; they dismissed the question, A1; they gave another answer on the card, B4 with both, and neither is typed | `an_answer_to_a_free_session_waits_for_its_panel_to_close`, `an_answer_given_while_another_finds_a_panel_is_the_one`, `a_waiting_answer_that_finds_a_panel_is_moot_once_the_user_answered_there`, `an_answer_waits_for_a_restart_that_begins_just_then`, `an_answer_waits_for_whoever_is_at_its_sessions_terminal` |
@@ -182,6 +185,7 @@ Undo. The window stopped in that time has sent nothing: A4.
 | **Whether it is in** (`src/daemon/asks/landed.rs`) | | |
 | `type_in` | Typing fails, or Herdr says so | A2, B8, E1 |
 | `back_to_wait` | Not a key of it went | C7 |
+| `still_asked` (`last_look.rs`), `not_asked`, `not_sent` | Its question isn't the last one any more, or nobody can tell | A5, A6, C9 |
 | `look_first`, `look_for`, `not_there` | It is there, or not | B1 to B6 |
 | `type_own`, `may_be_there`, `own_card_back`, `nobodys` | A tower's own; and what a start can't tell | D1, D3 |
 | `look_late`, `came_late` | It is there late | B7 |

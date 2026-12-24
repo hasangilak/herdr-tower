@@ -225,9 +225,34 @@ tower knows no session in is not taken for the user. The tower's own
 taken back is undecided again, and the user's after the usual wait.
 
 A reply that waited says what it answers when it goes in: `About "Want me to
-open the PR, or wait?": Yes, open it.` The turn it waited for may have ended
-with another question by then. (An answer that is a command, `/compact`, goes
-in as it is; one that begins with a path, `/var/data`, is no command.)
+open the PR, or wait?": Yes, open it.` The turn it waited for was about
+something else. (An answer that is a command, `/compact`, goes in as it is;
+one that begins with a path, `/var/data`, is no command.)
+
+An answer goes in only under its own question. Right before the keys, in the
+step that sees whether the session is at rest, the tower looks whether that
+question is still the last one, open, and the same by its id and its words
+(`src/daemon/asks/last_look.rs`): on its cards, and in the session itself, as
+a turn's last message has a card only a few seconds after its end. That goes
+for an answer pressed now, for one that waited, and for the tower's own.
+
+- Another question stands there, or this one is over (answered in the
+  terminal, settled, its session gone): nothing is typed. Whoever sent it
+  reads why, never that it is answered. The user has their words back in a
+  note, to send again; one of the tower's own that waited goes back to the tower.
+  The same question asked again at the end of a longer message is another one.
+- What the session said last can't be read: nothing is typed, and its card is
+  open with the answer among its choices. What a turn's end said is kept over a
+  restart of the tower while its question is open or an answer waits
+  (`questions.json`, `ends`), so that is rare: a session without hooks whose
+  turn ended while the tower wasn't there, with something in front of its last
+  message. (A file from before that has no `ends`: the question counts as the
+  last one when the tower looked at its session after that turn's end, with the
+  question open, and no turn ended since.)
+- Its turn ended a moment ago, and what it said isn't known yet: the answer
+  waits, a few seconds mostly, and goes in by itself.
+- A turn that asked nothing since (background work that reported back) leaves
+  the question the last one: the answer goes in.
 
 Its answer is **one reply** typed into the session as the user would (no
 sender note): the chosen recommendation's text or the user's own words
