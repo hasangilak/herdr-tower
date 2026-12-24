@@ -159,9 +159,9 @@ fn an_unread_card_can_be_put_away(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_field_opened_on_a_long_card_is_in_view(cx: &mut TestAppContext) {
     for (look, full) in NEW {
-        for hold in [false, true] {
+        for (hold, resized) in [(false, false), (true, false), (false, true), (true, true)] {
             // (A card of its own: what is typed is kept for all tests of a run.)
-            let (id, what) = (format!("field{full}{hold}"), format!("{full} {hold}"));
+            let (id, what) = (format!("field{full}{hold}{resized}"), format!("{full} {hold} {resized}"));
             let mut w = open(cx, "fieldinview", look, full, vec![long(&id, 24, "design")], vec![]);
             wait(READ);
             w.draw();
@@ -189,7 +189,7 @@ fn a_field_opened_on_a_long_card_is_in_view(cx: &mut TestAppContext) {
             assert!(below(&mut w) >= 0.0, "{what}, four lines: {}", below(&mut w));
             // In a lower window it comes into view again.
             let had = w.cx.update(|window, _| window.viewport_size());
-            for size in [size(had.width, had.height - px(40.0)), had] {
+            for size in [size(had.width, had.height - px(40.0)), had].into_iter().filter(|_| resized) {
                 w.cx.simulate_resize(size);
                 for _ in 0..5 {
                     w.draw();
