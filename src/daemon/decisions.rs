@@ -437,8 +437,16 @@ impl Decisions {
     }
 
     /// Every PR that may be on hold is marked so by now.
-    pub fn holds_marked(&self) {
-        self.change(|b, _| b.holds_lost = false);
+    pub fn holds_marked(&self) -> bool {
+        lock(&self.book).holds_marked
+    }
+
+    /// They are marked, and that is `kept` in their file or not yet. Until it is, only this file knows that the holds
+    /// are lost, and a new start would take each PR for one that nobody held.
+    pub fn mark_holds(&self, kept: bool) {
+        if kept || !self.holds_marked() {
+            self.change(|b, _| (b.holds_lost, b.holds_marked) = (!kept, true));
+        }
     }
 
     /// The user pressed at `at_ms` to merge these PRs: their card is on hold no longer.
@@ -2701,8 +2709,13 @@ pub(super) mod tests {
                 d.raise(raise("Shop", "t1", "Ship the release?"));
                 let d = Decisions::at(shared(), path.clone());
                 assert!(d.holds_lost() && lock(&d.book).open.len() == 1);
-                d.holds_marked();
-                assert!(!Decisions::at(shared(), path).holds_lost());
+                // On the PRs, and not in their file yet: only this one knows it over a restart.
+                d.mark_holds(false);
+                assert!(d.holds_lost() && d.holds_marked());
+                let d = Decisions::at(shared(), path.clone());
+                assert!(d.holds_lost() && !d.holds_marked());
+                d.mark_holds(true);
+                assert!(!d.holds_lost() && !Decisions::at(shared(), path).holds_lost());
             }
         }
         let _ = std::fs::remove_dir_all(&dir);

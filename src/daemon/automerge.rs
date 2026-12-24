@@ -2111,6 +2111,52 @@ mod tests {
         }
     }
 
+    /// That any PR may be on hold is forgotten only once their own file has it. It can't be written, nor can the cards'
+    /// (a full disk), and the tower starts anew: still none is merged by itself. A press counts as ever until then.
+    #[test]
+    fn lost_holds_stay_lost_until_the_prs_file_has_them() {
+        for (cards_too, writes_again) in [(false, false), (true, false), (false, true), (true, true)] {
+            let gh = fake_gh(&format!("holds-lost-{cards_too}-{writes_again}"));
+            serve(&gh, 61, "dev", &["src/Cart.tsx"], "s1");
+            let k = "o/app#61".to_string();
+            let prs = found(&gh, 61, &ui(), true);
+            pass_all(&prs, &k);
+            let file = prs.path().to_path_buf();
+            let was = std::fs::read(&file).unwrap();
+            std::fs::write(gh.with_file_name("decisions.json"), "{\"open\": [{").unwrap();
+            // (No file is moved onto a folder, and none is written over one.)
+            std::fs::remove_file(&file).unwrap();
+            std::fs::create_dir(&file).unwrap();
+            let beside = gh.with_file_name(format!("decisions.json.{}.tmp", std::process::id()));
+            if cards_too {
+                std::fs::create_dir(&beside).unwrap();
+            }
+            let (cards, _, m) = with_cards(&gh, &prs);
+            let held = |prs: &Prs| prs.get(&k).unwrap().held_unknown;
+            assert!(cards.holds_lost() && held(&prs) && !prs.saved() && m.tick().is_empty());
+            if !writes_again {
+                prs.let_go(&k, crate::history::now_ms());
+                super::super::sync_merges_as(&cards, &prs, true);
+                assert!(!held(&prs) && cards.holds_lost(), "their press isn't taken back");
+            }
+            std::fs::remove_dir(&file).unwrap();
+            if cards_too {
+                std::fs::remove_dir(&beside).unwrap();
+            }
+            if writes_again {
+                prs.save_again();
+                super::super::sync_merges_as(&cards, &prs, true);
+                assert!(prs.saved() && !cards.holds_lost());
+            } else {
+                std::fs::write(&file, &was).unwrap();
+            }
+            let prs = Prs::at(file, gh.clone());
+            let (cards, _, m) = with_cards(&gh, &prs);
+            assert_eq!((held(&prs), cards.holds_lost(), m.tick()), (true, false, vec![]), "{cards_too} {writes_again}");
+            assert!(!calls(&gh).contains("pr merge"), "{}", calls(&gh));
+        }
+    }
+
     /// The cards can't be read at the start: every open PR may be on hold, so none is merged by itself, before that is on
     /// them and after. One found later isn't touched by it.
     #[test]

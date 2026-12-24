@@ -949,8 +949,10 @@ fn sync_merges_as(decisions: &decisions::Decisions, prs: &crate::prs::Prs, on: b
         return;
     }
     if decisions.holds_lost() {
-        prs.holds_unknown(crate::history::now_ms());
-        decisions.holds_marked();
+        if !decisions.holds_marked() {
+            prs.holds_unknown(crate::history::now_ms());
+        }
+        decisions.mark_holds(prs.saved());
     }
     // (Before what is asked there goes into the merge card its PR gets now.)
     for (keys, since) in decisions.held_among(&prs.list()) {

@@ -2346,6 +2346,11 @@ impl Prs {
         }
     }
 
+    /// All that is known of the PRs is in their file: the next start knows it too.
+    pub fn saved(&self) -> bool {
+        !self.unsaved.load(Ordering::SeqCst) && self.unread().is_none()
+    }
+
     fn save(&self, all: &BTreeMap<String, Pr>) {
         // (Only what was read is written over.)
         if self.unread().is_some() {

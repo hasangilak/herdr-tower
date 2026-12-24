@@ -2500,9 +2500,13 @@ pub struct Book {
     #[serde(skip)]
     pub review_held: Vec<(String, String)>,
     /// Its file couldn't be read, so which merges the user holds isn't known: every open PR's counts as
-    /// held until that is written on the PRs (`Prs::holds_unknown`).
+    /// held until that is on the PRs (`Prs::holds_unknown`) and in their file.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub holds_lost: bool,
+    /// With `holds_lost`: it is on the PRs, and their file may not have it yet. (Not again on one the user pressed for
+    /// since. After a new start it is.)
+    #[serde(skip)]
+    pub holds_marked: bool,
 }
 
 /// What became of the answer of a card that is open again (`Book::answer_back`).

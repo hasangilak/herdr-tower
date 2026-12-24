@@ -900,7 +900,8 @@ card, means the card is still the user's but not now. Holding it
     once ("No longer on hold: …").
   - `decisions.json` can't be read: every PR open then may be on hold, so they
     are all the user's to merge, and say why (`Book::holds_lost`,
-    `Pr::held_unknown`).
+    `Pr::held_unknown`). That stays so, over a restart too, until `prs.json` has
+    it: on a full disk that can be a while.
 - **So does what a session asks for a merge** ("merge #61, please"), or a
   tower's raise about one, when the user puts that on hold: the PRs it means
   are held as a merge card's own are (`Decision::merges_meant`,
