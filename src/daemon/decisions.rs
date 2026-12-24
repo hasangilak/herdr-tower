@@ -1555,10 +1555,9 @@ impl Decisions {
             }
             // (Not started: the card stays, with why.)
             Act::StartThere { terminal, label } => {
-                if let Err(e) = super::brains::start_here(&terminal) {
+                if let Err(e) = super::brains::start_here(&terminal, &|| drop(self.answered(id, &label))) {
                     return Err(Refused::Failed(format!("{e:#}")));
                 }
-                self.answered(id, &label);
                 Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label }))
             }
             // (Decided in the book first: a stop in between leaves a card that says nothing new.)

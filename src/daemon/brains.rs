@@ -778,7 +778,8 @@ pub fn planner_down(name: &str, why: Option<&str>, left: Option<&str>) {
 /// The user pressed "Start it there" on the card (`brains::START`): the brain
 /// or the planner whose shell stands in `terminal` is started at once, over
 /// what stands at the prompt. An error: it can't be, and nothing was pressed.
-pub fn start_here(terminal: &str) -> Result<()> {
+/// Else `close` puts that card away, and the others on it get a new one.
+pub fn start_here(terminal: &str, close: &dyn Fn()) -> Result<()> {
     let b = get().context("the tower isn't through its own start yet")?;
     brain::start::allow(&brain::start::Real { make: &|| anyhow::bail!("not made here") }, terminal)?;
     let known = lock(&b.inner).known.values().find(|k| k.address == terminal).map(|k| k.name.clone());
@@ -787,6 +788,7 @@ pub fn start_here(terminal: &str) -> Result<()> {
         None if super::plans::start_now(terminal) => {}
         None => anyhow::bail!("no tower and no planner is missing in {terminal} any more"),
     }
+    card_anew(&b.inner, close);
     super::missions::kick();
     Ok(())
 }
@@ -799,14 +801,20 @@ pub fn decide(at: u64, again: bool) {
     }
 }
 
-/// The brain called `name` is tried again at the next look, and the card is
-/// made anew for those that are left.
+/// The card about those that don't run is put away (`close`), and the next look
+/// makes a new one for the ones that are left. In this order: one that a look
+/// made before would be put away with it.
+fn card_anew(inner: &Mutex<Inner>, close: &dyn Fn()) {
+    close();
+    lock(inner).told = None;
+}
+
+/// The brain called `name` is tried again at the next look.
 fn at_once(inner: &mut Inner, name: &str) {
     inner.busy.remove(name);
     if let Some(l) = life(inner, name) {
         l.next_try_ms = 0;
     }
-    inner.told = None;
 }
 
 /// How the brain called `name` was started so far.
@@ -833,6 +841,23 @@ fn failed(inner: &mut Inner, name: &str, e: &anyhow::Error, now: u64) {
     let looks = f.0;
     if let Some(l) = life(inner, name).filter(|_| e.is::<Theirs>()) {
         (l.tries, l.next_try_ms) = (l.tries.saturating_sub(1), now + brains::look_again_ms(looks));
+    }
+}
+
+/// The brains and planners the card is about now, when there is something to
+/// say of them (none of them: the card goes). None: it stays as it is.
+fn to_tell(inner: &mut Inner, now: u64) -> Option<Vec<Down>> {
+    let down = down_now(inner, now);
+    // (One the user can start now, and couldn't before, is one more.)
+    let names: BTreeSet<String> = down.iter().map(|d| if d.left.is_some() { format!("{}, with a button", d.name) } else { d.name.clone() }).collect();
+    // (Told of until all of them run.)
+    let told = inner.told.take();
+    inner.told = Some(if names.is_empty() { BTreeSet::new() } else { told.iter().flatten().chain(&names).cloned().collect() });
+    match told {
+        // (The last run may have left one.)
+        None => Some(down),
+        Some(t) if names.is_empty() && !t.is_empty() => Some(vec![]),
+        Some(t) => (!names.is_subset(&t)).then_some(down),
     }
 }
 
@@ -1174,27 +1199,10 @@ impl Brains {
     /// The user is told of the brains that don't start: one card for all of
     /// them, told again only for one more, gone once they all run.
     fn tell_down(&self, now: u64) {
-        let (down, names, told) = {
-            let mut inner = lock(&self.inner);
-            let down = down_now(&mut inner, now);
-            // (One the user can start now, and couldn't before, is one more.)
-            let names: BTreeSet<String> = down.iter().map(|d| if d.left.is_some() { format!("{}, with a button", d.name) } else { d.name.clone() }).collect();
-            // (Told of until all of them run.)
-            let told = inner.told.take();
-            inner.told = Some(if names.is_empty() { BTreeSet::new() } else { told.iter().flatten().chain(&names).cloned().collect() });
-            (down, names, told)
-        };
+        let Some(down) = to_tell(&mut lock(&self.inner), now) else { return };
         let Some((_, decisions)) = KEEPS.get() else { return };
         // (What it asks is read only for a card that comes: it is a look at its screen.)
-        let card = |down: &[Down]| brains::down_card(&with_what(down, &brain::stuck_at));
-        let card = match &told {
-            // (The last run may have left one.)
-            None => card(&down),
-            Some(t) if names.is_empty() && !t.is_empty() => None,
-            Some(t) if !names.is_subset(t) => card(&down),
-            Some(_) => return,
-        };
-        decisions.offer_brains(card);
+        decisions.offer_brains(brains::down_card(&with_what(&down, &brain::stuck_at)));
     }
 
     /// Restarts each brain `brains::to_restart_for_shell` names, once: a
@@ -1433,12 +1441,32 @@ mod tests {
         assert!(matches!(pressed(2), crate::decisions::Act::Noted { .. }));
         // Words on it start nothing.
         assert!(matches!(crate::decisions::act(&card, &json!({ "other": "start it" }), true), Ok(crate::decisions::Act::Noted { .. })));
-        i.told = Some(["tower".to_string()].into());
         at_once(&mut i, &brain::name());
-        assert!(i.main.next_try_ms == 0 && i.busy.is_empty() && i.told.is_none());
+        assert!(i.main.next_try_ms == 0 && i.busy.is_empty());
         assert_eq!(down_now(&mut i, 6 + brains::STARTING_MS).len(), 1, "the planner's still");
         // Not there any more: said, and nothing begun.
-        assert!(start_here("t-nowhere").is_err());
+        assert!(start_here("t-nowhere", &|| panic!("the card stays")).is_err());
+    }
+
+    /// Three planners on one card. The user starts one of them: the others get a new card with their buttons, after
+    /// the old one is put away. Whoever runs, or is told of already, brings none.
+    #[test]
+    fn who_is_left_on_the_card_gets_a_new_one_when_one_of_them_is_started() {
+        let inner = Mutex::new(Inner::default());
+        let left = |t: &str| NotYet { why: format!("something may stand in {t}"), left: Some(t.into()) };
+        for n in 1..=3 {
+            lock(&inner).planners.insert(format!("tower-planner-p{n}"), left(&format!("t{n}")));
+        }
+        let told = || to_tell(&mut lock(&inner), 9).map(|d| d.iter().filter_map(|d| d.left.clone()).collect::<Vec<_>>());
+        assert_eq!(told().unwrap(), ["t1", "t2", "t3"]);
+        assert!(told().is_none(), "told of already");
+        // Started from the card. A look in between changes nothing: that card is put away.
+        for (n, rest) in [(1, vec!["t2", "t3"]), (2, vec!["t3"]), (3, vec![])] {
+            lock(&inner).planners.remove(&format!("tower-planner-p{n}"));
+            card_anew(&inner, &|| assert!(rest.is_empty() || told().is_none(), "p{n}: the new one comes after that"));
+            assert_eq!(told().unwrap(), rest, "p{n}");
+            assert!(told().is_none(), "p{n}: once");
+        }
     }
 
     /// Taken back as it is typed: the brain is stopped once it says that it is on it, and not before the keys are in.
