@@ -153,8 +153,8 @@ to be the same but for the countdown. Where only the first is known, the next
 prompt may stand there before its transcript has it: it is looked for a second
 longer, and then the prompt goes on by its lines alone, without what was said
 about the command. Else nothing is typed, the card shows what is asked now, and
-the answer is given again. Keys that had to
-wait for the terminal look at the prompt once more before they go in.
+the answer is given again. Keys that had to wait for the terminal look at the
+prompt once more before they go in.
 
 ## The question set
 
@@ -814,7 +814,10 @@ key:
    unanswered, and must show every answer given; then "Submit answers".
    Never blind: anything else stops it.
 5. Menus (permission, plan, Codex): the option's number, and Enter if the
-   number only moved the cursor; done when the prompt is gone.
+   number only moved the cursor; done when the prompt is gone. Claude Code's
+   permission prompt takes the number at once, so one that still shows is
+   waited for first: its screen may be slow. One whose start is out of sight
+   gets no Enter at all.
 
 What was answered in the dialog already stands: answers for tabs it shows
 answered are left out, and the keys start from the tab it is on. When every

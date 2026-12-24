@@ -3820,6 +3820,13 @@ impl Asks {
         questions::safe_auto(now, answers).map(|(a, _)| a)
     }
 
+    /// Marks the set `id` as being answered by `by`, unless the table says
+    /// no (answers going in already, answered, not the tower's): one lock for
+    /// the check and the mark. False: the tower doesn't track it.
+    fn start_answering(&self, id: &str, by: Answerer) -> Result<bool, Refused> {
+        Ok(self.transition(id, &Ev::Answer { by })?.is_some())
+    }
+
     /// The session's prompt is still `now`, last looked at when `looked` says. Its keys may have waited for the terminal
     /// since then, and the next prompt can show the same lines: the screen, which is read before each key, wouldn't tell.
     fn stands_still(&self, now: &QuestionSet, looked: &std::cell::Cell<std::time::Instant>) -> bool {
@@ -3827,14 +3834,17 @@ impl Asks {
             return true;
         }
         looked.set(std::time::Instant::now());
-        !matches!((self.looks)(&now.session), Shown::Dialog(n) if !questions::redrawn(now, &n))
+        !matches!((self.looks)(&now.session), Shown::Dialog(n) if !questions::redrawn(now, &n) || questions::command_lost(now, &n))
     }
 
-    /// Marks the set `id` as being answered by `by`, unless the table says
-    /// no (answers going in already, answered, not the tower's): one lock for
-    /// the check and the mark. False: the tower doesn't track it.
-    fn start_answering(&self, id: &str, by: Answerer) -> Result<bool, Refused> {
-        Ok(self.transition(id, &Ev::Answer { by })?.is_some())
+    /// The answer to `now` went in, and a prompt with its lines shows: the next one. Its command says so, or that of
+    /// `now` is the session's open call no more.
+    fn next_shows(&self, now: &QuestionSet) -> bool {
+        match (self.looks)(&now.session) {
+            Shown::Dialog(n) => !questions::redrawn(now, &n) || questions::command_lost(now, &n) || questions::command_lost(&n, now),
+            Shown::Nothing => true,
+            _ => false,
+        }
     }
 
     /// Answers a question set (by id, or a session's address: its dialog is
@@ -3977,7 +3987,7 @@ impl Asks {
             // in), nothing more goes in: not a key, not a word.
             let id = now.id.clone();
             let open = || (!tracked || self.get(&id).is_some()) && self.stands_still(&now, &looked);
-            let mut term = Guarded { term: questions::Hc { address: address.clone() }, open: &open };
+            let mut term = Guarded { term: questions::Hc { address: address.clone() }, open: &open, went_on: &|| self.next_shows(&now) };
             questions::drive(&mut term, &now, &answers, submit)
         });
         match result {
@@ -4092,6 +4102,7 @@ fn only_asked(set: &QuestionSet) -> String {
 struct Guarded<'a, T: questions::Term> {
     term: T,
     open: &'a dyn Fn() -> bool,
+    went_on: &'a dyn Fn() -> bool,
 }
 
 impl<T: questions::Term> Guarded<'_, T> {
@@ -4121,6 +4132,9 @@ impl<T: questions::Term> questions::Term for Guarded<'_, T> {
     fn free(&mut self) -> Result<()> {
         self.still()?;
         self.term.free()
+    }
+    fn went_on(&mut self) -> bool {
+        (self.went_on)()
     }
 }
 
@@ -10947,10 +10961,16 @@ pub(super) mod tests {
             is_the_new_one(&open(&a));
         }
         // It came while the keys waited for the terminal: not one goes in. (The screen is the same for both.)
-        struct Keys(String, Vec<String>);
+        struct Keys(String, Vec<String>, usize);
         impl questions::Term for Keys {
             fn read(&mut self) -> String {
-                if self.1.is_empty() { self.0.clone() } else { String::new() }
+                // (So many looks after the number it still shows, or the next one's lines, which are the same.)
+                if self.1.is_empty() || self.2 > 0 {
+                    self.2 -= usize::from(!self.1.is_empty());
+                    self.0.clone()
+                } else {
+                    String::new()
+                }
             }
             fn keys(&mut self, keys: &[&str]) -> Result<()> {
                 self.1.extend(keys.iter().map(|k| k.to_string()));
@@ -10962,7 +10982,8 @@ pub(super) mod tests {
         }
         let (one, two) = (of("node scripts/list.js", "", false), of("node scripts/seed.js --all", "", false));
         let screen = tall(40, &|i| if i == 1 { "node scripts/seed.js --all".into() } else { format!("echo \"line {i} of the list\"") }, "").replace(&format!("│ {WARNED}"), "This command requires approval");
-        for (shows, waited_ms, typed) in [(&two, 600, false), (&one, 600, true), (&two, 0, true)] {
+        let lost = |s: &QuestionSet| QuestionSet { command: String::new(), ..s.clone() };
+        for (shows, waited_ms, typed) in [(&two, 600, false), (&lost(&two), 600, false), (&one, 600, true), (&two, 0, true)] {
             let (mut a, ..) = recording(None);
             let (s, looks) = (shows.clone(), Arc::new(AtomicU64::new(0)));
             let l = looks.clone();
@@ -10972,11 +10993,37 @@ pub(super) mod tests {
             });
             let looked = std::cell::Cell::new(std::time::Instant::now() - std::time::Duration::from_millis(waited_ms));
             let open = || a.stands_still(&one, &looked);
-            let mut term = Guarded { term: Keys(screen.clone(), vec![]), open: &open };
+            let mut term = Guarded { term: Keys(screen.clone(), vec![], 0), open: &open, went_on: &|| false };
             let went = questions::drive(&mut term, &one, &ans0(), true);
             assert_eq!((went.is_ok(), term.term.1.len()), (typed, usize::from(typed)), "{waited_ms} ms: {went:?}");
             assert_eq!(looks.load(Ordering::SeqCst), u64::from(waited_ms > 0), "{waited_ms} ms");
         }
+        // The number answered it, and a prompt with the same lines shows after that: no Enter goes in. The answer did when
+        // that is another by its command, or its own is no open call any more.
+        // (Another program's is told by its cursor.)
+        for (what, is, shows, looks, keys, went) in [
+            ("the next one", &one, &two, 99, vec!["1"], true),
+            ("the next one, and which this was isn't known", &lost(&one), &two, 99, vec!["1"], true),
+            ("the next one, not in the transcript yet", &one, &lost(&two), 99, vec!["1"], true),
+            ("a slow screen", &one, &one, 5, vec!["1"], true),
+            ("it wasn't taken", &one, &one, 99, vec!["1"], false),
+            ("neither is known", &lost(&one), &lost(&two), 99, vec!["1"], false),
+            ("Codex's", &one, &one, 1, vec!["1", "enter"], true),
+            ("Codex's, the next one", &one, &two, 99, vec!["1"], true),
+        ] {
+            let (mut a, ..) = recording(None);
+            let s = shows.clone();
+            a.looks = Arc::new(move |_: &str| Shown::Dialog(Box::new(s.clone())));
+            let screen = if what.starts_with("Codex") { screen.replace('❯', "›") } else { screen.clone() };
+            let mut term = Guarded { term: Keys(screen, vec![], looks), open: &|| true, went_on: &|| a.next_shows(is) };
+            let r = questions::drive(&mut term, is, &ans0(), true);
+            assert_eq!((term.term.1, r.is_ok()), (keys.into_iter().map(String::from).collect(), went), "{what}: {r:?}");
+        }
+        let (mut a, ..) = recording(None);
+        a.looks = Arc::new(|_: &str| Shown::Nothing);
+        assert!(a.next_shows(&one), "its session asks nothing any more");
+        a.looks = Arc::new(|_: &str| Shown::Unread("half drawn".into()));
+        assert!(!a.next_shows(&one), "that says nothing");
         // Dismissed, one says nothing about the next one either.
         let (a, ..) = recording(None);
         a.upsert(one.clone());
@@ -11032,7 +11079,9 @@ pub(super) mod tests {
             assert!(typed(&a, &now.id));
             // Found after all: the same card, and no third command's.
             *shows.lock().unwrap() = vec![two.clone()];
-            assert_eq!((a.upsert(two.clone()).id, open(&a).command), (now.id.clone(), two.command.clone()));
+            for _ in 0..2 {
+                assert_eq!((a.upsert(two.clone()).id, open(&a).command), (now.id.clone(), two.command.clone()));
+            }
             assert!(![&now.id, &one.id].contains(&&a.upsert(tall_prompt("node scripts/sort.js", "", warns)).id));
             // The tower's own yes to the first one.
             let (a, ..) = at(vec![lost(&two)], false);
@@ -11642,12 +11691,12 @@ pub(super) mod tests {
         }
         let set = perm(PERM);
         let closed = || false;
-        let mut term = Guarded { term: Fake { screen: fixture("claude-permission.txt"), keys: vec![] }, open: &closed };
+        let mut term = Guarded { term: Fake { screen: fixture("claude-permission.txt"), keys: vec![] }, open: &closed, went_on: &|| false };
         let stop = questions::drive(&mut term, &set, &ans0(), true).unwrap_err();
         assert!(stop.message.contains("answered in its terminal"), "{stop}");
         assert!(term.term.keys.is_empty(), "not a key");
         let open = || true;
-        let mut term = Guarded { term: Fake { screen: fixture("claude-permission.txt"), keys: vec![] }, open: &open };
+        let mut term = Guarded { term: Fake { screen: fixture("claude-permission.txt"), keys: vec![] }, open: &open, went_on: &|| false };
         questions::drive(&mut term, &set, &ans0(), true).unwrap();
         assert_eq!(term.term.keys, ["1"], "while it is open, its answer goes in");
         // Its terminal isn't free yet: the answer says so, and not a key goes in.
@@ -11666,7 +11715,7 @@ pub(super) mod tests {
                 bail!("not free")
             }
         }
-        let stop = questions::drive(&mut Guarded { term: Busy, open: &open }, &set, &ans0(), true).unwrap_err();
+        let stop = questions::drive(&mut Guarded { term: Busy, open: &open, went_on: &|| false }, &set, &ans0(), true).unwrap_err();
         assert_eq!(stop.message, "not free; nothing pressed");
 
         // The next permission prompt (another command) is no redraw of this one: what was

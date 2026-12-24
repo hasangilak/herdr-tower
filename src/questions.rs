@@ -1301,6 +1301,10 @@ pub trait Term {
     fn free(&mut self) -> Result<()> {
         Ok(())
     }
+    /// A key went in, and a prompt with the same lines shows: that is the next one already, by what else is known.
+    fn went_on(&mut self) -> bool {
+        false
+    }
 }
 
 /// The real terminal, through `hc`.
@@ -1553,7 +1557,8 @@ pub fn drive(term: &mut dyn Term, set: &QuestionSet, answers: &[Answer], submit:
     // screen says so, not the set's kind: "Do you want to …?" is one kind for both.)
     let shown = term.read();
     let first = parse_screen(&shown);
-    if first.is_some() && crate::hc::takes_f12(&shown) {
+    let claudes = first.is_some() && crate::hc::takes_f12(&shown);
+    if claudes {
         term.free().map_err(|e| Stopped { step: "the prompt".into(), message: format!("{e:#}; nothing pressed") })?;
     }
     if set.kind != "claude-ask" {
@@ -1577,14 +1582,27 @@ pub fn drive(term: &mut dyn Term, set: &QuestionSet, answers: &[Answer], submit:
         let same = |x: &Screen| x.question == set.tabs[0].question && (steady(&x.detail) == detail || moved_up(&set.detail, &x.detail));
         term.keys(&[&n]).map_err(|e| Stopped { step: step.clone(), message: e.to_string() })?;
         term.settle();
-        // Some menus act on the number at once; others move the cursor and wait for Enter.
-        match parse_screen(&term.read()).filter(same) {
-            Some(x) if x.cursor() == n.parse().ok() => {
-                term.keys(&["enter"]).map_err(|e| Stopped { step: step.clone(), message: e.to_string() })?;
+        // Some menus act on the number at once; others move the cursor and wait for Enter. Claude Code's own prompt is one
+        // of the first: when it still shows, its screen is slow, or it is the next one. So it is waited for, and where the
+        // start is out of sight no Enter goes in at all.
+        let own = claudes && first.as_ref().is_some_and(|x| x.kind == "permission");
+        let mut waits = if own { 8 } else { 0 };
+        let there = loop {
+            match parse_screen(&term.read()).filter(same) {
+                None => return Ok(()),
+                Some(_) if set.cut && term.went_on() => return Ok(()),
+                Some(x) if waits == 0 => break x,
+                Some(_) => waits -= 1,
             }
-            Some(_) => return Err(Stopped { step, message: format!("the cursor isn't on option {n}; nothing confirmed") }),
-            None => return Ok(()),
+            term.settle();
+        };
+        if own && set.cut {
+            return Err(Stopped { step, message: format!("a prompt with the same lines is still there after {n}; nothing more pressed") });
         }
+        if there.cursor() != n.parse().ok() {
+            return Err(Stopped { step, message: format!("the cursor isn't on option {n}; nothing confirmed") });
+        }
+        term.keys(&["enter"]).map_err(|e| Stopped { step: step.clone(), message: e.to_string() })?;
         for _ in 0..8 {
             term.settle();
             let text = term.read();
@@ -8232,6 +8250,43 @@ pub(crate) mod countdown {
         }
     }
 
+    /// Claude Code's prompt takes the number at once. On a slow screen it shows a while longer, and gets no Enter for
+    /// that. Only one that stays does.
+    #[test]
+    fn a_slow_screen_is_no_prompt_that_waits_for_enter() {
+        struct Slow(String, usize, Vec<String>);
+        impl Term for Slow {
+            fn read(&mut self) -> String {
+                let gone = !self.2.is_empty() && self.1 == 0 || self.2.last().is_some_and(|k| k == "enter");
+                self.1 -= usize::from(!self.2.is_empty() && self.1 > 0);
+                if gone { "⏺ Bash(Look at the results)\n  ⎿  Running…\n".into() } else { self.0.clone() }
+            }
+            fn keys(&mut self, keys: &[&str]) -> Result<()> {
+                self.2.extend(keys.iter().map(|k| k.to_string()));
+                Ok(())
+            }
+            fn paste(&mut self, _: &str) -> Result<()> {
+                bail!("nothing to paste")
+            }
+        }
+        // (One of Codex's, put as Claude Code puts its own: its cursor tells them. Nobody tried that one there.)
+        for (cursor, looks, keys) in [("❯", 0, 1), ("❯", 8, 1), ("❯", 99, 2), ("›", 0, 1), ("›", 1, 2)] {
+            let screen = drawn("").replace('❯', cursor);
+            let set = read(&screen);
+            assert!(!set.cut && set.kind == "claude-permission");
+            let mut t = Slow(screen, looks, vec![]);
+            drive(&mut t, &set, &[Answer { tab: 0, choice: json!(0), attachments: vec![] }], true).unwrap();
+            assert_eq!(t.2, ["1", "enter"][..keys], "{cursor}, {looks} looks");
+        }
+        // A menu of Claude Code's that isn't its permission prompt may wait for Enter: it gets that at once, also cut off.
+        let screen = "Something new here\n\nPick what it should be\n❯ 1. The first\n  2. The second\n\nEnter to confirm · Esc to cancel\n";
+        let set = read(screen);
+        assert!(set.cut && set.kind == "claude-permission" && parse_screen(screen).unwrap().kind == "menu", "{set:?}");
+        let mut t = Slow(screen.into(), 1, vec![]);
+        drive(&mut t, &set, &[Answer { tab: 0, choice: json!(0), attachments: vec![] }], true).unwrap();
+        assert_eq!(t.2, ["1", "enter"]);
+    }
+
     #[test]
     fn an_answer_goes_into_a_tall_prompt_too() {
         /// The key before the answer ends its countdown (`by_first`), else the number does; `then`: what shows after the first.
@@ -8269,8 +8324,16 @@ pub(crate) mod countdown {
             let set = read(&tall(n, &step, lines));
             for (by_first, enter) in [(true, false), (true, true), (false, false), (false, true)] {
                 let mut t = term(tall(n, &step, ""), by_first, enter);
-                drive(&mut t, &set, &yes, true).unwrap_or_else(|e| panic!("{e}: {n} lines, {by_first} {enter} {lines}"));
-                assert_eq!(t.keys, if enter { vec!["1", "enter"] } else { vec!["1"] }, "{n} lines, {by_first} {lines}");
+                let went = drive(&mut t, &set, &yes, true);
+                // (One of Claude Code's that waits for Enter, its start out of sight: none goes in. Codex's gets it.)
+                assert_eq!(went.is_ok(), !enter || !set.cut, "{went:?}: {n} lines, {by_first} {enter} {lines}");
+                assert_eq!(t.keys, if enter && !set.cut { vec!["1", "enter"] } else { vec!["1"] }, "{n} lines, {by_first} {lines}");
+                let mut t = term(tall(n, &step, "").replace('❯', "›"), by_first, enter);
+                t.counts = t.counts.replace('❯', "›");
+                // (No key goes before its number.)
+                t.by_first = false;
+                drive(&mut t, &set, &yes, true).unwrap_or_else(|e| panic!("{e}: {n} lines, {enter} {lines}"));
+                assert_eq!(t.keys, if enter { vec!["1", "enter"] } else { vec!["1"] }, "{n} lines, {lines}");
             }
             // Another prompt by then gets nothing; nor does this one, when the card's was another before the key already.
             let last = |i: usize| if i == n { "rm -rf build".to_string() } else { step(i) };
