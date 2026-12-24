@@ -191,6 +191,8 @@ struct Back {
     next_ms: u64,
     busy: bool,
     since_ms: u64,
+    /// Since when its shell isn't at its prompt (`brain::start::NotYet`).
+    waits_ms: Option<u64>,
 }
 
 impl Back {
@@ -687,7 +689,17 @@ impl Plans {
             let mut back = lock(&me.back);
             let b = back.entry(id.clone()).or_default();
             b.busy = false;
+            let waits = b.waits_ms.take();
             match r {
+                // Nothing was typed: no try, and again soon.
+                Err(e) if e.is::<brain::start::NotYet>() => {
+                    let since = *b.waits_ms.insert(waits.unwrap_or_else(now));
+                    b.next_ms = now() + crate::brains::AGAIN_MS;
+                    eprintln!("[plans] {id}: the planner isn't started yet: {e:#}");
+                    if now().saturating_sub(since) >= crate::brains::STARTING_MS {
+                        super::brains::planner_down(&plans::planner_name(&id), Some(&format!("nothing is typed there for minutes now: {e:#}")));
+                    }
+                }
                 Ok(own) => {
                     b.since_ms = now();
                     drop(back);
@@ -1605,6 +1617,9 @@ mod tests {
                 back: Arc::new(move |p, t| {
                     lock(&f.back).push(format!("{} in {t}", p.id));
                     if let Some(why) = lock(&f.fails).clone() {
+                        if why.contains("is busy") {
+                            return Err(brain::start::NotYet(why).into());
+                        }
                         bail!("{why}");
                     }
                     lock(&f.stands).insert(t.to_string(), "idle".into());
@@ -1788,6 +1803,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// After a restart of the Mac every kept shell runs its profile at once: that is no start that failed.
+    #[test]
+    fn a_planner_whose_shell_is_busy_is_looked_at_again_and_nothing_counts() {
+        let (plans, fake, _, dir) = live_plans("busy-shell", &["Shop"]);
+        plans.change(|b| b.started("p1", "tw-pl", 6)).unwrap();
+        *lock(&fake.queued) = vec!["tw-pl".into()];
+        lock(&fake.stands).insert("tw-pl".into(), "shell".into());
+        *lock(&fake.fails) = Some("the shell in tw-pl is busy".into());
+        let mut since: Option<u64> = None;
+        for n in 1..=5 {
+            let before = now();
+            plans.look_at("p1", "tw-pl");
+            let mut back = lock(&plans.back);
+            let b = back.get_mut("p1").unwrap();
+            assert_eq!((lock(&fake.back).len(), b.failed), (n, 0));
+            assert!(b.next_ms >= before + crate::brains::AGAIN_MS && b.next_ms <= now() + crate::brains::AGAIN_MS);
+            assert!(b.waits_ms.is_some() && since.is_none_or(|s| b.waits_ms == Some(s)), "since the first look");
+            // (That was a minute ago.)
+            since = Some(before - 60_000);
+            b.waits_ms = since;
+            b.next_ms = 0;
+        }
+        // At its prompt: started, and nothing is left of it.
+        *lock(&fake.fails) = None;
+        plans.look_at("p1", "tw-pl");
+        assert!(lock(&plans.back)["p1"].waits_ms.is_none() && lock(&plans.back)["p1"].failed == 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The terminal of a planner that comes up: what each look finds (the last one stays), and the keys pressed there.
     struct Comes {
         looks: std::cell::RefCell<Vec<(Value, String)>>,
@@ -1851,6 +1895,19 @@ mod tests {
         let gone = "No conversation found with ses\nsion ID: c-1\n➜  p1";
         assert_eq!(tries(&[(shell(), gone), (starting(), gone), (brain("idle"), "")], Some("c-1")).1, [own.clone(), None], "in the same terminal, with its first task");
         assert_eq!(tries(&[(shell(), "No conversation found with session ID: c-2")], Some("c-1")).1, [own.clone()], "another's");
+        // It says so and ends before anybody saw it run: the start itself comes to nothing.
+        let quick = |screen: &str, e: fn() -> anyhow::Error| {
+            let (h, starts) = (Comes::new(&[(shell(), screen), (brain("idle"), "")]), std::cell::RefCell::new(vec![]));
+            let start = |id: Option<&str>| {
+                starts.borrow_mut().push(id.map(String::from));
+                if id.is_some() { Err(e()) } else { Ok(h.sleep(1)) }
+            };
+            let r = back_with(&start, &h, "t1", Some("c-1"));
+            (r.is_ok_and(|own| !own), starts.into_inner().len())
+        };
+        assert_eq!(quick(gone, || anyhow::anyhow!("it ended as soon as it was started")), (true, 2));
+        assert_eq!(quick("Killed: 9", || anyhow::anyhow!("it ended as soon as it was started")), (false, 1));
+        assert_eq!(quick(gone, || brain::start::NotYet("the shell is busy".into()).into()), (false, 1), "nothing was typed: what stands there is from before");
         let (r, starts) = tries(&[(shell(), "Killed: 9")], Some("c-1"));
         assert!(r.is_err() && starts == [own], "for another reason: it is tried again with its conversation");
         assert_eq!(tries(&[(brain("idle"), "")], None), (Ok(false), vec![None]));
@@ -3736,8 +3793,12 @@ fn planner_line(dir: &str, argv: &[String]) -> String {
 /// has its conversation still. Whether it goes on in its own.
 fn back_with(start: &dyn Fn(Option<&str>) -> Result<()>, h: &dyn Sees, address: &str, conversation: Option<&str>) -> Result<bool> {
     if let Some(id) = conversation {
-        start(Some(id))?;
-        if comes(h, address, Some(id))? {
+        let up = match start(Some(id)) {
+            // (It says so and ends in less than a second: over before anybody saw it run.)
+            Err(e) if !e.is::<brain::start::NotYet>() && no_conversation(&h.screen(address), id) => false,
+            r => r.and_then(|()| comes(h, address, Some(id)))?,
+        };
+        if up {
             return Ok(true);
         }
         eprintln!("[plans] {address}: Claude Code has no conversation {id}: a new one");

@@ -6,7 +6,7 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use crate::config::{self, Config};
 use crate::hc;
@@ -331,12 +331,17 @@ pub fn ask_as(to: &Target, text: &str, radar: &str, source: &str) -> Result<()> 
     Ok(())
 }
 
+/// Beside what was being typed as the daemon stopped.
+pub const MAY_BE_IN: &str = " (The tower's daemon stopped as this was handed over: if you have it already, leave it.)";
+
 /// Hands the main brain what the user said at `at`, when it wasn't there: it
 /// is in the history since then. `hc::NotFree`: somebody is at its terminal.
-pub fn ask_late(text: &str, radar: &str, source: &str, at: u64) -> Result<()> {
+/// `may_be_in`: it was being typed as the daemon stopped. `going`: `kept_soon`.
+pub fn ask_late(text: &str, radar: &str, source: &str, at: u64, may_be_in: bool, going: &dyn Fn() -> bool) -> Result<()> {
     let to = Target::main();
-    let late = format!("(Said {}, when no tower ran: handed on now.) {radar}", crate::failover::when(at, crate::history::now_ms()));
-    note_soon(&to, &request(text, late.trim_end(), source), false)?;
+    let again = if may_be_in { MAY_BE_IN } else { "" };
+    let late = format!("(Said {}, when no tower ran: handed on now.){again} {radar}", crate::failover::when(at, crate::history::now_ms()));
+    kept_soon(&to, &request(text, late.trim_end(), source), false, going)?;
     asked(&to, text, at);
     Ok(())
 }
@@ -589,12 +594,40 @@ pub fn note_as(text: &str, record: bool) -> Result<()> {
 
 /// `note_as`, for the brain `to` (the main one, or a space's own).
 pub fn note_to(to: &Target, text: &str, record: bool) -> Result<()> {
-    note_by(to, text, record, &Herdrs(hc::HISTORY_ENDS))
+    note_by(to, text, record, &Herdrs(hc::HISTORY_ENDS, &|| true))
 }
 
 /// `note_to`, for a caller that has notes for others too (`hc::NotFree`: again at its next round).
 pub fn note_soon(to: &Target, text: &str, record: bool) -> Result<()> {
-    note_by(to, text, record, &Herdrs(hc::SOON))
+    note_by(to, text, record, &Herdrs(hc::SOON, &|| true))
+}
+
+/// `note_soon`, for what was kept: `going` is asked right before its first
+/// key goes in, and writes that down. Its no is `TakenBack`: nothing is typed.
+pub fn kept_soon(to: &Target, text: &str, record: bool, going: &dyn Fn() -> bool) -> Result<()> {
+    note_by(to, text, record, &Herdrs(hc::SOON, going))
+}
+
+/// The user took back what was about to be typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TakenBack;
+
+impl std::fmt::Display for TakenBack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the user took it back")
+    }
+}
+
+impl std::error::Error for TakenBack {}
+
+/// hc was given something to type, and didn't say whether it did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MayBeIn;
+
+impl std::fmt::Display for MayBeIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("it may be typed or not")
+    }
 }
 
 /// What a note needs of Herdr.
@@ -607,10 +640,11 @@ trait Hands {
     fn send(&self, terminal: &str, text: &str, status: Option<&str>) -> Result<()>;
 }
 
-/// Herdr's own, and how long a note waits for whoever is at the terminal.
-struct Herdrs(Duration);
+/// Herdr's own, how long a note waits for whoever is at the terminal, and
+/// what is asked right before it is typed (`kept_soon`).
+struct Herdrs<'a>(Duration, &'a dyn Fn() -> bool);
 
-impl Hands for Herdrs {
+impl Hands for Herdrs<'_> {
     fn typing(&self, terminal: &str) -> Result<Box<dyn std::any::Any>> {
         Ok(Box::new(hc::typing_within(terminal, self.0)?))
     }
@@ -622,7 +656,10 @@ impl Hands for Herdrs {
     fn send(&self, terminal: &str, text: &str, status: Option<&str>) -> Result<()> {
         let text = hc::clean(text);
         let held: Vec<&str> = status.map_or(vec![], |s| vec!["--if", s]);
-        let out = hc::run(&[&["send", "--json"][..], &held, &["--", terminal, &text]].concat())?;
+        if !(self.1)() {
+            return Err(TakenBack.into());
+        }
+        let out = hc::run(&[&["send", "--json"][..], &held, &["--", terminal, &text]].concat()).context(MayBeIn)?;
         if out.code != 0 {
             bail!("{}", if out.stderr.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() });
         }
@@ -654,9 +691,13 @@ impl std::error::Error for Away {}
 const TRIES: u32 = 3;
 
 /// Types `text` for the brain in `terminal`, if its agent runs there. How it
-/// stood then. Looked at once nobody else is at that terminal (that can take
-/// a while), and hc looks once more as it types: it refuses when the status
-/// changed meanwhile (its program ended, and a shell stands there).
+/// stood then. Looked at once nobody else is at that terminal (that can take a
+/// while). While hc waits for somebody's half line there, it looks once more
+/// as it types, and refuses when the status changed; but it can be held only
+/// to `idle` and `working`. A brain at rest says `done`: one that ends in just
+/// that wait is typed to all the same. Where the tower started it that ends
+/// its terminal, and hc refuses; under one that was started by hand in a shell
+/// the text reaches that shell.
 fn hand_over(terminal: &str, text: &str, h: &dyn Hands) -> Result<Option<String>> {
     // (Where no brain is, nobody is waited for.)
     if !h.get(terminal).is_some_and(|t| up(&t)) {
@@ -1095,6 +1136,13 @@ mod tests {
             "─".repeat(60)
         );
         assert_eq!((trust_keys(&imports, true), trust_keys(&imports, false)), (None, None));
+    }
+
+    #[test]
+    fn what_the_user_took_back_is_not_typed() {
+        let h = super::Herdrs(std::time::Duration::ZERO, &|| false);
+        // (Before hc is asked for anything.)
+        assert!(super::Hands::send(&h, "t0", "merge it", None).is_err_and(|e| e.is::<super::TakenBack>()));
     }
 
     /// Only the dialog at the bottom of the screen is read. After a move to

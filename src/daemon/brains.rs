@@ -17,6 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
+use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -59,6 +60,8 @@ struct Inner {
     failed: BTreeMap<String, (u32, String)>,
     /// Since when a brain has been on its way up.
     starting: BTreeMap<String, u64>,
+    /// Since when the shell in a brain's terminal is busy in itself, or is typed in, and which (`NotYet`).
+    busy: BTreeMap<String, (u64, String)>,
     /// The planners that don't start, and why (the plans say so: `planner_down`).
     planners: BTreeMap<String, String>,
     /// Since when a shell of a space's own brain has stood where none is due (`brains::leftovers`).
@@ -297,6 +300,20 @@ pub fn note(space: Option<&str>, text: &str, record: bool) -> Result<()> {
     or_keep(keeper(), space, "", text, record, || to_its_brain(space, |_| false, |to| brain::note_to(to, text, record)))
 }
 
+/// `note`, for one that holds the user's own words (their answer to a card,
+/// say). Where no brain is there it is kept however long, and says when they
+/// said it; `waits` is what they hear when none comes for minutes.
+pub(super) fn note_theirs(space: Option<&str>, text: &str, record: bool, waits: &str) -> Result<()> {
+    or_keep_as(keeper(), space, "", text, record, Some(waits), || to_its_brain(space, |_| false, |to| brain::note_to(to, text, record)))
+}
+
+/// Hands `text` to the brain called `name` if it is there now: it isn't kept
+/// for it, the caller has somebody else for it.
+pub(super) fn note_now(name: &str, text: &str) -> Result<()> {
+    let to = named(name).ok_or(Away::Absent)?;
+    brain::note_to(&to, text, false)
+}
+
 /// `note`, for the one brain `to`.
 pub(super) fn note_or_keep(to: &Target, text: &str) -> Result<()> {
     or_keep(keeper(), to.space.as_deref(), &to.name, text, false, || brain::note_to(to, text, false))
@@ -306,6 +323,12 @@ pub(super) fn note_or_keep(to: &Target, text: &str) -> Result<()> {
 /// isn't there, or when older ones wait for that brain: they go first.
 /// `to`: the one brain it is for (empty: its space's, else the main one).
 fn or_keep(keeper: Option<&Watches>, space: Option<&str>, to: &str, text: &str, record: bool, hand: impl FnOnce() -> Result<()>) -> Result<()> {
+    or_keep_as(keeper, space, to, text, record, None, hand)
+}
+
+/// `or_keep`. `theirs`: the user's own words are in it, and this is what they
+/// hear when it waits for long (`Pending::theirs`).
+fn or_keep_as(keeper: Option<&Watches>, space: Option<&str>, to: &str, text: &str, record: bool, theirs: Option<&str>, hand: impl FnOnce() -> Result<()>) -> Result<()> {
     let keep = |w: &Watches| {
         w.keep_for_brain(Pending {
             space: space.map(String::from),
@@ -314,6 +337,8 @@ fn or_keep(keeper: Option<&Watches>, space: Option<&str>, to: &str, text: &str, 
             at_ms: crate::history::now_ms(),
             to: to.into(),
             record,
+            theirs: theirs.is_some(),
+            speech: theirs.unwrap_or_default().into(),
             ..Default::default()
         })
     };
@@ -347,8 +372,8 @@ pub(super) trait Hands {
     /// The brain that what is for `to`, or for `space`, goes to now.
     fn whose(&self, to: &str, space: Option<&str>) -> String;
     fn note(&self, space: Option<&str>, text: &str, record: bool) -> Result<()>;
-    /// What was kept, as it is.
-    fn kept(&self, p: &Pending) -> Result<()>;
+    /// What was kept, as it is. `going` is asked right before its first key.
+    fn kept(&self, p: &Pending, going: &dyn Fn() -> bool) -> Result<()>;
 }
 
 pub(super) struct Handing<'a> {
@@ -365,18 +390,19 @@ impl Hands for Handing<'_> {
         note_soon(space, text, record)
     }
 
-    fn kept(&self, p: &Pending) -> Result<()> {
+    fn kept(&self, p: &Pending, going: &dyn Fn() -> bool) -> Result<()> {
         if p.kind == book::ASKED {
             // As it is asked now: with what the radar and the plans have for the main brain.
             let waits = super::plans::waiting(None);
-            brain::ask_late(&p.msg, &with_findings(with_mcp(super::stt::radar(self.shared), &p.msg), &waits), &p.source, p.at_ms)?;
+            brain::ask_late(&p.msg, &with_findings(with_mcp(super::stt::radar(self.shared), &p.msg), &waits), &p.source, p.at_ms, p.going_ms.is_some(), going)?;
             waits.iter().for_each(|(_, w)| super::plans::told(w));
             self.mouth.asked(&p.msg, p.phone.clone(), p.aloud);
             return Ok(());
         }
+        let words = p.words(crate::history::now_ms());
         match p.to.as_str() {
-            "" => note_soon(p.space.as_deref(), &p.msg, p.record),
-            name => brain::note_soon(&named(name).ok_or(Away::Absent)?, &p.msg, p.record),
+            "" => to_its_brain(p.space.as_deref(), |e| e.is::<hc::NotFree>() || e.is::<brain::TakenBack>() || e.is::<brain::MayBeIn>(), |to| brain::kept_soon(to, &words, p.record, going)),
+            name => brain::kept_soon(&named(name).ok_or(Away::Absent)?, &words, p.record, going),
         }
     }
 }
@@ -392,8 +418,12 @@ impl Hands for &dyn Fn(Option<&str>, &str, bool) -> Result<()> {
         self(space, text, record)
     }
 
-    fn kept(&self, p: &Pending) -> Result<()> {
-        self(p.space.as_deref(), &p.msg, p.record)
+    fn kept(&self, p: &Pending, going: &dyn Fn() -> bool) -> Result<()> {
+        let words = p.words(crate::history::now_ms());
+        if !going() {
+            return Err(brain::TakenBack.into());
+        }
+        self(p.space.as_deref(), &words, p.record)
     }
 }
 
@@ -587,6 +617,24 @@ pub fn withdraw(at: u64) -> Result<Value> {
         eprintln!("[brains] the request at {at} was taken back before any brain had it");
         return Ok(json!({ "taken_back": true, "stopped": false, "stops_later": false }));
     }
+    // Its keys may be on their way, or its brain has them and doesn't say so yet: stopped once it does.
+    if let Some(w) = keeper().filter(|w| w.just_went(at)) {
+        let hold = w.stopping();
+        thread::spawn(move || {
+            let _hold = hold;
+            let main = Target::main();
+            let on_it = || brain::last_asked(&main.name).is_some_and(|(a, _)| a == at) && !over(&crate::history::load_tail(4 << 20), at) && hc::get(&main.terminal).is_some_and(|t| hc::status(&t) == hc::SessionStatus::Working);
+            let r = stop_soon(on_it, || hc::typing_within(&main.terminal, hc::HISTORY_ENDS), || hc::run(&["interrupt", &main.terminal]).is_ok_and(|o| o.code == 0), |d| thread::sleep(d));
+            match r {
+                Ok(stopped) => eprintln!("[brains] the request at {at}, taken back as it went in: {}", if stopped { "its brain stopped" } else { "its brain wasn't on it" }),
+                Err(e) => eprintln!("[brains] the request at {at}, taken back as it went in, isn't stopped: {e}"),
+            }
+        });
+        crate::activity::clear();
+        crate::history::record_unanswered(at, "taken-back", "You took it back.", space);
+        eprintln!("[brains] the request at {at} was taken back as it went in");
+        return Ok(json!({ "taken_back": true, "stopped": false, "stops_later": true }));
+    }
     // Its brain, if that brain still runs for it (a space's that is gone is not the main one's).
     let to = target(space.as_deref());
     // (The user doesn't wait for whoever is at that terminal: it is taken back now, and stopped once that is over.)
@@ -627,12 +675,34 @@ fn stop_in<T, E>(on_it: impl Fn() -> bool, typing: impl FnOnce() -> Result<T, E>
     Ok(on_it() && interrupt())
 }
 
+/// How long a brain has to say that it works on what was just typed.
+const SAYS_SO: Duration = Duration::from_secs(8);
+
+/// `stop_in`, for what is being typed now: whoever types it is waited for
+/// (`typing`), and then the brain, until it is on it.
+fn stop_soon<T, E>(on_it: impl Fn() -> bool, typing: impl FnOnce() -> Result<T, E>, interrupt: impl FnOnce() -> bool, sleep: impl Fn(Duration)) -> Result<bool, E> {
+    let _typing = typing()?;
+    let mut waited = Duration::ZERO;
+    while !on_it() {
+        if waited >= SAYS_SO {
+            return Ok(false);
+        }
+        sleep(Duration::from_millis(200));
+        waited += Duration::from_millis(200);
+    }
+    Ok(interrupt())
+}
+
 /// Whether the request at `at` is still what its brain was asked last, and
 /// its turn isn't over: with an answer, or without one. (That it was taken
 /// back is written down beside it, and doesn't end that turn.)
 fn works_on(entries: &[crate::history::Entry], space: Option<&str>, at: u64) -> bool {
-    let over = |e: &crate::history::Entry| e.kind == "answer" || e.kind == "unanswered" && e.status.as_deref() != Some("taken-back");
-    latest_request(entries, space) == Some(at) && !entries.iter().any(|e| e.reply_to == Some(at) && over(e))
+    latest_request(entries, space) == Some(at) && !over(entries, at)
+}
+
+/// The turn on the request at `at` is over: with an answer, or without one.
+fn over(entries: &[crate::history::Entry], at: u64) -> bool {
+    entries.iter().any(|e| e.reply_to == Some(at) && (e.kind == "answer" || e.kind == "unanswered" && e.status.as_deref() != Some("taken-back")))
 }
 
 /// The latest request of the user's to a brain (`space`: a space's own,
@@ -689,6 +759,17 @@ pub fn planner_down(name: &str, why: Option<&str>) {
     }
 }
 
+/// Nothing was typed for the brain called `name`, as its shell is busy (`why`):
+/// that was no try, and it is looked at again soon.
+fn not_yet(inner: &mut Inner, name: &str, why: String, now: u64) {
+    let since = inner.busy.get(name).map_or(now, |(since, _)| *since);
+    inner.busy.insert(name.to_string(), (since, why));
+    let life = if name == brain::name() { Some(&mut inner.main) } else { inner.lives.iter_mut().find(|(s, _)| brains::name_for(s) == name).map(|(_, l)| l) };
+    if let Some(l) = life {
+        (l.tries, l.next_try_ms) = (l.tries.saturating_sub(1), now + brains::AGAIN_MS);
+    }
+}
+
 /// The brains that should run now and don't, though they were started a few
 /// times, or have been on their way up for minutes.
 fn down_now(inner: &mut Inner, now: u64) -> Vec<Down> {
@@ -704,6 +785,7 @@ fn down_now(inner: &mut Inner, now: u64) -> Vec<Down> {
         let k = inner.known.get(name).filter(|k| k.live);
         let why = match k {
             Some(k) if k.status == hc::SessionStatus::Starting => {
+                inner.busy.remove(name);
                 let since = *inner.starting.entry(name.clone()).or_insert(now);
                 let long = now.saturating_sub(since);
                 (long >= brains::STARTING_MS).then(|| format!("it has been starting for {} minutes: something in its terminal ({}) may wait for an answer", long / 60_000, k.address))
@@ -711,12 +793,15 @@ fn down_now(inner: &mut Inner, now: u64) -> Vec<Down> {
             Some(_) => {
                 inner.failed.remove(name);
                 inner.starting.remove(name);
+                inner.busy.remove(name);
                 None
             }
             None => {
                 inner.starting.remove(name);
+                let busy = inner.busy.get(name).filter(|(since, _)| now.saturating_sub(*since) >= brains::STARTING_MS);
                 match inner.failed.get(name) {
                     Some((n, why)) if *n >= brains::TELL_AFTER => Some(why.clone()),
+                    _ if busy.is_some() => busy.map(|(since, why)| format!("nothing is typed there for {} minutes now: {why}", now.saturating_sub(*since) / 60_000)),
                     // Each start went well, and none lasted.
                     _ if *tries > brains::TELL_AFTER => Some("it ends again soon after it is started".into()),
                     _ => None,
@@ -727,6 +812,7 @@ fn down_now(inner: &mut Inner, now: u64) -> Vec<Down> {
     }
     inner.failed.retain(|n, _| all.iter().any(|(a, ..)| a == n));
     inner.starting.retain(|n, _| all.iter().any(|(a, ..)| a == n));
+    inner.busy.retain(|n, _| all.iter().any(|(a, ..)| a == n));
     down.extend(inner.planners.iter().map(|(name, why)| Down { name: name.clone(), space: None, why: why.clone() }));
     down
 }
@@ -987,13 +1073,19 @@ impl Brains {
         match up {
             Ok(address) => {
                 eprintln!("[brains] started {name} ({address})");
+                lock(&self.inner).busy.remove(name);
                 if let Some(t) = hc::get(&address) {
                     self.seen(name, &t);
                 }
             }
+            Err(e) if e.is::<brain::start::NotYet>() => {
+                eprintln!("[brains] {name} isn't started yet: {e:#}");
+                not_yet(&mut lock(&self.inner), name, format!("{e:#}"), crate::history::now_ms());
+            }
             Err(e) => {
                 eprintln!("[brains] {name} didn't start: {e:#}");
                 let mut inner = lock(&self.inner);
+                inner.busy.remove(name);
                 let f = inner.failed.entry(name.to_string()).or_default();
                 *f = (f.0 + 1, format!("{e:#}"));
             }
@@ -1224,6 +1316,46 @@ mod tests {
     }
 
     #[test]
+    fn the_users_words_in_a_note_are_kept_as_theirs() {
+        let w = Watches::for_test();
+        let absent = || Err(Away::Absent.into());
+        assert!(or_keep_as(Some(&w), Some("Shop"), "", "[card] they said yes", true, Some("Your answer waits."), absent).is_ok());
+        assert!(or_keep(Some(&w), None, "", "[question] one", false, absent).is_ok());
+        let of = |theirs: bool| w.keeps(|p| p.theirs == theirs && p.speech == if theirs { "Your answer waits." } else { "" } && p.record == theirs);
+        assert!(of(true) && of(false));
+        // "It is yours to act on" waits for no tower that isn't there: the caller asks the next one.
+        assert_eq!(note_now("tower-nowhere", "x").unwrap_err().downcast_ref(), Some(&Away::Absent));
+        assert!(named("tower-nowhere").is_none() && named(&brain::name()).is_some(), "and never to the main one under another's name");
+    }
+
+    /// Taken back as it is typed: the brain is stopped once it says that it is on it, and not before the keys are in.
+    #[test]
+    fn what_is_taken_back_as_it_goes_in_stops_its_brain() {
+        let did = std::cell::RefCell::new(vec![]);
+        let run = |says_so_after: usize| {
+            did.borrow_mut().clear();
+            let looks = std::cell::Cell::new(0);
+            let on_it = || {
+                looks.set(looks.get() + 1);
+                looks.get() > says_so_after
+            };
+            let typing = || -> Result<(), &str> {
+                assert_eq!(looks.get(), 0, "whoever types it is waited for first");
+                did.borrow_mut().push("typed");
+                Ok(())
+            };
+            let r = stop_soon(on_it, typing, || {
+                did.borrow_mut().push("stopped");
+                true
+            }, |_| ());
+            (r, did.borrow().join(", "))
+        };
+        assert_eq!(run(0), (Ok(true), "typed, stopped".into()));
+        assert_eq!(run(5), (Ok(true), "typed, stopped".into()), "it takes a second to say so");
+        assert_eq!(run(9_999), (Ok(false), "typed".into()), "it never is on it: nothing else is stopped");
+    }
+
+    #[test]
     fn the_user_hears_that_their_words_are_kept() {
         assert!(kept_words(Away::Absent, true).contains("being started again"));
         assert!(kept_words(Away::Absent, false).contains("tower up"));
@@ -1247,9 +1379,21 @@ mod tests {
         i.known.insert("tower".into(), main(false, ""));
         i.main.tries = 4;
         assert_eq!(names(down_now(&mut i, 4)), ["tower: it ends again soon after it is started"]);
+        // Its shell is busy: no try, looked at again soon, and told of only when that goes on for minutes.
+        i.main.tries = 1;
+        for (n, at) in [4, 5, 6].into_iter().enumerate() {
+            i.main.tries += 1;
+            not_yet(&mut i, "tower", "its shell is busy".into(), at);
+            assert_eq!((i.main.tries, i.main.next_try_ms), (1, at + brains::AGAIN_MS), "{n}");
+        }
+        assert!(down_now(&mut i, 7).is_empty());
+        assert_eq!(names(down_now(&mut i, 4 + brains::STARTING_MS)), ["tower: nothing is typed there for 3 minutes now: its shell is busy"]);
+        i.lives.insert("Barn".into(), Life { tries: 2, ..Default::default() });
+        not_yet(&mut i, "tower-barn", "its shell is busy".into(), 5);
+        assert_eq!((i.lives["Barn"].tries, i.main.tries), (1, 1));
         // On its way up for minutes.
         i.known.insert("tower".into(), main(true, ""));
-        assert!(down_now(&mut i, 5).is_empty());
+        assert!(down_now(&mut i, 5).is_empty() && i.busy.is_empty());
         assert!(down_now(&mut i, 5 + brains::STARTING_MS)[0].why.contains("starting for 3 minutes"));
         // Stopped by the user (its terminal is gone): nothing is missed.
         i.known.clear();

@@ -104,6 +104,18 @@ pub struct Pending {
     pub phone: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub aloud: bool,
+    /// A kept note with the user's own words in it (their answer to a card,
+    /// say): never dropped for its age, and it says when they said that.
+    /// `speech` is what they hear when no brain comes for it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub theirs: bool,
+    /// Since when it is being typed, saved before the first key. One that a
+    /// daemon finds so as it starts may be in already.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub going_ms: Option<u64>,
+    /// Since when this run of the daemon tries to hand it on.
+    #[serde(skip)]
+    pub tried_ms: Option<u64>,
 }
 
 impl Pending {
@@ -111,7 +123,27 @@ impl Pending {
     pub fn kept(&self) -> bool {
         self.kind == KEPT || self.kind == ASKED
     }
+
+    /// The very same one, whatever became of it meanwhile (`spoken`, `going_ms`).
+    fn is(&self, o: &Pending) -> bool {
+        (&self.kind, &self.address, &self.status, &self.to, &self.msg, self.at_ms) == (&o.kind, &o.address, &o.status, &o.to, &o.msg, o.at_ms)
+    }
+
+    /// A kept note as its brain gets it now: with what it can't know itself.
+    pub fn words(&self, now_ms: u64) -> String {
+        let mut said = self.msg.clone();
+        if self.theirs && now_ms.saturating_sub(self.at_ms) >= LATE_MS {
+            said += &format!(" (The user said this {}, when no tower ran: handed on now.)", crate::failover::when(self.at_ms, now_ms));
+        }
+        if self.going_ms.is_some() {
+            said += crate::brain::MAY_BE_IN;
+        }
+        said
+    }
 }
+
+/// What the user said is old enough to say when that was.
+const LATE_MS: u64 = 60_000;
 
 /// A session that stood at a prompt when its report went out. The line about
 /// it was only written down: the tower answers most prompts itself, and shows
@@ -257,20 +289,44 @@ impl Book {
         true
     }
 
-    /// Hands each report to `send` (true: taken), oldest first, dropping stale ones.
-    /// Returns whether anything changed.
-    pub fn deliver(&mut self, now_ms: u64, mut send: impl FnMut(&mut Pending) -> bool) -> bool {
-        let before = self.outbox.clone();
-        // (What the user said is never dropped: it says when that was.)
-        self.outbox.retain(|p| p.kind == ASKED || now_ms.saturating_sub(p.at_ms) < STALE_MS);
-        let mut keep = vec![];
-        for mut p in std::mem::take(&mut self.outbox) {
-            if !send(&mut p) {
-                keep.push(p);
-            }
+    /// Drops the reports that are too old to be told. Whether there were any.
+    /// (What the user said is never dropped: it says when that was.)
+    pub fn drop_stale(&mut self, now_ms: u64) -> bool {
+        let before = self.outbox.len();
+        self.outbox.retain(|p| p.kind == ASKED || p.theirs || now_ms.saturating_sub(p.at_ms) < STALE_MS);
+        self.outbox.len() < before
+    }
+
+    pub fn owes(&self, p: &Pending) -> bool {
+        self.outbox.iter().any(|o| o.is(p))
+    }
+
+    /// `p` is about to be typed. False: it is owed no more (the user took it back).
+    pub fn going(&mut self, p: &Pending, now_ms: u64) -> bool {
+        let Some(o) = self.outbox.iter_mut().find(|o| o.is(p)) else { return false };
+        o.going_ms = Some(now_ms);
+        true
+    }
+
+    /// What came of handing `p` on: it is out of the outbox when its brain
+    /// took it, else there as it is by now. Whether that changed the book.
+    pub fn handed(&mut self, p: Pending, taken: bool) -> bool {
+        let Some(i) = self.outbox.iter().position(|o| o.is(&p)) else { return false };
+        if taken {
+            self.outbox.remove(i);
+            return true;
         }
-        self.outbox = keep;
-        self.outbox != before
+        let changed = self.outbox[i] != p;
+        self.outbox[i] = p;
+        changed
+    }
+
+    /// The user takes back what they said at `at`: it is out of the outbox.
+    /// Whether no brain has it for sure (its keys may be on their way, or in
+    /// since the last run), and whether it was there at all.
+    pub fn take_back(&mut self, at: u64) -> (bool, bool) {
+        let Some(i) = self.outbox.iter().position(|p| p.kind == ASKED && p.at_ms == at) else { return (false, false) };
+        (self.outbox.remove(i).going_ms.is_none(), true)
     }
 }
 
@@ -573,31 +629,25 @@ mod tests {
         );
         assert!(b.fire("t22", |_| report("t22", "done")).is_none(), "a watch fires once");
         b.save_to(&path);
-        let mut tries = 0;
-        b.deliver(200, |p| {
-            tries += 1;
-            p.spoken = true;
-            false
-        });
-        assert_eq!((tries, b.outbox.len(), b.outbox[0].spoken), (1, 1, true), "kept for later, said out loud once");
+        let mut told = b.outbox[0].clone();
+        told.spoken = true;
+        assert!(!b.drop_stale(200) && b.handed(told.clone(), false) && !b.handed(told, false));
+        assert_eq!((b.outbox.len(), b.outbox[0].spoken), (1, true), "kept for later, said out loud once");
         b.save_to(&path);
 
         // Restarted again before the brain took it: nothing new is owed, the report is still waiting.
         let mut b = Book::load_from(&path);
         assert!(reconcile(&b, &[], &herdr, |_| true).is_empty(), "no second report for the same finish");
         assert_eq!(b.outbox.len(), 1);
-        let mut got = vec![];
-        assert!(b.deliver(300, |p| {
-            got.push(p.msg.clone());
-            true
-        }));
-        assert_eq!(got, vec!["[watch] t22 is now done."]);
+        let got = b.outbox[0].clone();
+        assert_eq!(got.msg, "[watch] t22 is now done.");
+        assert!(b.owes(&got) && b.handed(got.clone(), true) && !b.owes(&got) && !b.handed(got, true));
         b.save_to(&path);
 
         // And once more: all quiet.
         let mut b = Book::load_from(&path);
         assert!(reconcile(&b, &[], &herdr, |_| true).is_empty());
-        assert!(!b.deliver(400, |_| panic!("nothing left to send")));
+        assert!(b.outbox.is_empty() && !b.drop_stale(400), "nothing left to send");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -648,7 +698,7 @@ mod tests {
         assert!(b.owe(report("t1", "done")));
         assert!(!b.owe(report("t1", "done")));
         assert!(b.owe(report("t1", "blocked")));
-        assert!(b.deliver(100 + STALE_MS, |_| false), "a day-old report is dropped");
+        assert!(!b.drop_stale(99 + STALE_MS) && b.drop_stale(100 + STALE_MS), "a day-old report is dropped");
         assert_eq!(b.outbox.len(), 0);
     }
 }

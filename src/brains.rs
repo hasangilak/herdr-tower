@@ -842,6 +842,8 @@ pub fn main_due(life: &mut Life, main: Option<&Known>, now: u64) -> bool {
 
 /// After how many tries in a row that came to nothing the user is told.
 pub const TELL_AFTER: u32 = 3;
+/// When a shell that was busy is looked at again.
+pub const AGAIN_MS: u64 = 5_000;
 /// How long a brain may be on its way up before the user is told.
 pub const STARTING_MS: u64 = 3 * 60_000;
 

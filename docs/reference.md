@@ -676,10 +676,20 @@ tower "…"`).
   Code doesn't have that any more, a new one starts there with the plan as
   it stands, and the main tower hears so. What waits in its queue goes in
   either way. It starts none twice, and none over what you run in that
-  shell, a stopped program (ctrl+z) included. Notes, reports and your own
-  words meant for it meanwhile are kept, and go in once it runs, in their
-  order, once; your words say when you said them, and can be taken back
-  until then. (Notes older than a day are dropped, your words never.) A
+  shell, a stopped program (ctrl+z) included. It types only at the shell's
+  prompt: one whose profile still runs, that is in a loop or a `read` of
+  yours, or in which somebody types is left alone and looked at again, and
+  after three minutes the card says so. (A half line that nobody touches is
+  dropped as the program starts. A plain `sh` is never seen at its prompt.)
+  Notes, reports and your own words meant for it meanwhile are kept, and go
+  in once it runs, in their order, once; your words say when you said them.
+  Notes older than a day are dropped, your words never, also where they
+  stand in a note: your answer to a card whose session is gone, a question
+  you asked on one. When no tower comes for those in ten minutes, you hear
+  that they wait. A request can be taken back until it is typed; taken back
+  as it goes in, its tower is stopped. If the voice itself is stopped while
+  it types one, the next start types that one again, with the remark that it
+  may be there already. A
   tower that is only just starting has its program in front but no status
   yet: it gets them a moment later. When one doesn't start after three
   tries, or waits in its start for three minutes, one card says so, and
