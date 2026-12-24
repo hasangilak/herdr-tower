@@ -473,6 +473,9 @@ const KEEP_PAST: usize = 100;
 /// A prompt that was looked at longer ago than this is looked at again before a key goes in (`Asks::stands_still`).
 const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// So often a prompt is read again whose command was known and isn't found, half of `LOOK_AGAIN` apart.
+const FIND_AGAIN: usize = 4;
+
 /// Sets answered in their session's own terminal are remembered this long:
 /// a prompt hook that comes after the radar finds its set, and a screen read
 /// before the answer can't bring the card back.
@@ -747,10 +750,11 @@ impl Inner {
     /// (`questions::id_of`). A prompt too tall for its terminal shows only its
     /// end, and the next one can end the same: with another command it has an
     /// id of its own, so nothing said about the first counts for it. It keeps
-    /// that when it is read again, also when its command isn't found then.
+    /// that when it is read again, also when its command isn't found then. (So
+    /// does one that nobody could tell from the first: `own_id_of` no command.)
     fn own_id(&self, set: &QuestionSet) -> Option<String> {
-        let own = |command: &str| format!("q{}", &crate::daemon::lan::auth::sha256_hex(format!("{}|{command}", set.id).as_bytes())[..12]);
-        let again = self.sets.iter().find(|s| !s.command.is_empty() && !questions::another_command(s, set) && s.id == own(&s.command));
+        let own = |command: &str| own_id_of(&set.id, command);
+        let again = self.sets.iter().find(|s| !questions::another_command(s, set) && (s.id == own(&s.command) || s.id == own("")));
         let taken = || self.sets.iter().chain(&self.past).any(|s| s.id == set.id && questions::another_command(s, set));
         again.map(|s| s.id.clone()).or_else(|| taken().then(|| own(&set.command)))
     }
@@ -2519,7 +2523,8 @@ impl Asks {
                             set.reason = questions::reason_now(&set, &old.reason);
                             set.scores = old.scores.clone();
                         }
-                        set.recommendations = old.recommendations.as_ref().map(|recs| {
+                        // (Not when that was about a command that may be another's.)
+                        set.recommendations = old.recommendations.as_ref().filter(|_| !questions::command_lost(&old, &set)).map(|recs| {
                             recs.iter().filter(|r| matches!((old.tabs.get(r.tab), set.tabs.get(r.tab)), (Some(a), Some(b)) if questions::same_tab(a, b))).cloned().collect()
                         });
                     }
@@ -3874,7 +3879,16 @@ impl Asks {
             }
         }
         let address = known.as_ref().map(|s| s.session.clone()).unwrap_or_else(|| target.to_string());
-        let shown = (self.looks)(&address);
+        let mut shown = (self.looks)(&address);
+        // (Its command isn't found this time: it may be in the transcript in a moment.)
+        for _ in 0..FIND_AGAIN {
+            let lost = |k: &QuestionSet| matches!(&shown, Shown::Dialog(n) if questions::command_lost(k, n));
+            if !known.as_ref().is_some_and(lost) {
+                break;
+            }
+            std::thread::sleep(LOOK_AGAIN / 2);
+            shown = (self.looks)(&address);
+        }
         if let Shown::Unknown(e) = &shown {
             bail!(no_word(&address, e));
         }
@@ -3901,6 +3915,7 @@ impl Asks {
         let mut now = *now;
         // (As its card goes, also where only the session was named.)
         let own = self.inner.lock().unwrap_or_else(|e| e.into_inner()).own_id(&now);
+        let lines = now.id.clone();
         now.id = own.unwrap_or(now.id);
         // An answer is for the command it was given for: two prompts can show the same lines, and so have one id.
         if let Some(k) = &known
@@ -3917,8 +3932,16 @@ impl Asks {
                     let _ = self.transition(&now.id, &Ev::Decide { auto: true });
                 }
             } else {
-                // The card shows what the dialog asks now, keeping what still fits.
+                // The card shows what the dialog asks now, keeping what still fits. (Whether it is another command
+                // can't be told: it goes on by its lines, as one of its own, and an answer to that goes in.)
+                if questions::command_lost(k, &now) {
+                    now.id = own_id_of(&lines, "");
+                }
                 let shown = self.upsert(now.clone());
+                if auto && questions::command_lost(k, &now) {
+                    on.clone_from(&shown.id);
+                    bail!(Held("which command it asks about isn't known any more".into()));
+                }
                 bail!("the questions changed since they were shown (now {}); the card shows them now: check it and submit again", shown.id);
             }
         }
@@ -3995,6 +4018,11 @@ impl Asks {
             }
         }
     }
+}
+
+/// The id of a prompt when another one has that of its `lines`: by its command too.
+fn own_id_of(lines: &str, command: &str) -> String {
+    format!("q{}", &crate::daemon::lan::auth::sha256_hex(format!("{lines}|{command}").as_bytes())[..12])
 }
 
 /// It has something to tap.
@@ -10828,23 +10856,28 @@ pub(super) mod tests {
         assert_eq!(a.past(&gone.id).unwrap().state.phase, Phase::Closed { why: CloseWhy::Unblocked });
     }
 
+    const WARNED: &str = "Claude Code can't be sure it read this command the way the shell will, so it can't rule out a dangerous removal.";
+
+    /// A prompt of a command too long for its terminal, of which only the end shows. `warns`: with Claude Code's warning.
+    fn tall_prompt(first: &str, ends: &str, warns: bool) -> QuestionSet {
+        use questions::countdown::tall;
+        let line = |i: usize| if i == 1 { first.to_string() } else { format!("echo \"line {i} of the list\"") };
+        let screen = tall(40, &line, ends);
+        assert!(screen.contains(WARNED));
+        let screen = if warns { screen } else { screen.replace(&format!("│ {WARNED}"), "This command requires approval") };
+        let mut set = questions::build("t37", "app", false, &questions::parse_screen(&screen).unwrap(), None, "", "");
+        let command = (1..=40).map(line).collect::<Vec<_>>().join("\n");
+        questions::set_command(&mut set, crate::calls::Call { command, dir: "/tmp/shop".into(), ..Default::default() });
+        set
+    }
+
     /// The session's next prompt ends the same, and nothing else of it shows: another command all the same. Nothing that
     /// was said to the first one goes into it, the user's yes or the tower's own that comes late; it has a card of its
     /// own, by its own command, and is answered there.
     #[test]
     fn a_yes_to_one_command_never_goes_into_another_that_ends_the_same() {
         use questions::countdown::{DRAWN, tall};
-        let warned = "Claude Code can't be sure it read this command the way the shell will, so it can't rule out a dangerous removal.";
-        let of = |first: &str, ends: &str, warns: bool| {
-            let line = |i: usize| if i == 1 { first.to_string() } else { format!("echo \"line {i} of the list\"") };
-            let screen = tall(40, &line, ends);
-            assert!(screen.contains(warned));
-            let screen = if warns { screen } else { screen.replace(&format!("│ {warned}"), "This command requires approval") };
-            let mut set = questions::build("t37", "app", false, &questions::parse_screen(&screen).unwrap(), None, "", "");
-            let command = (1..=40).map(line).collect::<Vec<_>>().join("\n");
-            questions::set_command(&mut set, crate::calls::Call { command, dir: "/tmp/shop".into(), ..Default::default() });
-            set
-        };
+        let of = tall_prompt;
         let counts = [("", ""), ("", DRAWN[0]), (DRAWN[0], ""), (DRAWN[0], DRAWN[0])];
         for ((was, is), warns, read_before, seen_working) in counts.into_iter().flat_map(|c| (0..8).map(move |i| (c, i & 1 > 0, i & 2 > 0, i & 4 > 0))) {
             let what = format!("{was:?}, then {is:?}; warned {warns}, read before {read_before}, seen working {seen_working}");
@@ -10928,7 +10961,7 @@ pub(super) mod tests {
             }
         }
         let (one, two) = (of("node scripts/list.js", "", false), of("node scripts/seed.js --all", "", false));
-        let screen = tall(40, &|i| if i == 1 { "node scripts/seed.js --all".into() } else { format!("echo \"line {i} of the list\"") }, "").replace(&format!("│ {warned}"), "This command requires approval");
+        let screen = tall(40, &|i| if i == 1 { "node scripts/seed.js --all".into() } else { format!("echo \"line {i} of the list\"") }, "").replace(&format!("│ {WARNED}"), "This command requires approval");
         for (shows, waited_ms, typed) in [(&two, 600, false), (&one, 600, true), (&two, 0, true)] {
             let (mut a, ..) = recording(None);
             let (s, looks) = (shows.clone(), Arc::new(AtomicU64::new(0)));
@@ -10952,6 +10985,66 @@ pub(super) mod tests {
         assert!(a.list().iter().all(|s| s.state.phase != Phase::Open));
         a.upsert(two.clone());
         assert!(a.list().iter().any(|s| s.command == two.command && s.state.phase == Phase::Open));
+    }
+
+    /// The command of a prompt was known and isn't found as the answer comes: the next prompt can stand there by then,
+    /// before its session's transcript has it. It is looked for a moment longer. If it stays away, the answer isn't
+    /// typed, and the prompt goes on by its lines alone, without what was said about the command: an answer to that goes in.
+    #[test]
+    fn a_prompt_whose_command_isnt_found_any_more_is_answered_once_more() {
+        let lost = |s: &QuestionSet| QuestionSet { command: String::new(), ..s.clone() };
+        for warns in [false, true] {
+            let (one, two) = (tall_prompt("node scripts/list.js", "", warns), tall_prompt("node scripts/seed.js --all", "", warns));
+            // What each look finds, the last one from then on.
+            let at = |finds: Vec<QuestionSet>, by_user: bool| {
+                let (mut a, d, _, _) = recording(None);
+                let shows = Arc::new(Mutex::new(finds));
+                let s = shows.clone();
+                a.looks = Arc::new(move |_: &str| {
+                    let mut s = s.lock().unwrap();
+                    Shown::Dialog(Box::new(if s.len() > 1 { s.remove(0) } else { s[0].clone() }))
+                });
+                a.upsert(one.clone());
+                if by_user {
+                    escalate_perm(&a, &one);
+                }
+                a.command_is(&one.id, Some(crate::command::Says { summary: "It lists the files.".into(), ..Default::default() }));
+                (a, d, shows)
+            };
+            let open = |a: &Asks| a.list().into_iter().find(|s| s.session == "t37").unwrap();
+            let typed = |a: &Asks, id: &str| a.answer(id, &ans0(), true).unwrap_err().to_string().starts_with("stopped at the prompt");
+            // It is there again at the next look: the same prompt.
+            let (a, ..) = at(vec![lost(&one), one.clone()], true);
+            assert!(typed(&a, &one.id) && open(&a).id == one.id);
+            // Another one's by then.
+            let (a, ..) = at(vec![lost(&two), two.clone()], true);
+            assert!(!typed(&a, &one.id) && open(&a).id != one.id && open(&a).command == two.command && open(&a).does.is_none());
+            // It stays away.
+            let (a, d, shows) = at(vec![lost(&two)], true);
+            let card = d.for_question(&one.id)[0].clone();
+            let e = a.answer(&one.id, &ans0(), true).unwrap_err().to_string();
+            assert!(e.contains("the questions changed"), "{e}");
+            let now = open(&a);
+            assert!(now.id != one.id && now.command.is_empty() && now.does.is_none() && now.recommendations.is_none(), "{now:?}");
+            assert_eq!((now.state.decision, d.for_question(&now.id)), (Decision::Escalated, vec![card]), "the user's still, on their card");
+            assert_eq!(a.upsert(lost(&two)).id, now.id, "read again");
+            assert!(!typed(&a, &one.id), "the first one's yes, once more");
+            assert!(typed(&a, &now.id));
+            // Found after all: the same card, and no third command's.
+            *shows.lock().unwrap() = vec![two.clone()];
+            assert_eq!((a.upsert(two.clone()).id, open(&a).command), (now.id.clone(), two.command.clone()));
+            assert!(![&now.id, &one.id].contains(&&a.upsert(tall_prompt("node scripts/sort.js", "", warns)).id));
+            // The tower's own yes to the first one.
+            let (a, ..) = at(vec![lost(&two)], false);
+            let recs = json!([{ "tab": 0, "options": [{ "label": "Yes", "why": "it only lists", "choice": 0 }] }]);
+            let _ = a.recommend(&one.id, &recs, Some("auto"), "it only lists", false);
+            if !warns {
+                until("it is the user's", || open(&a).state.decision == Decision::Escalated);
+                let now = open(&a);
+                assert_eq!((&now.state.phase, now.id != one.id, now.does.is_none(), now.recommendations.is_none()), (&Phase::Open, true, true, true));
+                assert!(now.reason.contains("isn't known any more"), "{}", now.reason);
+            }
+        }
     }
 
     /// A dialog that can't be looked at is looked at again on the radar's next round, though its

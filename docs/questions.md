@@ -148,9 +148,12 @@ Two commands can end the same, and all that shows of both in a low terminal is
 that end: where the tower knows both from the transcript and they differ, the
 second is another prompt, with an id and a card of its own
 (`Inner::own_id`), and neither the user's yes to the first nor a late one of
-the tower's goes into it. Where one of them isn't known, the lines on the
-screen have to be the same but for the countdown. Else nothing is typed, the
-card shows what is asked now, and the answer is given again. Keys that had to
+the tower's goes into it. Where neither is known, the lines on the screen have
+to be the same but for the countdown. Where only the first is known, the next
+prompt may stand there before its transcript has it: it is looked for a second
+longer, and then the prompt goes on by its lines alone, without what was said
+about the command. Else nothing is typed, the card shows what is asked now, and
+the answer is given again. Keys that had to
 wait for the terminal look at the prompt once more before they go in.
 
 ## The question set

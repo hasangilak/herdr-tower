@@ -250,8 +250,15 @@ pub fn same_command(old: &QuestionSet, new: &QuestionSet) -> bool {
         (false, false) => old.command == new.command,
         // (Only its end was there to read for whoever answered, and all of it is now: they see that first.)
         (true, false) if new.cut => false,
-        _ => steady(&old.detail).trim() == steady(&new.detail).trim(),
+        _ => !command_lost(old, new) && steady(&old.detail).trim() == steady(&new.detail).trim(),
     }
+}
+
+/// The command of `old` is known and that of `new` isn't found, and only the
+/// end of it shows: the next prompt can stand there already, before its
+/// session's transcript has it.
+pub fn command_lost(old: &QuestionSet, new: &QuestionSet) -> bool {
+    !old.command.is_empty() && new.command.is_empty() && new.cut
 }
 
 /// Two readings of a prompt say the same but for its countdown.
@@ -8443,16 +8450,14 @@ pub(crate) mod countdown {
             assert!(one.cut && other.cut && same_words(&one.detail, &other.detail), "{what}: nothing on the screen tells them apart");
             assert!(another_command(&one, &other) && !redrawn(&one, &other) && !same_dialog(&one, &other) && !answers_still_fit(&one, &other, &yes), "{what}");
             assert!(redrawn(&one, &again) && same_dialog(&one, &again) && answers_still_fit(&one, &again, &yes), "{what}");
-            // One of them isn't known: the same prompt read again, for all anybody can tell. An answer goes in where not
-            // one line more shows, and never once all of it is there to read.
-            let lines = counted.0 == counted.1;
-            assert_eq!(answers_still_fit(&one, &unknown(&again), &yes), lines, "{what}");
-            assert_eq!(answers_still_fit(&unknown(&one), &unknown(&again), &yes), lines, "{what}");
-            assert!(!answers_still_fit(&unknown(&one), &again, &yes), "{what}");
+            // Neither is known: the same prompt read again, for all anybody can tell. An answer goes in where not one line
+            // more shows. One of them is: that may be another, or there is more to read now.
+            assert_eq!(answers_still_fit(&unknown(&one), &unknown(&again), &yes), counted.0 == counted.1, "{what}");
+            assert!(!answers_still_fit(&one, &unknown(&again), &yes) && !answers_still_fit(&unknown(&one), &again, &yes), "{what}");
             assert!(redrawn(&one, &unknown(&again)) && redrawn(&unknown(&one), &again), "{what}: its card goes on");
         }
         // One that shows whole: its lines say all of it.
         let whole = known(3, "node scripts/list.js", "");
-        assert!(!whole.cut && answers_still_fit(&unknown(&whole), &whole, &yes));
+        assert!(!whole.cut && answers_still_fit(&unknown(&whole), &whole, &yes) && answers_still_fit(&whole, &unknown(&whole), &yes));
     }
 }
