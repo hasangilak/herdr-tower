@@ -3977,6 +3977,8 @@ impl Asks {
             }
         }
         let address = known.as_ref().map(|s| s.session.clone()).unwrap_or_else(|| target.to_string());
+        // (The time of a look counts from its start: what it read first is that old by its end.)
+        let looked = std::cell::Cell::new(std::time::Instant::now());
         let mut shown = (self.looks)(&address);
         // (Its command isn't found this time: it may be in the transcript in a moment.)
         for _ in 0..FIND_AGAIN {
@@ -3985,6 +3987,7 @@ impl Asks {
                 break;
             }
             std::thread::sleep(LOOK_AGAIN / 2);
+            looked.set(std::time::Instant::now());
             shown = (self.looks)(&address);
         }
         if let Shown::Unknown(e) = &shown {
@@ -4069,7 +4072,6 @@ impl Asks {
             Err(e) => return Err(anyhow::Error::new(e).context(now.id.clone())),
         };
         let since = crate::history::now_ms();
-        let looked = std::cell::Cell::new(std::time::Instant::now());
         let result = hc::typing_within(&address, hc::HISTORY_ENDS).map_err(|e| questions::Stopped { step: "the prompt".into(), message: e.to_string() }).and_then(|_typing| {
             // Once its dialog is gone (the user answered it in the terminal as the keys went
             // in), nothing more goes in: not a key, not a word.
@@ -11095,6 +11097,81 @@ pub(super) mod tests {
         let command = (1..=40).map(line).collect::<Vec<_>>().join("\n");
         questions::set_command(&mut set, crate::calls::Call { command, dir: "/tmp/shop".into(), ..Default::default() });
         set
+    }
+
+    /// The look before the keys takes its time, and the session's next prompt, which ends the same, stands there by its
+    /// end: it is looked at once more, and not a key goes in, the user's yes or the tower's own. The same when the first
+    /// look didn't find the command, and a second one did. A prompt that still stands there gets its yes.
+    #[test]
+    fn the_time_of_a_look_counts_from_its_start() {
+        use questions::countdown::tall;
+        // Its screen, the keys that went in, how many looks there were so far, and at the last key.
+        struct Shows(String, Arc<Mutex<Vec<String>>>, Arc<AtomicU64>, Arc<AtomicU64>);
+        impl questions::Term for Shows {
+            fn read(&mut self) -> String {
+                if self.1.lock().unwrap().is_empty() { self.0.clone() } else { String::new() }
+            }
+            fn keys(&mut self, keys: &[&str]) -> Result<()> {
+                self.3.store(self.2.load(Ordering::SeqCst), Ordering::SeqCst);
+                self.1.lock().unwrap().extend(keys.iter().map(|k| k.to_string()));
+                Ok(())
+            }
+            fn paste(&mut self, _: &str) -> Result<()> {
+                bail!("nothing to paste")
+            }
+        }
+        let (one, two) = (tall_prompt("node scripts/list.js", "", false), tall_prompt("node scripts/seed.js --all", "", false));
+        assert!(one.id == two.id && one.command != two.command && one.cut);
+        let screen = tall(40, &|i| if i == 1 { "node scripts/seed.js --all".into() } else { format!("echo \"line {i} of the list\"") }, "").replace(&format!("│ {WARNED}"), "This command requires approval");
+        std::thread::scope(|t| {
+            for (ms, stays) in [(700, false), (3_000, false), (700, true)] {
+                for (auto, again) in [(false, false), (true, false), (false, true), (true, true)] {
+                    let (one, two, screen) = (&one, &two, &screen);
+                    t.spawn(move || {
+                        let what = format!("{ms} ms, the tower's own {auto}, looked at again {again}, still there {stays}");
+                        let (mut a, ..) = recording(None);
+                        let (typed, looks) = (Arc::new(Mutex::new(vec![])), Arc::new(AtomicU64::new(0)));
+                        a.upsert(one.clone());
+                        if auto {
+                            a.transition(&one.id, &Ev::Decide { auto: true }).unwrap();
+                        } else {
+                            escalate_perm(&a, one);
+                        }
+                        let (l, first, next) = (looks.clone(), one.clone(), if stays { one.clone() } else { two.clone() });
+                        a.looks = Arc::new(move |_: &str| {
+                            let n = l.fetch_add(1, Ordering::SeqCst) + u64::from(!again);
+                            Shown::Dialog(Box::new(match n {
+                                0 => QuestionSet { command: String::new(), ..first.clone() },
+                                1 => {
+                                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                                    first.clone()
+                                }
+                                _ => next.clone(),
+                            }))
+                        });
+                        let (k, s, l) = (typed.clone(), screen.clone(), looks.clone());
+                        a.keys = Arc::new(move |_: &str| Box::new(Shows(s.clone(), k.clone(), l.clone(), Arc::default())));
+                        let went = a.answer_as(&one.id, &ans0(), true, auto, &mut String::new()).map(|s| s.state.phase).map_err(|e| format!("{e:#}"));
+                        let keys = typed.lock().unwrap().clone();
+                        assert_eq!((went.is_ok(), keys.is_empty()), (stays, !stays), "{what}: {went:?}, {keys:?}");
+                    });
+                }
+            }
+        });
+        // Its command found at the third look: that one was a moment ago, and none is needed before the key.
+        let (mut a, ..) = recording(None);
+        a.upsert(one.clone());
+        escalate_perm(&a, &one);
+        let (typed, looks) = (Arc::new(Mutex::new(vec![])), Arc::new(AtomicU64::new(0)));
+        let (l, o, at_the_key) = (looks.clone(), one.clone(), Arc::new(AtomicU64::new(0)));
+        a.looks = Arc::new(move |_: &str| match l.fetch_add(1, Ordering::SeqCst) {
+            0 | 1 => Shown::Dialog(Box::new(QuestionSet { command: String::new(), ..o.clone() })),
+            _ => Shown::Dialog(Box::new(o.clone())),
+        });
+        let (k, s, l, at) = (typed.clone(), screen.clone(), looks.clone(), at_the_key.clone());
+        a.keys = Arc::new(move |_: &str| Box::new(Shows(s.clone(), k.clone(), l.clone(), at.clone())));
+        a.answer(&one.id, &ans0(), true).unwrap();
+        assert_eq!((typed.lock().unwrap().len(), at_the_key.load(Ordering::SeqCst)), (1, 3));
     }
 
     /// The session's next prompt ends the same, and nothing else of it shows: another command all the same. Nothing that
