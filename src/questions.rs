@@ -1788,8 +1788,8 @@ fn own_words(term: &mut dyn Term, set: &QuestionSet, t: usize, s: Screen, text: 
             return Err(err(ROW_TAKEN));
         }
         term.paste(text).map_err(|e| err(&e.to_string()))?;
-        let head = squash(&first_line(text));
-        s = expect(term, set, step, "the typed answer in its row", |x| x.option(n).is_some_and(|o| squash(&dialog::words(o)).starts_with(&head)))?;
+        let head = drawn(&first_line(text));
+        s = expect(term, set, step, "the typed answer in its row", |x| x.option(n).is_some_and(|o| drawn(&dialog::words(o)).starts_with(&head)))?;
     }
     if ticked(&s) != text.is_some() {
         leave_text(term, set, &s, step)?;
@@ -1812,17 +1812,18 @@ fn drawn(s: &str) -> String {
     squash(s).chars().filter(|c| c.is_alphanumeric() || *c < '\u{2190}' && !matches!(*c, '\u{300}'..='\u{36f}' | '\u{200b}'..='\u{200f}')).collect()
 }
 
-/// `line`, a tab's answer on the review, is `pick` and nothing else: each option's label once, in any order, and all of
-/// the words of one's own.
+/// `line`, a tab's answer on the review, is `pick` and nothing else: each option's label once, in any order (they stand
+/// there as they were ticked), and all of the words of one's own. Among several choices one with a comma or a quotation
+/// mark in it stands there as a JSON string.
 fn just_that(line: &str, tab: &Tab, pick: &Pick) -> bool {
-    let labels = pick.options.iter().map(|i| drawn(&tab.options[*i].label));
-    let mut wants: Vec<String> = labels.chain(pick.other.iter().map(|t| drawn(&clean_text(t)))).collect();
+    let mut wants: Vec<String> = pick.options.iter().map(|i| tab.options[*i].label.clone()).chain(pick.other.as_deref().map(clean_text)).collect();
     // (The longest first: one may be a part of another.)
     wants.sort_by_key(|w| std::cmp::Reverse(w.len()));
     let mut rest = drawn(line);
     for w in &wants {
-        let Some(at) = rest.find(w.as_str()) else { return false };
-        rest.replace_range(at..at + w.len(), "");
+        let forms = [drawn(&json!(w).to_string()), drawn(w)];
+        let Some((at, n)) = forms.iter().find_map(|f| rest.find(f.as_str()).map(|at| (at, f.len()))) else { return false };
+        rest.replace_range(at..at + n, "");
     }
     rest == ",".repeat(wants.len().saturating_sub(1))
 }

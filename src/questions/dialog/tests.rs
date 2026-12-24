@@ -205,6 +205,8 @@ pub(crate) struct Dialog {
     at: usize,
     row: usize,
     ticks: Vec<Vec<bool>>,
+    /// The ones ticked here, in that order.
+    order: Vec<Vec<usize>>,
     picked: Vec<Option<usize>>,
     own: Vec<String>,
     /// So many options fit into the window.
@@ -221,7 +223,7 @@ impl Dialog {
     pub(crate) fn new(asked: &[Tab]) -> Dialog {
         let ticks = asked.iter().map(|t| vec![false; t.options.len() + 1]).collect();
         let n = asked.len();
-        Dialog { asked: asked.to_vec(), at: 0, row: 1, ticks, picked: vec![None; n], own: vec![String::new(); n], fit: 9, sent: None, gone: false, log: vec![], then: None }
+        Dialog { asked: asked.to_vec(), at: 0, row: 1, ticks, order: vec![vec![]; n], picked: vec![None; n], own: vec![String::new(); n], fit: 9, sent: None, gone: false, log: vec![], then: None }
     }
     fn own_row(&self) -> usize {
         self.asked[self.at].options.len() + 1
@@ -229,7 +231,11 @@ impl Dialog {
     fn answer(&self, t: usize) -> Option<String> {
         let tab = &self.asked[t];
         let words = |i: usize| tab.options.get(i).map_or(self.own[t].clone(), |o| o.label.clone());
-        let of: Vec<String> = if tab.multi { (0..=tab.options.len()).filter(|i| self.ticks[t][*i]).map(words).collect() } else { self.picked[t].map(words).into_iter().collect() };
+        // (Several of them: as they were ticked, and one with a comma or a quotation mark in it as a JSON string.)
+        let quoted = |w: String| if w.contains(", ") || w.contains('"') { json!(w).to_string() } else { w };
+        let ticked = || (0..=tab.options.len()).filter(|i| self.ticks[t][*i]);
+        let (first, then): (Vec<usize>, Vec<usize>) = (ticked().filter(|i| !self.order[t].contains(i)).collect(), self.order[t].clone());
+        let of: Vec<String> = if tab.multi { first.into_iter().chain(then).map(words).map(quoted).collect() } else { self.picked[t].map(words).into_iter().collect() };
         (!of.is_empty()).then(|| of.join(", "))
     }
     fn send(&mut self) {
@@ -289,6 +295,15 @@ impl Dialog {
         }
         s + "  ↑/↓ to navigate · enter to select · esc to cancel\n"
     }
+    /// A tick set, or taken away.
+    fn tick(&mut self, i: usize) {
+        let t = self.at;
+        self.ticks[t][i] ^= true;
+        self.order[t].retain(|o| *o != i);
+        if self.ticks[t][i] {
+            self.order[t].push(i);
+        }
+    }
     fn enter(&mut self) {
         if self.at == self.asked.len() {
             return if self.row == 1 { self.send() } else { self.gone = true };
@@ -297,7 +312,7 @@ impl Dialog {
         match self.asked[t].multi {
             true if self.row == own + 1 => self.on(),
             true if self.row == own => self.row += 1,
-            true => self.ticks[t][self.row - 1] ^= true,
+            true => self.tick(self.row - 1),
             false if self.row == own && self.own[t].is_empty() => {}
             false => {
                 self.picked[t] = Some(self.row - 1);
@@ -321,7 +336,9 @@ impl Dialog {
             k if !review && self.row == own => {
                 if k != "left" && k != "right" {
                     self.own[self.at] += k;
-                    self.ticks[self.at][own - 1] = true;
+                    if !self.ticks[self.at][own - 1] {
+                        self.tick(own - 1);
+                    }
                 }
             }
             "left" if self.at > 0 && self.row <= last.max(own) && (review || self.row < own) => (self.at, self.row) = (self.at - 1, 1),
@@ -336,7 +353,7 @@ impl Dialog {
             n => {
                 let n: usize = n.parse().unwrap();
                 match self.asked[self.at].multi {
-                    true => self.ticks[self.at][n - 1] ^= true,
+                    true => self.tick(n - 1),
                     false if n == own => self.row = own,
                     false => {
                         self.picked[self.at] = Some(n - 1);
@@ -363,7 +380,9 @@ impl Term for Dialog {
         self.log.push("paste".into());
         let own = self.row;
         self.own[self.at] += text;
-        self.ticks[self.at][own - 1] = true;
+        if !self.ticks[self.at][own - 1] {
+            self.tick(own - 1);
+        }
         self.enter();
         Ok(())
     }
@@ -382,7 +401,7 @@ pub(crate) fn all() -> Vec<Answer> {
     vec![answer(0, json!({ "other": "Red like the barn,\nbut only the front" })), answer(1, json!({ "options": [0, 2], "other": "A long hose, 20 m" })), answer(2, json!(1))]
 }
 
-pub(crate) const ALL: [&str; 3] = ["Red like the barn,\nbut only the front", "Rake, Ladder, A long hose, 20 m", "Next week"];
+pub(crate) const ALL: [&str; 3] = ["Red like the barn,\nbut only the front", "Rake, Ladder, \"A long hose, 20 m\"", "Next week"];
 
 /// Every kind of answer, from wherever the cursor stands, in a window of any height: just what was chosen is sent, and
 /// not a key of it lands in the words.
@@ -542,11 +561,21 @@ fn a_key_of_somebody_else_is_never_sent_with_the_answers() {
     let sorts = [
         ("own words", &three, all(), ALL.map(String::from).to_vec()),
         ("choices", &three, some, ["Sea blue", "Rake, Ladder", "This week"].map(String::from).to_vec()),
+        ("quoted", &three, vec![answer(0, json!({ "other": "So \"red\", or so" })), answer(1, json!({ "options": [2], "other": "A \"long\" hose, 20 m" })), answer(2, json!(0))], ["So \"red\", or so", r#"Ladder, "A \"long\" hose, 20 m""#, "This week"].map(String::from).to_vec()),
         ("one, own words", &one, own(0), vec!["Red".to_string()]),
         ("one, a choice", &one, vec![answer(0, json!(1))], vec!["Sea blue".into()]),
         ("one, several", &tools, vec![answer(0, json!({ "options": [0, 2], "other": "A lamp" }))], vec!["Rake, Ladder, A lamp".into()]),
     ];
     let keys: [&[&str]; 14] = [&["x"], &["n", "o"], &[","], &["1"], &["2"], &["3"], &["4"], &["4", "x"], &["up"], &["down"], &["left"], &["right"], &["enter"], &["right", "2"]];
+    // (Several choices stand there as they were ticked: the same ones in another order are the same answer.)
+    let parts = |answers: &[String]| -> Vec<Vec<String>> {
+        let sorted = |a: &String| {
+            let mut p: Vec<String> = a.split(", ").map(String::from).collect();
+            p.sort();
+            p
+        };
+        answers.iter().map(sorted).collect()
+    };
     let (mut sent, mut stopped, mut hidden, mut wrong) = (0, 0, 0, vec![]);
     for (what, tabs, answers, want) in &sorts {
         for fit in [9, 3, 2] {
@@ -560,9 +589,9 @@ fn a_key_of_somebody_else_is_never_sent_with_the_answers() {
                         break;
                     }
                     match &t.d.sent {
-                        Some(s) if s == want => sent += 1,
+                        Some(s) if parts(s) == parts(want) => sent += 1,
                         Some(_) if t.theirs => {}
-                        Some(s) if set.tabs.len() == 1 && fit < 4 && s[0].ends_with(", A lamp") => hidden += 1,
+                        Some(s) if set.tabs.len() == 1 && fit < 4 && s[0].split(", ").any(|p| p == "A lamp") => hidden += 1,
                         Some(s) => wrong.push(format!("{what}, {fit} rows, {does:?} behind key {nth}: {s:?}, {r:?}")),
                         None => stopped += 1,
                     }
@@ -597,6 +626,12 @@ fn the_review_is_held_against_the_whole_answer() {
         ("Ladder", pick(&[0, 2], None), false),
         ("Rake, Watering can, Ladder", pick(&[0, 2], None), false),
         ("Rake, Ladder,", pick(&[0, 2], None), false),
+        ("Ladder, \"A hose, 20 m\"", pick(&[2], Some("A hose, 20 m")), true),
+        ("Ladder, \"xA hose, 20 m\"", pick(&[2], Some("A hose, 20 m")), false),
+        ("Ladder, \"A hose, 20 m\", Rake", pick(&[2], Some("A hose, 20 m")), false),
+        (r#"Ladder, "Red,\nand \"blue\", too""#, pick(&[2], Some("Red,\nand \"blue\", too")), true),
+        (r#"Ladder, "a \\ b, c""#, pick(&[2], Some("a \\ b, c")), true),
+        ("Ladder, a,b", pick(&[2], Some("a,b")), true),
         ("Rake, Ladder, Rake it", pick(&[0, 2], Some("Rake it")), true),
         ("Not answered", pick(&[0], None), false),
         ("", pick(&[0], None), false),

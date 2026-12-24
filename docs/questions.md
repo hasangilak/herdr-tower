@@ -865,7 +865,8 @@ key:
    with the cursor on "Submit answers", after each tab's own line was held
    against its answer: every option that was chosen, all of the user's own words,
    and nothing else (`just_that`; emoji and such are left out of it, a terminal
-   may draw them in another way). Else nothing is sent, and the card says what
+   may draw them in another way; among several choices one with a comma or a
+   quotation mark stands there as a JSON string). Else nothing is sent, and the card says what
    the review shows. One question of several choices has no review tab: `Submit`
    under its options, once the ticks and the words that are in sight are as
    wanted. In a low window the cursor walks to an option that is out of sight
