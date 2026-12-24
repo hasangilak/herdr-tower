@@ -10221,12 +10221,7 @@ pub(super) mod tests {
     fn a_reworded_answer_is_pressed_by_the_name_on_its_card() {
         use super::super::decisions::Refused;
         let (mut a, d, _) = deciding(|| crate::tell::Level::Decisions);
-        let tried = Arc::new(Mutex::new(Vec::<String>::new()));
-        let t = tried.clone();
-        a.types = Arc::new(move |_: &str, text: &str| {
-            t.lock().unwrap().push(text.to_string());
-            bail!("nothing is typed in a test")
-        });
+        a.clock = Clock::still();
         let set = code_text(&a, "press");
         assert!(a.recommend(&set.id, &code_recs("(d) and (c)", "Only (b)"), Some("escalate"), "yours", false).is_err());
         assert!(d.for_question(&set.id).is_empty(), "no card has its first names");
@@ -10241,6 +10236,13 @@ pub(super) mod tests {
             assert_eq!(!matches!(r, Err(Refused::Changed(_))), goes, "{label}, {shown}: {r:?}");
         }
         assert_eq!(a.get(&set.id).unwrap().recommendations.unwrap()[0].options[0].choice["other"], "(d) and (c), prices first.", "what goes in is what it was first");
+        // Its session goes on without an answer and asks the same again: the card that comes back still says what its answers were called first.
+        goes_on(&a, "tw-press");
+        assert!(cards(&d).is_empty());
+        let again = code_text(&a, "press");
+        a.recommend(&again.id, &code_recs("The note for all", "The note alone"), Some("escalate"), "yours", false).unwrap();
+        let back = d.get(&d.for_question(&again.id)[0]).unwrap().view(false);
+        assert_eq!((&back["id"], &back["options"], &back["sends"]), (&card["id"], &card["options"], &card["sends"]));
     }
 
     fn cards(d: &super::super::decisions::Decisions) -> Vec<serde_json::Value> {
