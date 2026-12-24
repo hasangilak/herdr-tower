@@ -947,9 +947,9 @@ impl Decision {
     /// The open PRs of `prs` whose merge this asks for, to hold them with it. (Not for the user's yes: that is
     /// `merge_asked`, which is sure of what it takes. Here a PR too many waits for the user's press, and one too few
     /// is merged against their word.) The one it asks for, when that is sure (`asks_just_that_merge`) and it is known. Else,
-    /// when it speaks of a merge at all, each one it or its message names and each open one of its sessions; of its
-    /// space, when there is none of those. And one it names in another question ("which colour for the door in #61?"),
-    /// or its message in one sentence with other words for a merge ("#61 can land now").
+    /// when it speaks of a merge at all, each one it, its message or an answer names and each open one of its sessions; of
+    /// its space, when there is none of those. And one it or an answer names in another question ("which colour for the
+    /// door in #61?"), or its message in one sentence with other words for a merge ("#61 can land now").
     pub fn merges_meant<'a>(&self, prs: &'a [Pr]) -> Vec<&'a Pr> {
         self.merge_meant(prs).0
     }
@@ -964,47 +964,54 @@ impl Decision {
     fn merge_meant<'a>(&self, prs: &'a [Pr]) -> (Vec<&'a Pr>, Vec<&'a Pr>) {
         let here = |p: &Pr| self.space.is_some() && space_part(p.space.as_deref()) == space_part(self.space.as_deref());
         let own = |p: &Pr| !p.session.is_empty() && self.sessions.iter().any(|w| w.address == p.session);
-        let named = |text: &str| -> Vec<&'a Pr> {
+        // (A number is one of its sessions, else of its space. `far`: else of its repos, whoever's. While no PR of these is
+        // known, a question about a merge may mean that of any repo.)
+        let repos: Vec<&str> = prs.iter().filter(|p| own(p) || here(p)).map(|p| p.repo.as_str()).collect();
+        let there = |p: &Pr| repos.contains(&p.repo.as_str()) || repos.is_empty() && self.speaks_of_a_merge();
+        let named = |text: &str, far: bool| -> Vec<&'a Pr> {
             let (links, numbers) = named_prs(text);
             let mut out: Vec<&Pr> = prs.iter().filter(|p| links.contains(&p.key().to_lowercase())).collect();
             for n in &numbers {
-                let with: Vec<&Pr> = prs.iter().filter(|p| p.number == *n && (own(p) || here(p))).collect();
-                let mine = with.iter().any(|p| own(p));
-                out.extend(with.into_iter().filter(|p| own(p) || !mine));
+                let with = |of: &dyn Fn(&Pr) -> bool| prs.iter().filter(|p| p.number == *n && of(p)).collect::<Vec<_>>();
+                let found = [with(&own), with(&here), with(&|p| far && there(p))];
+                out.extend(found.into_iter().find(|f| !f.is_empty()).unwrap_or_default());
             }
             out
         };
-        let asked = named(&self.title);
+        // The open ones, each once.
+        let open = |all: Vec<&'a Pr>| {
+            let mut out: Vec<&Pr> = vec![];
+            for p in all.into_iter().filter(|p| p.open()) {
+                if !out.iter().any(|o| o.key() == p.key()) {
+                    out.push(p);
+                }
+            }
+            out
+        };
+        let answers = || self.answers_say().flat_map(|a| named(a, true));
+        let asked = named(&self.title, false);
         let speaks = self.asks_of_a_merge();
         let asks = speaks_of_a_merge(&self.title) || brings_in(&self.title);
         let sure = |p: &&Pr| asks && asks_just_that_merge(&self.title, p, &[]) && self.answers_say().all(|a| is_of_that_merge(a, p));
         // (Cut off, what it asks may name another.)
         let whole = self.tabs <= 1 && !self.title.contains('…') && !self.title.contains("...");
-        if !speaks || whole && asked.iter().any(|p| p.open() && sure(p)) {
-            let mut out: Vec<&Pr> = asked.into_iter().filter(|p| p.open()).collect();
-            for p in self.tells().iter().filter(|_| !speaks).flat_map(|s| named(s)).filter(|p| p.open()) {
-                if !out.iter().any(|o| o.key() == p.key()) {
-                    out.push(p);
-                }
-            }
-            return (out, vec![]);
+        if !speaks {
+            return (open(asked.into_iter().chain(answers()).chain(self.tells().iter().flat_map(|s| named(s, false))).collect()), vec![]);
+        }
+        if whole && asked.iter().any(|p| p.open() && sure(p)) {
+            return (open(asked), vec![]);
         }
         if whole && !asked.is_empty() && asked.iter().all(|p| p.state == "merged" && sure(p)) {
             return (vec![], asked);
         }
         let mut meant = asked;
-        meant.extend(named(self.read()));
+        meant.extend(answers());
+        meant.extend(named(self.read(), false));
         meant.extend(prs.iter().filter(|p| own(p)));
         if !meant.iter().any(|p| p.open()) {
             meant.extend(prs.iter().filter(|p| here(p)));
         }
-        let mut out: Vec<&Pr> = vec![];
-        for p in meant.into_iter().filter(|p| p.open()) {
-            if !out.iter().any(|o| o.key() == p.key()) {
-                out.push(p);
-            }
-        }
-        (out, vec![])
+        (open(meant), vec![])
     }
 
     /// The merge of `pr` waits with it: the user has it on hold. (What asks for a merge and wasn't looked up yet
@@ -8172,6 +8179,11 @@ mod tests {
             ("Approve and merge", "", vec![61]),
             ("Yes, merge it now", "", vec![61]),
             ("Yes", "Merge #61 and the docs.", vec![61, 62]),
+            // Another session's, in its space or in another one.
+            ("Yes, and #63 too", "", vec![61, 63, 62]),
+            ("Yes, and #64 too", "", vec![61, 64, 62]),
+            ("Yes, also merge https://github.com/acme/shop/pull/64", "", vec![61, 64, 62]),
+            ("Yes", "Merge #61, then https://github.com/acme/shop/pull/65.", vec![61, 65, 62]),
         ] {
             let d = Decision {
                 kind: Kind::Raised,
@@ -8190,6 +8202,45 @@ mod tests {
         assert_eq!(in_numbers(&["acme/shop#61".into(), "acme/shop#62".into()]), "#61 and #62");
         assert_eq!(in_numbers(&["acme/shop#61".into(), "acme/docs#4".into(), "acme/shop#7".into()]), "shop#61, docs#4 and shop#7");
         assert_eq!(in_numbers(&["acme/shop#61".into()]), "#61");
+    }
+
+    /// A PR that only an answer names waits with the question, also in another question than for a merge. One of another
+    /// repo by its link; by its number alone it may be anything there.
+    #[test]
+    fn a_pr_that_only_an_answer_names_waits_too() {
+        let one = |repo: &str, n: u64, session: &str, space: &str| Pr { repo: repo.into(), ..pr(n, "dev", session, space, "passing") };
+        let all = [one("acme/shop", 61, "t7", "Shop"), one("acme/shop", 62, "t7", "Shop"), one("acme/shop", 64, "t9", "Docs"), one("acme/docs", 7, "t9", "Docs")];
+        let (shop, yard) = (("Shop", "t7"), ("Yard", "t5"));
+        for ((space, session), title, answer, means) in [
+            (shop, "Merge #61 now?", "Yes, also merge https://github.com/acme/docs/pull/7", vec![61, 7, 62]),
+            (shop, "Merge #61 now?", "Yes, and close #7", vec![61, 62]),
+            (shop, "Which colour for the door?", "The one of #62", vec![62]),
+            (shop, "Which colour for the door?", "The one of #64", vec![64]),
+            (shop, "Which colour for the door?", "The one of https://github.com/acme/docs/pull/7", vec![7]),
+            (shop, "Which colour for the door in #61?", "The one of #62", vec![61, 62]),
+            (shop, "Which colour for the door?", "Blue", vec![]),
+            // No PR of its own is known, nor of its space.
+            (yard, "Merge it now?", "Yes, with #7", vec![7]),
+            (yard, "Which ticket first?", "#7", vec![]),
+        ] {
+            let d = Decision {
+                kind: Kind::Raised,
+                title: title.into(),
+                options: vec![Opt { label: answer.into(), ..Default::default() }],
+                space: Some(space.into()),
+                sessions: vec![Who::new(session, "web")],
+                hold: Some(Hold { by: "mac".into(), since_ms: 5, ..Default::default() }),
+                ..Default::default()
+            };
+            assert_eq!(d.merges_meant(&all).iter().map(|p| p.number).collect::<Vec<_>>(), means, "{title} | {answer}");
+            let mut b = Book { open: vec![d], ..Default::default() };
+            b.look_up_held(&all);
+            assert!(all.iter().all(|p| b.open[0].holds(p) == means.contains(&p.number)), "{title} | {answer}");
+        }
+        // Two of its space have that number: it is the one of its session.
+        let twice = [one("acme/till", 61, "t8", "Shop"), one("acme/shop", 61, "t7", "Shop")];
+        let d = Decision { title: "Which colour for the door in #61?".into(), space: Some("Shop".into()), sessions: vec![Who::new("t7", "web")], ..Default::default() };
+        assert_eq!(d.merges_meant(&twice).iter().map(|p| p.key()).collect::<Vec<_>>(), ["acme/shop#61"]);
     }
 
     /// A message that has other words for a merge: the PRs in the same sentence wait, and no others.
