@@ -266,10 +266,12 @@ fn same_words(a: &str, b: &str) -> bool {
     steady(a).trim() == steady(b).trim() || moved_up(a, b) || moved_up(b, a)
 }
 
-/// `gone` is `counts` once its countdown is gone, where the terminal is too
-/// low for all of it: what stood over the countdown moved down into its
-/// place, and a few more lines of the command's start show. All that was
-/// there still is, in the same order. Not for any other line that is new.
+/// `gone` may be `counts` once its countdown is gone, where the terminal is
+/// too low for all of it: what stood over the countdown moved
+/// down into its place, and a few more lines of the command's start show. All
+/// that was there still is, in the same order. Not for any other line that is
+/// new. The next prompt can look like that too: its card goes on by this, an
+/// answer doesn't (`same_command`).
 fn moved_up(counts: &str, gone: &str) -> bool {
     let Some((its, _)) = countdown(counts).filter(|_| countdown(gone).is_none()) else { return false };
     let lines = |s: &str| s.lines().map(ungutter).filter(|l| !l.is_empty()).map(String::from).collect::<Vec<_>>();
@@ -280,11 +282,12 @@ fn moved_up(counts: &str, gone: &str) -> bool {
 
 /// `new` is `old`'s dialog read again and asks nothing else: what could be
 /// read of a question both times is the same. (`redrawn` goes by the tabs'
-/// titles, and the session's next dialog can have the same ones.)
+/// titles, and the session's next dialog can have the same ones.) A prompt
+/// that shows more by now is it only by its command, as for an answer.
 pub fn same_dialog(old: &QuestionSet, new: &QuestionSet) -> bool {
     let unread = |a: &Tab, b: &Tab| a.question.trim().is_empty() || b.question.trim().is_empty();
     let no_options = |a: &Tab, b: &Tab| (a.options.is_empty() || b.options.is_empty()) && same_question(&a.question, &b.question);
-    redrawn(old, new) && (old.kind != "claude-ask" || old.tabs.iter().zip(&new.tabs).all(|(a, b)| unread(a, b) || no_options(a, b) || same_tab(a, b)))
+    redrawn(old, new) && same_command(old, new) && (old.kind != "claude-ask" || old.tabs.iter().zip(&new.tabs).all(|(a, b)| unread(a, b) || no_options(a, b) || same_tab(a, b)))
 }
 
 /// Answers given to `old` are good for `new`: it is the same dialog, about the
@@ -1305,6 +1308,35 @@ pub trait Term {
     fn went_on(&mut self) -> bool {
         false
     }
+    /// It shows more of its start than the prompt the answer is for: that one all the same, by its command. Not where
+    /// nobody can tell.
+    fn same_one(&mut self) -> bool {
+        false
+    }
+}
+
+impl<T: Term + ?Sized> Term for Box<T> {
+    fn read(&mut self) -> String {
+        (**self).read()
+    }
+    fn keys(&mut self, keys: &[&str]) -> Result<()> {
+        (**self).keys(keys)
+    }
+    fn paste(&mut self, text: &str) -> Result<()> {
+        (**self).paste(text)
+    }
+    fn settle(&mut self) {
+        (**self).settle()
+    }
+    fn free(&mut self) -> Result<()> {
+        (**self).free()
+    }
+    fn went_on(&mut self) -> bool {
+        (**self).went_on()
+    }
+    fn same_one(&mut self) -> bool {
+        (**self).same_one()
+    }
 }
 
 /// The real terminal, through `hc`.
@@ -1348,6 +1380,9 @@ impl Term for Hc {
         crate::hc::free(&self.address)
     }
 }
+
+/// Why no key goes in: this prompt may be another one than the answer is for.
+const SHOWS_MORE: &str = "more of its start shows now, and it may be another one; nothing pressed: read it and press again";
 
 /// Where the driver stopped, and why.
 #[derive(Debug, Clone, PartialEq)]
@@ -1573,18 +1608,21 @@ pub fn drive(term: &mut dyn Term, set: &QuestionSet, answers: &[Answer], submit:
         // too: the same prompt all the same.)
         let same = |x: &Screen| x.question == set.tabs[0].question && steady(&x.detail) == steady(&set.detail);
         let before = parse_screen(&term.read());
-        // (Too tall for its terminal, it shows more of its start with the countdown gone: this one, if it was a moment ago.)
+        // (Too tall for its terminal, it shows more of its start with the countdown gone. So may the next one, which came
+        // while the key before this look waited: its command says which it is, or nobody does.)
         let taller = |x: &Screen| x.question == set.tabs[0].question && first.as_ref().is_some_and(|f| same(f) && moved_up(&f.detail, &x.detail));
-        let detail = match before.filter(|x| same(x) || taller(x)) {
-            Some(x) => steady(&x.detail),
-            None => return Err(Stopped { step, message: "the prompt on screen isn't this one; nothing pressed".into() }),
+        let detail = match before {
+            Some(x) if same(&x) => steady(&x.detail),
+            Some(x) if taller(&x) && term.same_one() => steady(&x.detail),
+            Some(x) if taller(&x) => return Err(Stopped { step, message: SHOWS_MORE.into() }),
+            _ => return Err(Stopped { step, message: "the prompt on screen isn't this one; nothing pressed".into() }),
         };
         let same = |x: &Screen| x.question == set.tabs[0].question && (steady(&x.detail) == detail || moved_up(&set.detail, &x.detail));
         term.keys(&[&n]).map_err(|e| Stopped { step: step.clone(), message: e.to_string() })?;
         term.settle();
         // Some menus act on the number at once; others move the cursor and wait for Enter. Claude Code's own prompt is one
         // of the first: when it still shows, its screen is slow, or it is the next one. So it is waited for, and where the
-        // start is out of sight no Enter goes in at all.
+        // start is out of sight no Enter goes in at all. (Nor into any that shows more by now.)
         let own = claudes && first.as_ref().is_some_and(|x| x.kind == "permission");
         let mut waits = if own { 8 } else { 0 };
         let there = loop {
@@ -1596,7 +1634,7 @@ pub fn drive(term: &mut dyn Term, set: &QuestionSet, answers: &[Answer], submit:
             }
             term.settle();
         };
-        if own && set.cut {
+        if own && set.cut || steady(&there.detail) != detail {
             return Err(Stopped { step, message: format!("a prompt with the same lines is still there after {n}; nothing more pressed") });
         }
         if there.cursor() != n.parse().ok() {
@@ -8211,8 +8249,13 @@ pub(crate) mod countdown {
             let (counts, gone) = (read(&tall(n, &step, lines)), read(&tall(n, &step, "")));
             let what = format!("{n} lines, {lines}");
             assert!(withdraws_ms(&counts).is_some() && withdraws_ms(&gone).is_none(), "{what}");
-            assert!(redrawn(&counts, &gone) && same_dialog(&counts, &gone) && redrawn(&gone, &counts), "{what}: {}\n--\n{}", counts.detail, gone.detail);
+            assert!(redrawn(&counts, &gone) && redrawn(&gone, &counts), "{what}: {}\n--\n{}", counts.detail, gone.detail);
             let (yes, known) = ([Answer { tab: 0, choice: json!(0), attachments: vec![] }], |s: &QuestionSet| QuestionSet { command: "make".into(), ..s.clone() });
+            // (Only one whose start is out of sight has more of it to show. The next one can look like that: which it is, its command says.)
+            let more = steady(&counts.detail).trim() != gone.detail.trim();
+            assert!(counts.cut || !more, "{what}: {}\n--\n{}", counts.detail, gone.detail);
+            assert!(same_dialog(&known(&counts), &known(&gone)) && same_dialog(&counts, &gone) != more, "{what}");
+            assert!(!same_dialog(&known(&counts), &QuestionSet { command: "make all".into(), ..gone.clone() }), "{what}");
             assert!(answers_still_fit(&known(&counts), &known(&gone), &yes), "{what}");
             assert_eq!(answers_still_fit(&counts, &gone, &yes), steady(&counts.detail) == gone.detail, "{what}: more of it shows than there was to read");
             assert_eq!(chosen_on_screen(&counts, &tall(n, &step, "")), None, "{what}");
@@ -8247,6 +8290,14 @@ pub(crate) mod countdown {
             assert!(!counts.cut && !other.cut, "{n}: {}", counts.detail);
             assert!(!redrawn(&counts, &other), "{n} lines, said {said}, {lines}:\n{}\n-- and --\n{}", counts.detail, other.detail);
             assert!(!answers_still_fit(&counts, &other, &[Answer { tab: 0, choice: json!(0), attachments: vec![] }]), "{n}");
+            // Nor is one too tall for the terminal that ends with all that this one says.
+            let ends = |i: usize| match (i + n).checked_sub(40) {
+                Some(0) => "Look at the results".to_string(),
+                Some(i) => step(i),
+                None => format!("rm -rf build/{i}"),
+            };
+            let other = drawn(40, &ends, "");
+            assert!(other.cut && other.detail.contains(&step(n)) && !redrawn(&counts, &other), "{n} lines, said {said}, {lines}:\n{}", other.detail);
         }
     }
 
@@ -8295,6 +8346,8 @@ pub(crate) mod countdown {
             then: String,
             by_first: bool,
             enter: bool,
+            /// Its command says that it is the same one.
+            known: bool,
             freed: bool,
             keys: Vec<String>,
         }
@@ -8317,12 +8370,24 @@ pub(crate) mod countdown {
                 self.freed = true;
                 Ok(())
             }
+            fn same_one(&mut self) -> bool {
+                self.known
+            }
         }
         let yes = [Answer { tab: 0, choice: json!(0), attachments: vec![] }];
         for (n, lines) in [7, 9, 10, 12, 30].into_iter().flat_map(|n| DRAWN.map(|l| (n, l))) {
-            let term = |then: String, by_first, enter| Tall { counts: tall(n, &step, lines), then, by_first, enter, freed: false, keys: vec![] };
+            let term = |then: String, by_first, enter| Tall { counts: tall(n, &step, lines), then, by_first, enter, known: true, freed: false, keys: vec![] };
             let set = read(&tall(n, &step, lines));
+            let more = steady(&set.detail).trim() != read(&tall(n, &step, "")).detail.trim();
             for (by_first, enter) in [(true, false), (true, true), (false, false), (false, true)] {
+                // Nobody can tell that it is the same one: nothing goes in where more of it shows.
+                let mut t = Tall { known: false, ..term(tall(n, &step, ""), by_first, enter) };
+                let went = drive(&mut t, &set, &yes, true).map_err(|e| e.message);
+                if by_first && more {
+                    assert_eq!((went, t.keys.len()), (Err(SHOWS_MORE.to_string()), 0), "{n} lines, {lines}");
+                } else {
+                    assert_eq!((went.is_ok(), t.keys[0].as_str()), (!enter || !set.cut, "1"), "{went:?}: {n} lines, {by_first} {enter} {lines}");
+                }
                 let mut t = term(tall(n, &step, ""), by_first, enter);
                 let went = drive(&mut t, &set, &yes, true);
                 // (One of Claude Code's that waits for Enter, its start out of sight: none goes in. Codex's gets it.)
@@ -8332,8 +8397,10 @@ pub(crate) mod countdown {
                 t.counts = t.counts.replace('❯', "›");
                 // (No key goes before its number.)
                 t.by_first = false;
-                drive(&mut t, &set, &yes, true).unwrap_or_else(|e| panic!("{e}: {n} lines, {enter} {lines}"));
-                assert_eq!(t.keys, if enter { vec!["1", "enter"] } else { vec!["1"] }, "{n} lines, {lines}");
+                // (Nor does an Enter go into one that shows more after its number.)
+                let went = drive(&mut t, &set, &yes, true);
+                assert_eq!(went.is_ok(), !enter || !more, "{went:?}: {n} lines, {enter} {lines}");
+                assert_eq!(t.keys, if enter && !more { vec!["1", "enter"] } else { vec!["1"] }, "{n} lines, {lines}");
             }
             // Another prompt by then gets nothing; nor does this one, when the card's was another before the key already.
             let last = |i: usize| if i == n { "rm -rf build".to_string() } else { step(i) };

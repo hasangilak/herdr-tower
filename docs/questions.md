@@ -141,7 +141,11 @@ begun, and on however many lines a narrow terminal draws it, it is the same
 prompt with the same id (`questions::steady`). One too tall for its terminal
 shows a few more lines of its start in the countdown's place: the same prompt
 read again (`questions::redrawn`), so its card goes on. An answer from a card ends it
-too, with the key that goes before every answer, and goes in all the same.
+too, with the key that goes before every answer, and goes in all the same. Where
+more lines show after that key, the prompt is looked at once more: its command
+has to say that it is still the one the answer is for (`Asks::is_still`). Where
+the command isn't known, nothing is typed. The card has the new lines and says
+so, and the next press goes in.
 
 An answer is for the command it was given for (`questions::same_command`).
 Two commands can end the same, and all that shows of both in a low terminal is

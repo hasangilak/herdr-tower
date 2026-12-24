@@ -45,6 +45,8 @@ type Screen = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 type Finds = Arc<dyn Fn(&str) -> hc::Lookup + Send + Sync>;
 type Looks = Arc<dyn Fn(&str) -> Shown + Send + Sync>;
 type Types = Arc<dyn Fn(&str, &str) -> Result<()> + Send + Sync>;
+/// A session's terminal, for the keys that answer its dialog.
+type Keys = Arc<dyn Fn(&str) -> Box<dyn questions::Term> + Send + Sync>;
 /// Writes a line in the history.
 type Record = Arc<dyn Fn(crate::history::Entry) + Send + Sync>;
 /// The user's own words in an answer became a request in a session (its
@@ -934,6 +936,7 @@ pub struct Asks {
     /// A reply's way into its session; tests give their own.
     finds: Finds,
     types: Types,
+    keys: Keys,
     /// Writes a line in the history (tests keep what it would have been).
     record: Record,
     /// What of an answer is a request there; tests keep it.
@@ -1076,6 +1079,7 @@ impl Asks {
             looks: Arc::new(look),
             finds: Arc::new(hc::lookup),
             types: Arc::new(type_into),
+            keys: Arc::new(|address: &str| Box::new(questions::Hc { address: address.into() })),
             record: Arc::new(|e: crate::history::Entry| {
                 // Tests never write the history.
                 if !cfg!(test) {
@@ -2524,7 +2528,7 @@ impl Asks {
                             set.scores = old.scores.clone();
                         }
                         // (Not when that was about a command that may be another's.)
-                        set.recommendations = old.recommendations.as_ref().filter(|_| !questions::command_lost(&old, &set)).map(|recs| {
+                        set.recommendations = old.recommendations.as_ref().filter(|_| questions::same_command(&old, &set)).map(|recs| {
                             recs.iter().filter(|r| matches!((old.tabs.get(r.tab), set.tabs.get(r.tab)), (Some(a), Some(b)) if questions::same_tab(a, b))).cloned().collect()
                         });
                     }
@@ -3834,7 +3838,13 @@ impl Asks {
             return true;
         }
         looked.set(std::time::Instant::now());
-        !matches!((self.looks)(&now.session), Shown::Dialog(n) if !questions::redrawn(now, &n) || questions::command_lost(now, &n))
+        !matches!((self.looks)(&now.session), Shown::Dialog(n) if !questions::same_dialog(now, &n))
+    }
+
+    /// The session's prompt is still `now`, by its command: more of it shows than a moment ago, and the lines alone say
+    /// that of the next one too. Looked at now, however short ago the last look was.
+    fn is_still(&self, now: &QuestionSet) -> bool {
+        !now.command.is_empty() && matches!((self.looks)(&now.session), Shown::Dialog(n) if n.command == now.command && questions::same_dialog(now, &n))
     }
 
     /// The answer to `now` went in, and a prompt with its lines shows: the next one. Its command says so, or that of
@@ -3987,7 +3997,7 @@ impl Asks {
             // in), nothing more goes in: not a key, not a word.
             let id = now.id.clone();
             let open = || (!tracked || self.get(&id).is_some()) && self.stands_still(&now, &looked);
-            let mut term = Guarded { term: questions::Hc { address: address.clone() }, open: &open, went_on: &|| self.next_shows(&now) };
+            let mut term = Guarded { term: (self.keys)(&address), open: &open, went_on: &|| self.next_shows(&now), same_one: &|| self.is_still(&now) };
             questions::drive(&mut term, &now, &answers, submit)
         });
         match result {
@@ -4023,6 +4033,13 @@ impl Asks {
                 // Its card says so too: who pressed there hears it once, and not at all when they are gone by then.
                 if tracked && !auto && let Some(d) = self.decisions.get() {
                     d.stopped(&now.id, if now.name.is_empty() { &address } else { &now.name }, &stop.message);
+                }
+                // What shows there by now is on the card at once: the next press is for that.
+                if tracked && let Shown::Dialog(n) = (self.looks)(&address) {
+                    let shown = self.upsert(*n);
+                    if shown.replaces.as_ref() == Some(&now.id) {
+                        on.clone_from(&shown.id);
+                    }
                 }
                 bail!("stopped at {}", stop)
             }
@@ -4103,6 +4120,7 @@ struct Guarded<'a, T: questions::Term> {
     term: T,
     open: &'a dyn Fn() -> bool,
     went_on: &'a dyn Fn() -> bool,
+    same_one: &'a dyn Fn() -> bool,
 }
 
 impl<T: questions::Term> Guarded<'_, T> {
@@ -4135,6 +4153,9 @@ impl<T: questions::Term> questions::Term for Guarded<'_, T> {
     }
     fn went_on(&mut self) -> bool {
         (self.went_on)()
+    }
+    fn same_one(&mut self) -> bool {
+        (self.same_one)()
     }
 }
 
@@ -10993,7 +11014,7 @@ pub(super) mod tests {
             });
             let looked = std::cell::Cell::new(std::time::Instant::now() - std::time::Duration::from_millis(waited_ms));
             let open = || a.stands_still(&one, &looked);
-            let mut term = Guarded { term: Keys(screen.clone(), vec![], 0), open: &open, went_on: &|| false };
+            let mut term = Guarded { term: Keys(screen.clone(), vec![], 0), open: &open, went_on: &|| false, same_one: &|| false };
             let went = questions::drive(&mut term, &one, &ans0(), true);
             assert_eq!((went.is_ok(), term.term.1.len()), (typed, usize::from(typed)), "{waited_ms} ms: {went:?}");
             assert_eq!(looks.load(Ordering::SeqCst), u64::from(waited_ms > 0), "{waited_ms} ms");
@@ -11015,7 +11036,7 @@ pub(super) mod tests {
             let s = shows.clone();
             a.looks = Arc::new(move |_: &str| Shown::Dialog(Box::new(s.clone())));
             let screen = if what.starts_with("Codex") { screen.replace('❯', "›") } else { screen.clone() };
-            let mut term = Guarded { term: Keys(screen, vec![], looks), open: &|| true, went_on: &|| a.next_shows(is) };
+            let mut term = Guarded { term: Keys(screen, vec![], looks), open: &|| true, went_on: &|| a.next_shows(is), same_one: &|| false };
             let r = questions::drive(&mut term, is, &ans0(), true);
             assert_eq!((term.term.1, r.is_ok()), (keys.into_iter().map(String::from).collect(), went), "{what}: {r:?}");
         }
@@ -11088,11 +11109,167 @@ pub(super) mod tests {
             let recs = json!([{ "tab": 0, "options": [{ "label": "Yes", "why": "it only lists", "choice": 0 }] }]);
             let _ = a.recommend(&one.id, &recs, Some("auto"), "it only lists", false);
             if !warns {
-                until("it is the user's", || open(&a).state.decision == Decision::Escalated);
+                // (Theirs at once, as one that can't be read whole; and then for what became of the yes.)
+                until("it is the user's, and says why", || open(&a).state.decision == Decision::Escalated && open(&a).reason.contains("isn't known any more"));
                 let now = open(&a);
                 assert_eq!((&now.state.phase, now.id != one.id, now.does.is_none(), now.recommendations.is_none()), (&Phase::Open, true, true, true));
-                assert!(now.reason.contains("isn't known any more"), "{}", now.reason);
             }
+        }
+    }
+
+    /// The key before an answer ends the countdown of its prompt, and one too tall for its terminal shows more of its
+    /// start then. So does the next one, when the first went as that key waited for the terminal. The command says which
+    /// it is. Where it isn't known, nothing is typed: the card has the new lines and says so, and the next press goes in.
+    #[test]
+    fn a_prompt_that_shows_more_by_now_gets_an_answer_only_by_its_command() {
+        use questions::countdown::{DRAWN, tall};
+        /// What shows and what is read of it, and the same once F12 went in; the keys that did. Whether that key came back in time.
+        struct At(String, Shown0, Option<(String, Shown0)>, Vec<String>, bool);
+        type Shown0 = Option<QuestionSet>;
+        struct There(Arc<Mutex<At>>);
+        impl questions::Term for There {
+            fn read(&mut self) -> String {
+                self.0.lock().unwrap().0.clone()
+            }
+            fn keys(&mut self, keys: &[&str]) -> Result<()> {
+                let mut at = self.0.lock().unwrap();
+                at.3.extend(keys.iter().map(|k| k.to_string()));
+                (at.0, at.1) = ("\u{23fa} Bash(Look at the results)\n".into(), None);
+                Ok(())
+            }
+            fn paste(&mut self, _: &str) -> Result<()> {
+                bail!("nothing to paste")
+            }
+            fn free(&mut self) -> Result<()> {
+                let mut at = self.0.lock().unwrap();
+                at.3.push("f12".into());
+                if let Some((screen, set)) = at.2.take() {
+                    (at.0, at.1) = (screen, set);
+                }
+                if at.4 { Ok(()) } else { bail!("hc keys took longer than 60s") }
+            }
+        }
+        let lost = |s: &QuestionSet| QuestionSet { command: String::new(), dir: String::new(), held: String::new(), ..s.clone() };
+        // (Not one of Claude Code's own warning: that is never the tower's to answer.)
+        let of = |first: &str, over: Option<usize>, ends: &str| {
+            let line = |i: usize| match over {
+                _ if i == 1 => first.to_string(),
+                Some(n) if i <= n => format!("rm -rf build/{i}"),
+                _ => format!("echo \"line {i} of the list\""),
+            };
+            let screen = tall(40, &line, ends).replace(&format!("│ {WARNED}"), "This command requires approval");
+            let mut set = questions::build("t37", "app", false, &questions::parse_screen(&screen).unwrap(), None, "", "");
+            let command = (1..=40).map(line).collect::<Vec<_>>().join("\n");
+            questions::set_command(&mut set, crate::calls::Call { command, dir: "/tmp/shop".into(), ..Default::default() });
+            (screen, set)
+        };
+        for ends in DRAWN {
+            let (counts, one) = of("node scripts/list.js", None, ends);
+            let (gone, taller) = of("node scripts/list.js", None, "");
+            // The next one: another start, and what is new to see of it is another too.
+            let over = (1..=40).find(|i| one.detail.contains(&format!("line {i} "))).unwrap() - 1;
+            let (next, two) = of("node scripts/seed.js --all", Some(over), "");
+            assert!(questions::redrawn(&lost(&one), &lost(&two)) && two.detail.contains("rm -rf build") && !one.detail.contains("rm -rf"), "{}", two.detail);
+            let start = |set: &QuestionSet, then: (&String, &QuestionSet), by_user: bool| {
+                let (mut a, d, user, _) = recording(None);
+                let at = Arc::new(Mutex::new(At(counts.clone(), Some(set.clone()), Some((then.0.clone(), Some(then.1.clone()))), vec![], true)));
+                let (s, k) = (at.clone(), at.clone());
+                a.looks = Arc::new(move |_: &str| s.lock().unwrap().1.clone().map_or(Shown::Nothing, |s| Shown::Dialog(Box::new(s))));
+                a.keys = Arc::new(move |_: &str| Box::new(There(k.clone())));
+                a.upsert(set.clone());
+                // (One whose command isn't known is theirs at once.)
+                if by_user && !set.command.is_empty() {
+                    escalate_perm(&a, set);
+                }
+                (a, d, user, at)
+            };
+            let open = |a: &Asks| a.list().into_iter().find(|s| s.session == "t37").unwrap();
+            let keys = |at: &Arc<Mutex<At>>| at.lock().unwrap().3.join(" ");
+            // Which command it is isn't known: refused once, whether it is the next one or only shows more. Its card goes on
+            // with what shows, says so, and the next press goes in.
+            for (what, then) in [("the next one", (&next, &lost(&two))), ("the same one", (&gone, &lost(&taller)))] {
+                let set = lost(&one);
+                let (a, d, user, at) = start(&set, then, true);
+                let (card, told) = (d.for_question(&set.id)[0].clone(), user.lock().unwrap().len());
+                let e = a.answer(&set.id, &ans0(), true).unwrap_err().to_string();
+                assert!(e.starts_with("stopped at the prompt: more of its start shows now") && e.contains("press again"), "{what}: {e}");
+                assert_eq!(keys(&at), "f12", "{what}");
+                let now = open(&a);
+                assert_eq!((&now.id, &now.detail, &now.state.phase, now.state.decision), (&then.1.id, &then.1.detail, &Phase::Open, Decision::Escalated), "{what}");
+                assert_eq!((d.for_question(&now.id), open_decisions(&a), user.lock().unwrap().len()), (vec![card.clone()], 1, told), "{what}");
+                let why = d.get(&card).unwrap().again.unwrap().why;
+                assert!(why.starts_with("Your answer to app didn't go in (more of its start shows now") && why.contains("press again"), "{what}: {why}");
+                // (Pressed on what it showed before: that isn't what shows.)
+                assert!(a.answer(&set.id, &ans0(), true).unwrap_err().to_string().contains("the questions changed") && keys(&at) == "f12", "{what}");
+                a.answer(&now.id, &ans0(), true).unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(keys(&at), "f12 f12 1", "{what}");
+            }
+            // It is known: one press, also when the last look was a moment ago. For the next one that press is none.
+            let (a, _, _, at) = start(&one, (&gone, &taller), true);
+            a.answer(&one.id, &ans0(), true).unwrap();
+            assert_eq!(keys(&at), "f12 1");
+            for (what, then) in [("known", &two), ("not found yet", &lost(&two)), ("the same one's, not found", &lost(&taller))] {
+                let screen = if what.starts_with("the same") { &gone } else { &next };
+                for by_user in [true, false] {
+                    let (a, d, _, at) = start(&one, (screen, then), by_user);
+                    let card = d.for_question(&one.id).first().cloned();
+                    if by_user {
+                        let e = a.answer(&one.id, &ans0(), true).unwrap_err().to_string();
+                        assert!(e.contains("more of its start shows now"), "{what}: {e}");
+                    } else {
+                        // The tower's own yes: nothing typed, and it isn't tried again.
+                        let recs = json!([{ "tab": 0, "options": [{ "label": "Yes", "why": "it only lists", "choice": 0 }] }]);
+                        let _ = a.recommend(&one.id, &recs, Some("auto"), "it only lists", false);
+                        until("it was tried", || a.get(&one.id).is_none());
+                        a_moment();
+                    }
+                    assert_eq!(keys(&at), "f12", "{what}, {by_user}");
+                    let now = open(&a);
+                    assert_eq!((&now.command, now.does.is_none(), now.recommendations.is_none(), &now.state.phase), (&then.command, true, true, &Phase::Open), "{what}, {by_user}");
+                    if then.command.is_empty() {
+                        until("it is the user's", || open(&a).state.decision == Decision::Escalated);
+                    } else {
+                        // A prompt of its own, that nobody said anything about.
+                        assert_eq!(now.state.decision, Decision::Deciding, "{what}, {by_user}");
+                        assert!(card.is_none_or(|c| !d.for_question(&now.id).contains(&c) && d.get(&c).unwrap().closed_ms.is_some()), "{what}, {by_user}");
+                    }
+                    a_moment();
+                    assert_eq!((keys(&at).as_str(), a.list().len()), ("f12", 1), "{what}, {by_user}");
+                }
+            }
+            // And where it isn't known as the tower's yes comes, not even F12 goes in.
+            let (a, d, _, at) = start(&one, (&gone, &taller), false);
+            at.lock().unwrap().1 = Some(lost(&one));
+            let recs = json!([{ "tab": 0, "options": [{ "label": "Yes", "why": "it only lists", "choice": 0 }] }]);
+            let _ = a.recommend(&one.id, &recs, Some("auto"), "it only lists", false);
+            until("it is the user's", || open(&a).state.decision == Decision::Escalated);
+            a_moment();
+            assert_eq!((keys(&at).as_str(), open(&a).state.phase, open_decisions(&a)), ("", Phase::Open, 1));
+            assert_eq!(d.for_question(&open(&a).id).len(), 1);
+            // That key didn't come back, and ended the countdown all the same: the user's, by the lines it has now, and once.
+            let (a, d, _, at) = start(&one, (&gone, &taller), false);
+            at.lock().unwrap().4 = false;
+            let _ = a.recommend(&one.id, &recs, Some("auto"), "it only lists", false);
+            until("it is the user's", || open(&a).state.decision == Decision::Escalated);
+            a_moment();
+            let now = open(&a);
+            assert_eq!((keys(&at).as_str(), &now.id, &now.command, open_decisions(&a)), ("f12", &taller.id, &one.command, 1));
+            assert!(now.reason.contains("answering it didn't work") && d.for_question(&now.id).len() == 1, "{}", now.reason);
+            // What was suggested for it isn't for one that shows more, unless its command says that it is the same.
+            for (was, is, kept) in [(lost(&one), lost(&taller), false), (one.clone(), taller.clone(), true), (one.clone(), lost(&taller), false)] {
+                let (a, ..) = recording(None);
+                let it: Vec<questions::TabRecs> = serde_json::from_value(recs.clone()).unwrap();
+                a.upsert(QuestionSet { recommendations: Some(it), ..was });
+                assert!(a.list()[0].recommendations.is_some());
+                let now = a.upsert(is);
+                assert_eq!((now.replaces.as_ref(), now.recommendations.is_some_and(|r| !r.is_empty())), (Some(&one.id), kept));
+            }
+            // The next one is short enough to show whole, and is the end of this one: not this one by its lines.
+            let whole = QuestionSet { cut: false, detail: format!("Look at the results\n{}", questions::steady(&one.detail)), ..lost(&one) };
+            assert!(questions::redrawn(&one, &whole), "{}", whole.detail);
+            at.lock().unwrap().1 = Some(whole);
+            let looked = std::cell::Cell::new(std::time::Instant::now() - 2 * LOOK_AGAIN);
+            assert!(!a.stands_still(&one, &looked) && !a.is_still(&one));
         }
     }
 
@@ -11691,12 +11868,12 @@ pub(super) mod tests {
         }
         let set = perm(PERM);
         let closed = || false;
-        let mut term = Guarded { term: Fake { screen: fixture("claude-permission.txt"), keys: vec![] }, open: &closed, went_on: &|| false };
+        let mut term = Guarded { term: Fake { screen: fixture("claude-permission.txt"), keys: vec![] }, open: &closed, went_on: &|| false, same_one: &|| false };
         let stop = questions::drive(&mut term, &set, &ans0(), true).unwrap_err();
         assert!(stop.message.contains("answered in its terminal"), "{stop}");
         assert!(term.term.keys.is_empty(), "not a key");
         let open = || true;
-        let mut term = Guarded { term: Fake { screen: fixture("claude-permission.txt"), keys: vec![] }, open: &open, went_on: &|| false };
+        let mut term = Guarded { term: Fake { screen: fixture("claude-permission.txt"), keys: vec![] }, open: &open, went_on: &|| false, same_one: &|| false };
         questions::drive(&mut term, &set, &ans0(), true).unwrap();
         assert_eq!(term.term.keys, ["1"], "while it is open, its answer goes in");
         // Its terminal isn't free yet: the answer says so, and not a key goes in.
@@ -11715,7 +11892,7 @@ pub(super) mod tests {
                 bail!("not free")
             }
         }
-        let stop = questions::drive(&mut Guarded { term: Busy, open: &open, went_on: &|| false }, &set, &ans0(), true).unwrap_err();
+        let stop = questions::drive(&mut Guarded { term: Busy, open: &open, went_on: &|| false, same_one: &|| false }, &set, &ans0(), true).unwrap_err();
         assert_eq!(stop.message, "not free; nothing pressed");
 
         // The next permission prompt (another command) is no redraw of this one: what was
