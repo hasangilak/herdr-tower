@@ -31,8 +31,13 @@ use crate::hc::{self, Lookup};
 const ALONE_WITHIN: Duration = Duration::from_secs(40);
 /// Between the two looks at a shell before something is typed there.
 const LOOK_AGAIN_MS: u64 = 1_500;
-/// How long a shell is waited for that isn't at its prompt: most profiles are through by then.
+/// How long a shell is waited for that isn't at its prompt. Each round counts with both of its looks, also when the
+/// first one says no at once: then it is over after some 3 s. A longer profile is looked at again soon (`NotYet`).
 const READY_MS: u64 = 12_000;
+/// How long Herdr may take with the line that starts it: a second mostly, and 5 s where a program told it how it stood
+/// before. It holds a line for a minute where somebody is typing, and then puts it behind theirs: both would run as
+/// one. One that is given up before that never comes.
+const GIVEN_WITHIN: Duration = Duration::from_secs(10);
 /// How long the shell has to start the program it was given.
 const TAKES_MS: u64 = 15_000;
 /// How long the shell stands at its prompt again before what it was given is
@@ -308,19 +313,7 @@ impl Terminals for Real<'_> {
     }
 
     fn type_line(&self, address: &str, line: &str) -> Result<()> {
-        let clears = known().iter().any(|((a, _), k)| a == address && k.allowed(Instant::now()));
-        for args in [vec!["keys", address, "ctrl+c"], vec!["send", "--", address, line]] {
-            // Only on the user's own word is what stands there thrown away.
-            if args[0] == "keys" && !clears {
-                continue;
-            }
-            let out = hc::run(&args)?;
-            if out.code != 0 {
-                bail!("hc {}: {}{}", args[0], out.stderr.trim(), out.stdout.trim());
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        Ok(())
+        give(&|args, within| within.map_or_else(|| hc::run(args), |w| hc::run_for(args, w)), address, line)
     }
 
     fn make(&self) -> Result<String> {
@@ -330,6 +323,32 @@ impl Terminals for Real<'_> {
     fn sleep(&self, ms: u64) {
         std::thread::sleep(Duration::from_millis(ms));
     }
+}
+
+/// Gives the shell in `address` its `line`, with `run` for hc and how long it may take.
+fn give(run: &dyn Fn(&[&str], Option<Duration>) -> Result<hc::Output>, address: &str, line: &str) -> Result<()> {
+    let clears = known().iter().any(|((a, _), k)| a == address && k.allowed(Instant::now()));
+    for (args, within) in [(vec!["keys", address, "ctrl+c"], None), (vec!["send", "--", address, line], Some(GIVEN_WITHIN))] {
+        // Only on the user's own word is what stands there thrown away.
+        if args[0] == "keys" && !clears {
+            continue;
+        }
+        let out = match run(&args, within) {
+            // Held behind what somebody types there, or typed already: into a program they started meanwhile, or just
+            // slowly. So it is no `NotYet`, and the next try looks at what is there by then. Their word that what stood
+            // there may go is used up: what stands there now is newer.
+            Err(e) if within.is_some() => {
+                known().iter_mut().filter(|((a, _), _)| a == address).for_each(|(_, k)| k.allowed = None);
+                bail!("whether the line that starts it went in isn't known: {} in {address}", e.root_cause());
+            }
+            r => r?,
+        };
+        if out.code != 0 {
+            bail!("hc {}: {}{}", args[0], out.stderr.trim(), out.stdout.trim());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Ok(())
 }
 
 /// What is known of a shell's prompt: its terminal's address, and its process.
@@ -450,10 +469,12 @@ pub(crate) mod tests {
         pub(crate) did: RefCell<Vec<String>>,
         /// What stands there once a line was typed.
         after: Lookup,
+        /// Herdr wasn't through with the line in time.
+        given_up: bool,
     }
 
     pub(crate) fn fake(looks: Vec<Lookup>) -> Fake {
-        Fake { looks: RefCell::new(looks), under: Some(vec![]), held: Cell::new(false), prompts: RefCell::new(vec![Some("% ")]), did: RefCell::default(), after: Lookup::Found(term(&BARE, &CLAUDE, 100, Value::Null)) }
+        Fake { looks: RefCell::new(looks), under: Some(vec![]), held: Cell::new(false), prompts: RefCell::new(vec![Some("% ")]), did: RefCell::default(), after: Lookup::Found(term(&BARE, &CLAUDE, 100, Value::Null)), given_up: false }
     }
 
     impl Terminals for Fake {
@@ -478,7 +499,7 @@ pub(crate) mod tests {
         fn type_line(&self, address: &str, line: &str) -> Result<()> {
             self.did.borrow_mut().push(format!("typed into {address}: {line}"));
             *self.looks.borrow_mut() = vec![self.after.clone()];
-            Ok(())
+            if self.given_up { give(&|_, w| bail!("hc send took longer than {}s", w.unwrap().as_secs()), address, line) } else { Ok(()) }
         }
         fn make(&self) -> Result<String> {
             self.did.borrow_mut().push("made a terminal".into());
@@ -705,6 +726,68 @@ pub(crate) mod tests {
         assert!(go(&f).contains("didn't start it"));
         let f = Fake { after: Lookup::Gone, ..fake(vec![found(shell())]) };
         assert!(go(&f).contains("ended as it started"));
+    }
+
+    /// Somebody begins a line right after the second look: Herdr holds the tower's own for a minute, and puts it
+    /// behind theirs then.
+    #[test]
+    fn a_line_held_behind_the_users_never_comes() {
+        let stands = RefCell::new("% rm -r boats".to_string());
+        let herdr = |takes: u64| {
+            let stands = &stands;
+            move |args: &[&str], within: Option<Duration>| {
+                // (hc's own limit for a `send` is that minute too.)
+                if within.unwrap_or(Duration::from_secs(60)) < Duration::from_secs(takes) {
+                    bail!("hc {} took longer than {}s", args[0], within.unwrap().as_secs());
+                }
+                stands.borrow_mut().push_str(args[args.len() - 1]);
+                Ok(hc::Output { code: 0, stdout: String::new(), stderr: String::new() })
+            }
+        };
+        assert!(give(&herdr(60), "t-held", "cd /b && exec claude").is_err());
+        assert_eq!(*stands.borrow(), "% rm -r boats", "theirs alone");
+        // Where a program told its state before, it takes 5 s without anybody there.
+        stands.replace("% ".into());
+        give(&herdr(6), "t-held", "cd /b && exec claude").unwrap();
+        assert_eq!(*stands.borrow(), "% cd /b && exec claude");
+    }
+
+    /// The line was given up, and may be in all the same: nobody says that nothing was typed, and what is there by
+    /// then decides.
+    #[test]
+    fn a_line_given_up_may_be_in_and_is_looked_at_anew() {
+        let given_up = |after: Value| Fake { after: found(after), given_up: true, ..fake(vec![found(shell())]) };
+        for (after, then) in [(brain("idle"), "There"), (term(&BARE, &["cat"], 140, Value::Null), "no: cat runs in its terminal"), (shell(), "no: something of the user's")] {
+            let f = given_up(after);
+            let e = start(&f, "tower", "cd /b && exec claude").unwrap_err();
+            assert!(!not_typed(&e) && e.to_string() == "whether the line that starts it went in isn't known: hc send took longer than 10s in t1", "{e:#}");
+            *f.prompts.borrow_mut() = vec![Some("% rm -r boats")];
+            assert!(go(&f).starts_with(then), "{then}");
+            assert_eq!(f.did.borrow().len(), 1, "one line, whatever became of it");
+        }
+    }
+
+    /// The user's word is for what stood there as they gave it, not for what they begin after it.
+    #[test]
+    fn the_users_word_is_used_up_by_a_line_given_up() {
+        let line = fake(vec![found(shell())]);
+        *line.prompts.borrow_mut() = vec![Some("% rm -r boats")];
+        allow(&line, "t-word").unwrap();
+        let ran = RefCell::new(vec![]);
+        let herdr = |ok: bool| {
+            let ran = &ran;
+            move |args: &[&str], _: Option<Duration>| {
+                ran.borrow_mut().push(args[0].to_string());
+                if args[0] == "send" && !ok { bail!("hc send took longer than 10s") }
+                Ok(hc::Output { code: 0, stdout: String::new(), stderr: String::new() })
+            }
+        };
+        // (One that is in leaves it: a planner without a conversation is started twice.)
+        give(&herdr(true), "t-word", "x").unwrap();
+        assert!(give(&herdr(false), "t-word", "x").is_err());
+        assert_eq!(ran.take(), ["keys", "send", "keys", "send"]);
+        give(&herdr(true), "t-word", "x").unwrap();
+        assert_eq!(ran.take(), ["send"], "no ctrl+c over what they typed since");
     }
 
     #[test]
