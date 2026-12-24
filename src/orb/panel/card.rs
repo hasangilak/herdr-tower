@@ -933,7 +933,7 @@ impl Panel {
             // Never the second click of a double one, however late it is handled (macOS counts them by when they were made); ticks take each.
             let what = format!("{}\u{1e}{:?}", a.label, a.press);
             // Of a merge only the first click of a series: the second half of a double one never merges, though its first came too early.
-            let takes = if matches!(a.press, Press::Ask(Key::Show | Key::Change)) { Takes::Away } else if ticks { Takes::Each } else if matches!(a.press, Press::Merge(_)) { Takes::First } else { Takes::Once };
+            let takes = if matches!(a.press, Press::Show(_) | Press::Ask(Key::Show | Key::Change)) { Takes::Away } else if ticks { Takes::Each } else if matches!(a.press, Press::Merge(_)) { Takes::First } else { Takes::Once };
             let el = self.stands_for(takes, el, format!("answer-{}-{i}", d.id), (i < 9).then_some(i), what, cx, move |this, cx| this.press_answer(&d2, i, press.clone(), cx));
             if row {
                 col = col.child(el.w_full());

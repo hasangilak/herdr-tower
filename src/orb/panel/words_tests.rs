@@ -4,7 +4,7 @@
 use gpui::{ScrollDelta, TestAppContext, size};
 use serde_json::{Value, json};
 
-use super::super::clicks::{EVERY, READ, Win, merge, pr, question, wait};
+use super::super::clicks::{EVERY, READ, Win, merge, pr, question, set, wait};
 use super::super::held::News;
 use super::super::{H, W};
 use super::*;
@@ -262,6 +262,37 @@ fn the_text_comes_back_for_a_press_on_the_last_answer(cx: &mut TestAppContext) {
             assert_eq!(told(&mut w), Some(No::Unread), "{full} {n}");
             w.draw();
             assert!(w.at("words").expect("the text").top() >= list.top(), "{full} {n}: the text is out of view");
+        }
+    }
+}
+
+/// What gives no answer yet needs no reading by its number either, as by a click: a tick, and the way to its session.
+#[gpui::test]
+fn a_number_that_answers_nothing_needs_no_reading(cx: &mut TestAppContext) {
+    for (look, full) in NEW {
+        for (what, ticks, there, goes) in [("an answer", false, false, false), ("a tick", true, false, true), ("the way to its session", false, true, true)] {
+            let mut d = long("d1", 24, GONE);
+            // (An older tower says of the dialog alone that it is only for its session.)
+            (d["question_id"], d["options"]) = (json!("q-d1"), json!([]));
+            let mut s = set("d1", "claude-ask", 1, ticks);
+            if ticks {
+                s["recommendations"] = json!(null);
+            }
+            if there {
+                (s["cut"], s["recommendations"]) = (json!(true), json!(null));
+                s["title"] = json!("Which of them? They are in the archive, and nobody asked for them since the sale. ".repeat(24));
+            }
+            // (The card comes with its dialog.)
+            let mut w = open(cx, "numbers", look, full, vec![question("d0")], vec![]);
+            w.asks(d, s);
+            for _ in 0..3 {
+                wait(READ);
+                w.draw();
+            }
+            assert!(!read(&mut w), "{full} {what}: it is all there");
+            let counts = w.panel.update(w.cx, |p, cx| p.key_counts(0, cx));
+            assert_eq!(counts, Some(goes), "{full} {what}: {:?}", told(&mut w));
+            assert_eq!(told(&mut w), if goes { None } else { Some(No::Unread) }, "{full} {what}");
         }
     }
 }

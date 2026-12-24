@@ -119,6 +119,8 @@ struct Mark {
     shown: bool,
     what: String,
     key: Option<usize>,
+    /// It gives the card's answer (`Panel::gives_answer`).
+    answers: bool,
     /// Since when it stands there and says this, and what was before that.
     since: Instant,
     was: No,
@@ -201,10 +203,10 @@ impl Places {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn drawn(&mut self, id: SharedString, key: Option<usize>, what: String, bounds: Bounds<Pixels>, offset: f32, shown: bool, now: Instant) {
+    fn drawn(&mut self, id: SharedString, key: Option<usize>, answers: bool, what: String, bounds: Bounds<Pixels>, offset: f32, shown: bool, now: Instant) {
         let turned = self.turned;
         let since_when = self.marks.get(&id).map(|m| m.since);
-        let mark = |since, was, scrolled| Mark { bounds, offset, shown, what: what.clone(), key, since, was, scrolled, frame: self.frame };
+        let mark = |since, was, scrolled| Mark { bounds, offset, shown, what: what.clone(), key, answers, since, was, scrolled, frame: self.frame };
         let next = match self.marks.get(&id) {
             None => mark(now, No::New, None),
             Some(had) if had.what != what => mark(now, No::Changed, None),
@@ -411,15 +413,15 @@ impl Still {
         p.left.clear();
     }
 
-    /// Laid over the button `id`, which says `what` and answers to number `key`.
-    fn mark(&self, id: SharedString, key: Option<usize>, what: String) -> AnyElement {
+    /// Laid over the button `id`, which says `what` and answers to number `key`. `answers`: it gives the card's answer.
+    fn mark(&self, id: SharedString, key: Option<usize>, answers: bool, what: String) -> AnyElement {
         let places = self.0.clone();
         canvas(
             |_, window, _| f32::from(window.element_offset().y),
             move |bounds, offset, window, _| {
                 let seen = bounds.intersect(&window.content_mask().bounds);
                 let shown = seen.size.width > px(0.0) && seen.size.height * 2.0 >= bounds.size.height;
-                places.borrow_mut().drawn(id, key, what, bounds, offset, shown, Instant::now());
+                places.borrow_mut().drawn(id, key, answers, what, bounds, offset, shown, Instant::now());
             },
         )
         .absolute()
@@ -591,12 +593,22 @@ impl Panel {
         // It says its words under what the card asks: under another question the same "Yes" is another answer.
         let face = self.shown_face.as_ref().filter(|_| takes != Takes::Beside).map_or("", |(face, _)| face.as_str());
         let what = format!("{}\u{1d}{face}", what.into());
-        let waits = !takes.typed() && takes != Takes::Beside && self.still.young(&id) || matches!(takes, Takes::Once | Takes::First) && self.unread().is_some();
-        el.relative().when(waits, |el| el.opacity(WAITS)).child(self.still.mark(id.clone(), key, what)).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+        let waits = !takes.typed() && takes != Takes::Beside && self.still.young(&id) || !takes.typed() && self.gives_answer(takes) && self.unread().is_some();
+        el.relative().when(waits, |el| el.opacity(WAITS)).child(self.still.mark(id.clone(), key, self.gives_answer(takes), what)).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
             if this.counts(&id, ev, takes, cx) {
                 then(this, cx)
             }
         }))
+    }
+
+    /// A press of that kind gives the open card's answer: where it can't be taken back, its question is read first.
+    fn gives_answer(&self, takes: Takes) -> bool {
+        match takes {
+            Takes::Once | Takes::First => true,
+            // (What is typed on a merge card is a change for its session.)
+            Takes::Typed => self.held_open().is_some_and(|d| d.kind != Kind::Merge),
+            Takes::Each | Takes::Beside | Takes::Away | Takes::Reason => false,
+        }
     }
 
     /// Whether click `ev` on the open card's button `id` counts; says so when it doesn't.
@@ -607,13 +619,7 @@ impl Panel {
         };
         let counts = counts.and_then(|()| if self.fresh() && !takes.typed() && takes != Takes::Beside { Err(Some(No::Changed)) } else { Ok(()) });
         let counts = counts.and_then(|()| if takes != Takes::Beside && self.other_by_now(cx) { Err(Some(No::Changed)) } else { Ok(()) });
-        // (What is typed on a merge card is a change for its session.)
-        let answers = match takes {
-            Takes::Once | Takes::First => true,
-            Takes::Typed => self.held_open().is_some_and(|d| d.kind != Kind::Merge),
-            Takes::Each | Takes::Beside | Takes::Away | Takes::Reason => false,
-        };
-        let counts = counts.and_then(|()| self.unread().filter(|_| answers).map_or(Ok(()), |no| Err(Some(no))));
+        let counts = counts.and_then(|()| self.unread().filter(|_| self.gives_answer(takes)).map_or(Ok(()), |no| Err(Some(no))));
         // (Beside the card nothing of the card changed: the button itself came up there.)
         let counts = counts.map_err(|no| {
             no.map(|no| match (takes, no) {
@@ -651,7 +657,8 @@ impl Panel {
             other => other,
         };
         let counts = counts.and_then(|()| if self.fresh() || self.other_by_now(cx) { Err(No::Changed) } else { Ok(()) });
-        let counts = counts.and_then(|()| self.unread().map_or(Ok(()), Err));
+        let answers = self.still.0.borrow().there(&id).is_some_and(|m| m.answers);
+        let counts = counts.and_then(|()| self.unread().filter(|_| answers).map_or(Ok(()), Err));
         let counts = counts.map_err(|no| self.says_all(no, cx));
         match counts {
             Err(no) => self.not_sent(&id, no, cx),
@@ -743,7 +750,7 @@ mod tests {
             self.p.begin(self.start + Duration::from_millis(ms));
             for (i, (id, what, y)) in buttons.iter().enumerate() {
                 let b = Bounds::new(point(px(10.0), px(*y)), size(px(300.0), px(38.0)));
-                self.p.drawn(id.to_string().into(), Some(i), what.to_string(), b, offset, *y < 600.0, self.start + Duration::from_millis(ms));
+                self.p.drawn(id.to_string().into(), Some(i), true, what.to_string(), b, offset, *y < 600.0, self.start + Duration::from_millis(ms));
             }
         }
 
