@@ -616,6 +616,7 @@ pub(crate) mod tests {
             assert!(!is(7, other, false), "{other}");
         }
         assert!(!is(8, "~ % ", false), "another shell there");
+        assert!(!is(9, " \n", false), "one that shows nothing, and was never seen");
         // Only for a while, for that one shell.
         all.entry(("t1".into(), 7)).or_default().allowed = Some(now);
         assert!(known_empty(&mut all, ("t1", 7), "~ % rm -r boats", false, now + ALLOWED / 2));
@@ -662,6 +663,7 @@ pub(crate) mod tests {
             (0, 0, true, "bash"),
             (libc::ICANON | libc::ECHO, libc::ICRNL, false, "a profile, a loop, a `read`"),
             (libc::ICANON, libc::ICRNL, false, "`read -s`"),
+            (libc::ICANON, 0, false, "`read -s`, where enter is sent as it is (`stty -icrnl`)"),
             (libc::ECHO, libc::ICRNL, false, "`read -k 1`, as an update of the profile's asks"),
             (0, libc::ICRNL, false, "`read -s -k 1`"),
         ] {

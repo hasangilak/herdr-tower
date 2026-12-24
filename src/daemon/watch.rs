@@ -2334,12 +2334,33 @@ mod tests {
         assert_eq!(r.watches.unkeep(now - 7_200_000), Some(super::Had::Maybe));
         r.deliver_by(crate::tell::Level::Decisions, &brain(false));
         assert!(r.decisions.unsure_open().is_empty());
+        // They decide just as a look finds it in its transcript: their word counts.
+        struct Meanwhile<'a>(&'a super::Watches);
+        impl crate::daemon::brains::Hands for Meanwhile<'_> {
+            fn whose(&self, _: &str, _: Option<&str>) -> String {
+                "tower".into()
+            }
+            fn note(&self, _: Option<&str>, _: &str, _: bool) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn kept(&self, _: &Pending, _: &dyn Fn(&str, &str) -> bool) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn arrived(&self, _: &super::Going) -> Option<bool> {
+                let at = super::lock(&self.0.book).outbox[0].at_ms;
+                self.0.decide(at, true);
+                Some(true)
+            }
+        }
+        let (r, _said) = asked();
+        r.ask_unsure(&Meanwhile(&r.watches));
+        assert!(super::lock(&r.watches.book).outbox.first().is_some_and(|p| p.again && p.unsure.is_none()), "it goes in again");
         // Its transcript says so after all.
         let (r, _said) = asked();
         has.borrow_mut().push(going.text.clone());
         r.deliver_by(crate::tell::Level::Decisions, &brain(true));
         assert!(super::lock(&r.watches.book).outbox.is_empty() && r.decisions.unsure_open().is_empty());
-        assert_eq!(typed.take(), ["and paint them"; 3], "and it never went in twice");
+        assert_eq!(typed.take(), ["and paint them"; 4], "and it never went in twice");
     }
 
     /// hc said that it typed nothing, or it said nothing at all.
