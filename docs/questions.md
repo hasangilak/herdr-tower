@@ -859,12 +859,17 @@ key:
    ("Type something else") every key but Up, Down and Enter is typed, also while
    it is empty, and neither from there nor from `Next` do Left and Right go to
    another tab: the cursor goes up to an option first. Words that stand there
-   already may be the user's: nothing is typed behind them. The pasted words are
+   already may be the user's: nothing is typed behind them, also when they came
+   there while the tower was on its way to that row. The pasted words are
    ticked at once. On the review tab a number sends at once, so it takes Enter,
-   with the cursor on "Submit answers", after each tab's answer was compared
-   with its own line. One question of several choices has no review tab: `Submit`
-   under its options, once the ticks are as wanted. In a low window the cursor
-   walks to an option that is out of sight before it is chosen.
+   with the cursor on "Submit answers", after each tab's own line was held
+   against its answer: every option that was chosen, all of the user's own words,
+   and nothing else (`just_that`; emoji and such are left out of it, a terminal
+   may draw them in another way). Else nothing is sent, and the card says what
+   the review shows. One question of several choices has no review tab: `Submit`
+   under its options, once the ticks and the words that are in sight are as
+   wanted. In a low window the cursor walks to an option that is out of sight
+   before it is chosen.
 5. Menus (permission, plan, Codex): the option's number, and Enter if the
    number only moved the cursor; done when the prompt is gone. Claude Code's
    permission prompt takes the number at once, so one that still shows is

@@ -1483,6 +1483,9 @@ impl Term for Hc {
 /// Why no key goes in: this prompt may be another one than the answer is for.
 const SHOWS_MORE: &str = "more of its start shows now, and it may be another one; nothing pressed: read it and press again";
 
+/// Why no words of the card's go in: somebody types into their row at this moment.
+const ROW_TAKEN: &str = "somebody typed there just now; the words weren't added to that";
+
 /// Where the driver stopped, and why.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stopped {
@@ -1618,7 +1621,13 @@ fn send_one(term: &mut dyn Term, set: &QuestionSet, pick: Option<&Pick>) -> Resu
         press(term, "down", &step)?;
         s = expect(term, set, &step, "the cursor further down", |x| x.on_button || x.cursor() != was)?;
     }
-    let wrong = |o: &ScreenOpt| pick.is_some_and(|p| o.checked != Some(if o.n > set.tabs[0].options.len() { p.other.is_some() } else { p.options.contains(&(o.n - 1)) }));
+    // (Rows out of sight, in a low window, were looked at as they were ticked.)
+    let wrong = |o: &ScreenOpt| {
+        pick.is_some_and(|p| match (o.n > set.tabs[0].options.len(), &p.other) {
+            (true, Some(text)) => o.checked != Some(true) || drawn(&dialog::words(o)) != drawn(&clean_text(text)),
+            (own, _) => o.checked != Some(!own && p.options.contains(&(o.n - 1))),
+        })
+    };
     if !s.on_button || tab_index(&s, set) != Some(0) || s.options.iter().any(wrong) {
         return Err(Stopped { step, message: "the dialog doesn't show what was chosen, with the cursor on Submit; nothing sent".into() });
     }
@@ -1668,7 +1677,10 @@ fn answer_tab(term: &mut dyn Term, set: &QuestionSet, t: usize, pick: &Pick, at:
         match &pick.other {
             Some(text) => {
                 // The number moves to "Type something"; the pasted text (and its Enter) answers.
-                expect(term, set, &step, &format!("the cursor on option {n}"), |x| x.cursor() == Some(n) && same_question(&x.question, &tab.question))?;
+                let s = expect(term, set, &step, &format!("the cursor on option {n}"), |x| x.cursor() == Some(n) && same_question(&x.question, &tab.question))?;
+                if s.fresh && !s.option(n).is_some_and(dialog::empty) {
+                    return Err(err(ROW_TAKEN.into()));
+                }
                 term.paste(text).map_err(|e| err(e.to_string()))?;
             }
             None => {
@@ -1772,6 +1784,9 @@ fn own_words(term: &mut dyn Term, set: &QuestionSet, t: usize, s: Screen, text: 
         if s.cursor() != Some(n) {
             return Err(err("couldn't reach the typed answer's row"));
         }
+        if !s.option(n).is_some_and(dialog::empty) {
+            return Err(err(ROW_TAKEN));
+        }
         term.paste(text).map_err(|e| err(&e.to_string()))?;
         let head = squash(&first_line(text));
         s = expect(term, set, step, "the typed answer in its row", |x| x.option(n).is_some_and(|o| squash(&dialog::words(o)).starts_with(&head)))?;
@@ -1790,6 +1805,26 @@ fn own_words(term: &mut dyn Term, set: &QuestionSet, t: usize, s: Screen, text: 
 /// Without its spaces and gutters: a wrap may fall anywhere.
 fn squash(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace() && *c != '│').collect()
+}
+
+/// What of `s` every terminal draws alike: without spaces and gutters (`squash`), marks, and signs such as emoji.
+fn drawn(s: &str) -> String {
+    squash(s).chars().filter(|c| c.is_alphanumeric() || *c < '\u{2190}' && !matches!(*c, '\u{300}'..='\u{36f}' | '\u{200b}'..='\u{200f}')).collect()
+}
+
+/// `line`, a tab's answer on the review, is `pick` and nothing else: each option's label once, in any order, and all of
+/// the words of one's own.
+fn just_that(line: &str, tab: &Tab, pick: &Pick) -> bool {
+    let labels = pick.options.iter().map(|i| drawn(&tab.options[*i].label));
+    let mut wants: Vec<String> = labels.chain(pick.other.iter().map(|t| drawn(&clean_text(t)))).collect();
+    // (The longest first: one may be a part of another.)
+    wants.sort_by_key(|w| std::cmp::Reverse(w.len()));
+    let mut rest = drawn(line);
+    for w in &wants {
+        let Some(at) = rest.find(w.as_str()) else { return false };
+        rest.replace_range(at..at + w.len(), "");
+    }
+    rest == ",".repeat(wants.len().saturating_sub(1))
 }
 
 /// What a pick looks like on the review tab.
@@ -1904,7 +1939,13 @@ pub fn drive(term: &mut dyn Term, set: &QuestionSet, answers: &[Answer], submit:
     let review = squash(&s.review.join(" "));
     for (t, p) in &picks {
         // (The newer one says each tab's own.)
-        let review = if s.fresh { squash(s.review.get(*t).map_or("", String::as_str)) } else { review.clone() };
+        if s.fresh {
+            let shows = s.review.get(*t).map_or("", String::as_str);
+            if !just_that(shows, &set.tabs[*t], p) {
+                return Err(Stopped { step: step.clone(), message: format!("the review shows \"{}\" for {}, not just your answer; nothing sent", crate::gist::cut_at_word(shows, 120), set.tabs[*t].title) });
+            }
+            continue;
+        }
         for want in review_text(&set.tabs[*t], p) {
             if !review.contains(&squash(&want)) {
                 return Err(Stopped { step: step.clone(), message: format!("the review doesn't show \"{want}\" for tab {t}; nothing sent") });

@@ -327,6 +327,8 @@ impl Dialog {
             "left" if self.at > 0 && self.row <= last.max(own) && (review || self.row < own) => (self.at, self.row) = (self.at - 1, 1),
             "right" if !review && self.asked.len() > 1 && self.row < own => (self.at, self.row) = (self.at + 1, 1),
             "left" | "right" => {}
+            // (No row has that number, or it is a letter: nothing happens.)
+            n if n.parse().is_ok_and(|n: usize| n == 0 || n > if review { last } else { own }) || n.parse::<usize>().is_err() => {}
             n if review => {
                 self.row = n.parse().unwrap();
                 self.enter();
@@ -481,12 +483,124 @@ fn nothing_is_pressed_into_a_dialog_it_does_not_know() {
     let wrong = d.show().lines().take(3).collect::<Vec<_>>().join("\n") + "\n  Ask  Paint ✔   Tools ✔   When ✔   Submit\n\n  Paint:  Leave it\n  Tools:  Rake\n  When:   This week\n\n  ❯ 1. Submit answers\n    2. Cancel\n\n  enter to select · esc to cancel\n";
     d.then = Some((3, wrong));
     let e = drive(&mut d, &set, &[answer(0, json!(1))], true).unwrap_err();
-    assert!(e.message.contains("the review doesn't show \"Sea blue\""), "{e}");
+    assert_eq!(e.message, "the review shows \"Leave it\" for Paint, not just your answer; nothing sent");
     assert!(d.sent.is_none() && !d.log.contains(&"enter".to_string()));
     // The chosen words stand there, at another question.
     let mut d = Dialog { picked: vec![Some(0), None, Some(0)], ticks: vec![vec![false; 4], vec![true, false, false, false], vec![false; 3]], ..Dialog::new(&three) };
     let at = "Ask  Paint ✔   Tools ✔   When ✔   Submit\n\n  Paint:  Leave it\n  Tools:  Rake, Sea blue\n  When:   This week\n\n  ❯ 1. Submit answers\n    2. Cancel\n\n  enter to select · esc to cancel\n";
     d.then = Some((3, format!("{}\n  {at}", "─".repeat(80))));
     let e = drive(&mut d, &set, &[answer(0, json!(1))], true).unwrap_err();
-    assert!(e.message.contains("the review doesn't show \"Sea blue\" for tab 0") && d.sent.is_none(), "{e}");
+    assert!(e.message.contains("the review shows \"Leave it\" for Paint") && d.sent.is_none(), "{e}");
+}
+
+/// Somebody is at the dialog's keys too: `does` comes in behind the driver's `nth` key, while the dialog is drawn anew.
+struct Beside<'a> {
+    d: Dialog,
+    nth: usize,
+    does: &'a [&'a str],
+    count: usize,
+    /// What they did sent it: that is their own answer.
+    theirs: bool,
+}
+
+impl Beside<'_> {
+    fn went(&mut self) {
+        self.count += 1;
+        if self.count == self.nth && !self.d.gone {
+            self.does.iter().for_each(|k| self.d.key(k));
+            self.theirs = self.d.gone;
+        }
+    }
+}
+
+impl Term for Beside<'_> {
+    fn read(&mut self) -> String {
+        self.d.show()
+    }
+    fn keys(&mut self, keys: &[&str]) -> Result<()> {
+        for k in keys {
+            self.d.key(k);
+            self.went();
+        }
+        Ok(())
+    }
+    fn paste(&mut self, text: &str) -> Result<()> {
+        let r = self.d.paste(text);
+        self.went();
+        r
+    }
+}
+
+/// Whatever somebody presses there while the answers go in: just what was chosen is sent, or nothing. One question of
+/// several choices alone has no review: what a low window hides of it can't be looked at once more before its `Submit`.
+#[test]
+fn a_key_of_somebody_else_is_never_sent_with_the_answers() {
+    let three = asked("three");
+    let some = vec![answer(0, json!(1)), answer(1, json!({ "options": [0, 2] })), answer(2, json!(0))];
+    let own = |t: usize| vec![answer(t, json!({ "other": "Red" }))];
+    let (one, tools) = (one_of(&three, 0), one_of(&three, 1));
+    let sorts = [
+        ("own words", &three, all(), ALL.map(String::from).to_vec()),
+        ("choices", &three, some, ["Sea blue", "Rake, Ladder", "This week"].map(String::from).to_vec()),
+        ("one, own words", &one, own(0), vec!["Red".to_string()]),
+        ("one, a choice", &one, vec![answer(0, json!(1))], vec!["Sea blue".into()]),
+        ("one, several", &tools, vec![answer(0, json!({ "options": [0, 2], "other": "A lamp" }))], vec!["Rake, Ladder, A lamp".into()]),
+    ];
+    let keys: [&[&str]; 14] = [&["x"], &["n", "o"], &[","], &["1"], &["2"], &["3"], &["4"], &["4", "x"], &["up"], &["down"], &["left"], &["right"], &["enter"], &["right", "2"]];
+    let (mut sent, mut stopped, mut hidden, mut wrong) = (0, 0, 0, vec![]);
+    for (what, tabs, answers, want) in &sorts {
+        for fit in [9, 3, 2] {
+            for does in keys {
+                for nth in 1.. {
+                    let d = Dialog { fit, ..Dialog::new(tabs) };
+                    let set = read_now(&d);
+                    let mut t = Beside { d, nth, does, count: 0, theirs: false };
+                    let r = drive(&mut t, &set, answers, true);
+                    if t.count < nth {
+                        break;
+                    }
+                    match &t.d.sent {
+                        Some(s) if s == want => sent += 1,
+                        Some(_) if t.theirs => {}
+                        Some(s) if set.tabs.len() == 1 && fit < 4 && s[0].ends_with(", A lamp") => hidden += 1,
+                        Some(s) => wrong.push(format!("{what}, {fit} rows, {does:?} behind key {nth}: {s:?}, {r:?}")),
+                        None => stopped += 1,
+                    }
+                }
+            }
+        }
+    }
+    println!("sent {sent}, stopped {stopped}, hidden {hidden}, wrong {}", wrong.len());
+    assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
+    assert!(sent > 0 && stopped > 0);
+}
+
+/// The review's line for a tab, as Claude Code draws it, is held against the whole answer: every line of it, the signs
+/// a terminal may draw otherwise left out.
+#[test]
+fn the_review_is_held_against_the_whole_answer() {
+    let tools = &asked("three")[1];
+    let pick = |options: &[usize], other: Option<&str>| Pick { options: options.to_vec(), other: other.map(String::from) };
+    let lines = "Red like the barn,\nbut only the front\n\nand the back in spring";
+    let signs = "Red ❤️ “like” the barn – 50 % … über’s → tab\there │ and 👩‍🌾 too";
+    for (shows, p, fits) in [
+        ("Red like the barn, but only the front and the back in spring", pick(&[], Some(lines)), true),
+        ("Red like the barn, but only the front and the back in springx", pick(&[], Some(lines)), false),
+        ("Red like the barn, but only the front", pick(&[], Some(lines)), false),
+        ("Red ❤️ “like” the barn – 50 % … über’s → tab    here │ and 👩‍ too", pick(&[], Some(signs)), true),
+        ("Red ❤️ “like” the barn – 50 % … übers → tab    here │ and 👩‍ too", pick(&[], Some(signs)), false),
+        ("Do this: - first the hinges 1. then the boards", pick(&[], Some("Do this:\n  - first the hinges\n    1. then the boards")), true),
+        ("👍", pick(&[], Some("👍")), true),
+        ("n👍", pick(&[], Some("👍")), false),
+        ("Rake, Ladder", pick(&[0, 2], None), true),
+        ("Ladder, Rake", pick(&[0, 2], None), true),
+        ("Ladder", pick(&[0, 2], None), false),
+        ("Rake, Watering can, Ladder", pick(&[0, 2], None), false),
+        ("Rake, Ladder,", pick(&[0, 2], None), false),
+        ("Rake, Ladder, Rake it", pick(&[0, 2], Some("Rake it")), true),
+        ("Not answered", pick(&[0], None), false),
+        ("", pick(&[0], None), false),
+    ] {
+        assert_eq!(just_that(shows, tools, &p), fits, "{shows}");
+    }
 }
