@@ -1876,8 +1876,7 @@ impl Asks {
         };
         for set in open {
             let Ok(out) = hc::run(&["read", &set.session]) else { continue };
-            let Some(screen) = questions::shown(&set, &out.stdout) else { continue };
-            if questions::dialog_moved(&set, &screen) {
+            if questions::moved_on(&set, &out.stdout) {
                 eprintln!("[questions] {} ({}): its dialog moved on in the terminal; reading it again", set.id, set.session);
                 self.refresh(&set.session);
             }

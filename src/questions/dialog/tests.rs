@@ -91,10 +91,13 @@ fn one_dialog_is_one_set_all_the_way() {
     let there = build("t1", "shed", false, &unmatched(&three), Some(three.clone()), "", "");
     assert_eq!((there.id.as_str(), there.kind.as_str(), there.tabs.len(), only_there(&there)), (first.id.as_str(), "claude-ask", 3, true));
     // It follows the user from tab to tab, and once it can be matched again.
-    assert!(!dialog_moved(&first, &shown(&first, &screen("first")).unwrap()));
-    assert!(dialog_moved(&first, &shown(&first, &screen("tools")).unwrap()));
-    assert!(dialog_moved(&set_of("tools", &three), &shown(&first, &screen("tools-ticked")).unwrap()));
-    assert!(dialog_moved(&there, &shown(&there, &screen("first")).unwrap()));
+    assert!(!moved_on(&first, &screen("first")) && moved_on(&first, &screen("tools")) && moved_on(&first, &screen("review-empty")));
+    assert!(moved_on(&set_of("tools", &three), &screen("tools-ticked")) && moved_on(&there, &screen("first")));
+    assert!(!moved_on(&first, &screen("answered")), "no dialog: Herdr says that it is over");
+    // Also to a long question of which only the end shows, and not while that one stays.
+    let long = asked("long");
+    let when = QuestionSet { current_tab: 1, ..set_of("long", &long) };
+    assert!(moved_on(&when, &screen("long-low")) && !moved_on(&set_of("long", &long), &screen("long-low-own")));
 }
 
 /// A question may be put as a permission is ("Do you want to proceed?"), and a dialog may not be readable at all: one
@@ -384,6 +387,12 @@ fn the_newer_dialog_gets_just_the_answers() {
     let set = read_now(&d);
     drive(&mut d, &set, &[answer(0, json!(2)), answer(1, json!({ "options": [2] })), answer(2, json!(0))], true).unwrap();
     assert_eq!(d.sent.unwrap(), ["Leave it", "Ladder", "This week"]);
+    // Everything is answered there, and the cursor stands on Cancel: a number would send before the last look.
+    let mut d = Dialog { at: 3, row: 2, picked: vec![Some(0), None, Some(1)], ..Dialog::new(&three) };
+    d.ticks[1][0] = true;
+    let set = read_now(&d);
+    drive(&mut d, &set, &[], true).unwrap();
+    assert_eq!((d.sent.unwrap(), d.log), (["Dark green (Recommended)", "Rake", "Next week"].map(String::from).to_vec(), ["up", "enter"].map(String::from).to_vec()));
     // Only filled in.
     let mut d = Dialog::new(&three);
     let set = read_now(&d);
@@ -460,4 +469,10 @@ fn nothing_is_pressed_into_a_dialog_it_does_not_know() {
     let e = drive(&mut d, &set, &[answer(0, json!(1))], true).unwrap_err();
     assert!(e.message.contains("the review doesn't show \"Sea blue\""), "{e}");
     assert!(d.sent.is_none() && !d.log.contains(&"enter".to_string()));
+    // The chosen words stand there, at another question.
+    let mut d = Dialog { picked: vec![Some(0), None, Some(0)], ticks: vec![vec![false; 4], vec![true, false, false, false], vec![false; 3]], ..Dialog::new(&three) };
+    let at = "Ask  Paint ✔   Tools ✔   When ✔   Submit\n\n  Paint:  Leave it\n  Tools:  Rake, Sea blue\n  When:   This week\n\n  ❯ 1. Submit answers\n    2. Cancel\n\n  enter to select · esc to cancel\n";
+    d.then = Some((3, format!("{}\n  {at}", "─".repeat(80))));
+    let e = drive(&mut d, &set, &[answer(0, json!(1))], true).unwrap_err();
+    assert!(e.message.contains("the review doesn't show \"Sea blue\" for tab 0") && d.sent.is_none(), "{e}");
 }

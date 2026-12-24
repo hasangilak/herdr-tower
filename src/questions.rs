@@ -1163,6 +1163,11 @@ pub fn shown(set: &QuestionSet, text: &str) -> Option<Screen> {
     if set.kind == "claude-ask" && set.exact { asked_on(text, &set.tabs) } else { parse_screen(text) }
 }
 
+/// `dialog_moved`, by what its session's terminal shows (`text`).
+pub fn moved_on(set: &QuestionSet, text: &str) -> bool {
+    shown(set, text).is_some_and(|s| dialog_moved(set, &s))
+}
+
 /// Which tabs `now` has answered, where its screen doesn't say: as `was`, the
 /// same dialog, had it.
 pub fn keep_ticks(now: &mut QuestionSet, was: &QuestionSet) {

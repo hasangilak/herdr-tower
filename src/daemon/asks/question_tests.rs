@@ -106,6 +106,19 @@ fn three_questions_in_one_dialog_are_one_card() {
     assert_eq!((told.lock().unwrap().len(), user.lock().unwrap().len()), (1, 1), "told once");
 }
 
+/// A question so long that only its end shows: what was answered before, on the tabs out of sight, stays answered.
+#[test]
+fn the_answers_out_of_sight_stay_known() {
+    let (a, ..) = asking("");
+    let long = asked("long");
+    let of = |name: &str| questions::build("t22", "shed", false, &questions::asked_on(&screen(name), &long).unwrap(), Some(long.clone()), "", "");
+    let mut first = of("long");
+    (first.ticks_unknown, first.tabs[1].answered, first.tabs[1].answer) = (false, true, "In March".into());
+    a.upsert(first.clone());
+    let now = a.upsert(of("long-low-own"));
+    assert_eq!((now.id.as_str(), now.tabs[0].answered, now.tabs[1].answered, now.tabs[1].answer.as_str()), (first.id.as_str(), false, true, "In March"));
+}
+
 /// A look the tower doesn't know: the card has the whole question and says where it can be answered; nothing is pressed.
 /// Once the screen can be matched, it is a card as any other.
 #[test]
