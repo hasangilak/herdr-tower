@@ -665,6 +665,21 @@ tower "…"`).
   gone from Herdr, or has had no live session for three minutes. One that
   dies is started again, each time later (15 s, 30 s, 1 min, … up to 10
   min). A space's own is only started while the main brain runs.
+- **After a restart of the Mac** Herdr may bring a terminal back with only a
+  shell in it, under the name it had. That is no tower: nothing is typed
+  there, and `tower status` says `absent`. The voice starts the program
+  again in that same terminal, the main tower first, then the spaces' own
+  and the planners that have something to do (a planner goes on with its
+  conversation). It starts none twice, and none over what you run in that
+  shell, a stopped program (ctrl+z) included. Notes, reports and your own
+  words meant for it meanwhile are kept, and go in once it runs, in their
+  order, once; your words say when you said them, and can be taken back
+  until then. (Notes older than a day are dropped, your words never.) A
+  tower that is only just starting has its program in front but no status
+  yet: it gets them a moment later. When one doesn't start after three
+  tries, or waits in its start for three minutes, one card says so, and
+  goes once they all run. A tower you stopped (`tower down`, or by ending
+  its terminal) stays off.
 - What it gets: the notes about its space's sessions (their finishes,
   their questions, the queue's and the agenda's news), what those
   sessions write to "the tower", and what you type in that space's view
