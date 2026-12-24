@@ -269,6 +269,9 @@ pub struct HoldOf {
     pub since_ms: u64,
     /// The PRs it waits for: one merged, it comes back.
     pub until_prs: Vec<String>,
+    /// The PRs whose merge waits with it, when it is no merge card (`crate::decisions::Hold::merges`).
+    #[serde(deserialize_with = "or_default")]
+    pub merges: Vec<String>,
 }
 
 /// A question of the user's on a card: its answer, once it has one.
@@ -287,6 +290,11 @@ pub struct BackOf {
 }
 
 impl HoldOf {
+    /// What is held with it, when that isn't on the card already.
+    pub fn merges_line(&self) -> Option<String> {
+        (!self.merges.is_empty()).then(|| format!("Not merged until you say so: {}.", crate::decisions::in_numbers(&self.merges)))
+    }
+
     /// Who held it, in words: "you" (here, the phone, a command), or the tower that heard you say so.
     pub fn who(&self) -> String {
         match self.by.as_str() {

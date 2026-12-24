@@ -129,7 +129,36 @@ Nobody says yes to it for the user. What becomes of it:
   only its own temporary files would have been deleted, they may stay: no
   card, but its space's tower gets a `[watch]` note, tells it to go on, and
   says so when it can't.
-- Still on the screen 20 seconds after its time: the user's.
+- Still on the screen 20 seconds after its time: the user's. So it is at once
+  when its countdown is gone and it still stands there: any key at the prompt
+  ends the countdown for good, and nothing takes the prompt back after that.
+  (One taller than its terminal is read again then, `questions::redrawn`: the
+  user's after the usual wait.) Its card says "Its countdown is over, and it
+  still waits for an answer."
+
+The countdown is no part of what the prompt asks: ticking, gone, or only just
+begun, and on however many lines a narrow terminal draws it, it is the same
+prompt with the same id (`questions::steady`). One too tall for its terminal
+shows a few more lines of its start in the countdown's place: the same prompt
+read again (`questions::redrawn`), so its card goes on. An answer from a card ends it
+too, with the key that goes before every answer, and goes in all the same. Where
+more lines show after that key, the prompt is looked at once more: its command
+has to say that it is still the one the answer is for (`Asks::is_still`). Where
+the command isn't known, nothing is typed. The card has the new lines and says
+so, and the next press goes in.
+
+An answer is for the command it was given for (`questions::same_command`).
+Two commands can end the same, and all that shows of both in a low terminal is
+that end: where the tower knows both from the transcript and they differ, the
+second is another prompt, with an id and a card of its own
+(`Inner::own_id`), and neither the user's yes to the first nor a late one of
+the tower's goes into it. Where neither is known, the lines on the screen have
+to be the same but for the countdown. Where only the first is known, the next
+prompt may stand there before its transcript has it: it is looked for a second
+longer, and then the prompt goes on by its lines alone, without what was said
+about the command. Else nothing is typed, the card shows what is asked now, and
+the answer is given again. Keys that had to wait for the terminal look at the
+prompt once more before they go in.
 
 ## The question set
 
@@ -789,7 +818,10 @@ key:
    unanswered, and must show every answer given; then "Submit answers".
    Never blind: anything else stops it.
 5. Menus (permission, plan, Codex): the option's number, and Enter if the
-   number only moved the cursor; done when the prompt is gone.
+   number only moved the cursor; done when the prompt is gone. Claude Code's
+   permission prompt takes the number at once, so one that still shows is
+   waited for first: its screen may be slow. One whose start is out of sight
+   gets no Enter at all.
 
 What was answered in the dialog already stands: answers for tabs it shows
 answered are left out, and the keys start from the tab it is on. When every

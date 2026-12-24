@@ -2775,10 +2775,16 @@ fn hold_cmd(id: &str, words: &str, unhold: bool) -> Result<()> {
     if !r.ok {
         bail!("{}", r.error.unwrap_or_default());
     }
+    let says = r.says();
     let v = r.state.unwrap_or_default();
     let title = v["title"].as_str().unwrap_or("");
-    if unhold {
-        println!("{id} waits for you again: {title}. It is counted and said once.");
+    if unhold && !v["hold"].is_null() {
+        println!("{id} comes back once a pull request on it is ready: {title}. Until then it stays on hold.");
+    } else if unhold {
+        let merge = if v["kind"] == "merge" { " Nothing but your press merges it." } else { "" };
+        println!("{id} waits for you again: {title}. It is counted and said once.{merge}");
+    } else if v["hold"].is_null() {
+        println!("{says}");
     } else {
         let reason = v["hold"]["reason"].as_str().filter(|r| !r.is_empty()).map(|r| format!(" (\"{r}\")")).unwrap_or_default();
         let until: Vec<&str> = v["hold"]["until_prs"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
@@ -2786,6 +2792,13 @@ fn hold_cmd(id: &str, words: &str, unhold: bool) -> Result<()> {
             "{id} is on hold{reason}: {title}. Not counted or said until it is updated{}, or `tower unhold {id}`.",
             if until.is_empty() { String::new() } else { format!(" or {} merges", until.join(" or ")) }
         );
+        if !says.is_empty() {
+            println!("{says}");
+        }
+        let merges: Vec<String> = v["hold"]["merges"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+        if !merges.is_empty() {
+            println!("The tower merges none of these by itself, they wait for the user: {}.", decisions::in_numbers(&merges));
+        }
     }
     Ok(())
 }

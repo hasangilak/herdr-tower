@@ -113,7 +113,7 @@ pub const AGAIN: &str = "Claude Code refused the same removal before, as nobody 
 /// Why another one soon after a refusal is (what was refused follows).
 const SOON: &str = "Claude Code refused a removal of this session a moment ago, as nobody answered in time";
 /// Why a prompt is the user's that should have been gone.
-pub const STANDS: &str = "it would have been taken back by itself, and it still stands there";
+pub const STANDS: &str = "its countdown is over, and it still waits for an answer";
 
 impl Asks {
     /// Until when (ms) the prompt `set` stays with its space's tower: it is
@@ -144,6 +144,7 @@ impl Asks {
     /// that is taken back by itself only when it still stands there then.
     pub(super) fn left_undecided(&self, set: &QuestionSet, wait: u64) {
         let (me, id, mut until) = (self.clone(), set.id.clone(), self.clock.now() + wait);
+        let counts = questions::passes(set).is_some();
         let why = if set.asks_tower.is_empty() { "no recommendation came in time".to_string() } else { super::after_all(set, questions::NO_WORD) };
         std::thread::spawn(move || {
             loop {
@@ -151,7 +152,8 @@ impl Asks {
                 let Some(set) = me.get(&id).filter(|s| s.state == card::SetState::default()) else { return };
                 match me.passing(&set) {
                     Some(at) => until = me.clock.now() + at.saturating_sub(crate::history::now_ms()) + 1,
-                    None => return me.escalate(&id, if me.policy() != "ask-everything" && questions::passes(&set).is_some() { STANDS } else { &why }),
+                    // (Its countdown may be gone by now, too.)
+                    None => return me.escalate_undecided(&id, if me.policy() != "ask-everything" && (counts || questions::passes(&set).is_some()) { STANDS } else { &why }),
                 }
             }
         });
@@ -327,6 +329,62 @@ mod tests {
         until(|| !told.lock().unwrap().is_empty());
         assert!(!told.lock().unwrap()[0].contains("withdraws=yes"));
         assert_eq!(sure(&a, "qt1").state.decision, Decision::Escalated);
+    }
+
+    /// Somebody pressed a key there and left: its countdown is gone, and nothing takes it back any more. The user's at
+    /// once, once, as the prompt it was; and one that was the user's already stays as it is.
+    #[test]
+    fn a_prompt_whose_countdown_is_gone_is_the_users_at_once() {
+        let stays = |set: &QuestionSet| QuestionSet { detail: questions::steady(&set.detail), ..set.clone() };
+        for command in [COUNT, TIDY] {
+            let (a, told, answered, user, _) = keeper();
+            let set = a.upsert(counting("t1", command, now(), 116));
+            until(|| !told.lock().unwrap().is_empty());
+            a.left_undecided(&a.get("qt1").unwrap(), 1);
+            // (Once its transcript couldn't be read: what was known of its command stays.)
+            let read = a.upsert(QuestionSet { command: String::new(), own: Default::default(), ..stays(&set) });
+            assert_eq!((read.state.decision, read.reason.as_str()), (Decision::Escalated, STANDS), "{command}");
+            a.upsert(stays(&set));
+            a.upsert(counting("t1", command, now(), 90));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert_eq!((a.list().len(), user.lock().unwrap().len(), answered.lock().unwrap().len()), (1, 1, 0), "{command}: {user:?}");
+            assert_eq!(a.get("qt1").unwrap().reason, STANDS);
+        }
+        // It begins to count only after it was first read: no card from then on.
+        let (a, told, answered, user, _) = keeper();
+        a.upsert(stays(&counting("t1", COUNT, now(), 116)));
+        until(|| !told.lock().unwrap().is_empty());
+        a.upsert(counting("t1", COUNT, now(), 116));
+        assert_eq!(sure(&a, "qt1").state.decision, Decision::Deciding);
+        a.left_undecided(&a.get("qt1").unwrap(), 1);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(a.get("qt1").unwrap().state.decision == Decision::Deciding && user.lock().unwrap().is_empty() && answered.lock().unwrap().is_empty());
+    }
+
+    /// Its time is over just as it is read again without its countdown: whoever is first, the user hears of it once,
+    /// and the card says why.
+    #[test]
+    fn a_prompt_whose_countdown_is_gone_is_said_once_when_its_wait_ends_then() {
+        for round in 0..40u64 {
+            let (a, told, _, user, _) = keeper();
+            let set = a.upsert(counting("t1", COUNT, now(), 116));
+            until(|| !told.lock().unwrap().is_empty());
+            // (Its countdown isn't on the screen any more, and its wait is over: from both sides at once.)
+            let gone = QuestionSet { detail: questions::steady(&set.detail), ..set.clone() };
+            let go = Arc::new(std::sync::Barrier::new(2));
+            let (b, id, g) = (a.clone(), set.clone(), go.clone());
+            let waits = std::thread::spawn(move || {
+                g.wait();
+                (0..12).for_each(|_| b.left_undecided(&id, 0));
+            });
+            go.wait();
+            std::thread::sleep(std::time::Duration::from_micros(round * 5));
+            a.upsert(gone);
+            waits.join().unwrap();
+            until(|| a.get("qt1").unwrap().state.decision == Decision::Escalated && !user.lock().unwrap().is_empty());
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            assert_eq!((user.lock().unwrap().len(), a.get("qt1").unwrap().reason.as_str()), (1, STANDS), "{round}: {user:?}");
+        }
     }
 
     /// Its time is over and it still stands there: nobody took it back.

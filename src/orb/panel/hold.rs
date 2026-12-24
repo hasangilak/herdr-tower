@@ -172,7 +172,12 @@ impl Panel {
                 // The state has it by now (or it didn't go): the daemon's word again.
                 this.act(cx, |a| a.held.remove(&id3));
                 match r {
-                    Ok(r) if r.ok => {}
+                    // (What there is to say beyond "on hold": it goes in all the same, say.)
+                    Ok(r) if r.ok => {
+                        if !r.says().is_empty() {
+                            this.status = Some((true, r.says()));
+                        }
+                    }
                     Ok(r) => this.status = Some((false, r.error.unwrap_or_else(|| "It couldn't be put on hold.".into()))),
                     Err(e) => this.status = Some((false, format!("It couldn't be put on hold: {e:#}"))),
                 }
@@ -276,6 +281,7 @@ impl Panel {
                     .child(card_title(&d.title))
                     .children(prs)
                     .child(div().text_size(px(13.5)).line_height(px(19.0)).text_color(g.text).child(words))
+                    .children(h.merges_line().map(|l| div().text_size(px(12.0)).text_color(g.faint).child(l)))
                     .child(div().text_size(px(12.0)).text_color(g.faint).child(format!("Held by {}. Back when {}, or when you say.", h.who(), back.join(", "))))
                     .child(acts_row().child(mbtn(format!("unhold-{id}"), "Back to waiting", false, None).on_press(cx.listener(move |this, _, _, cx| this.send_hold(&id, "", true, cx)))))
                     .into_any_element()

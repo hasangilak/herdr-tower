@@ -322,7 +322,7 @@ pub fn run() -> Result<()> {
         // Open PRs looked at gently; those the tower may merge itself (`[prs]
         // auto_merge_low_risk`, off unless the user turns it on) merged.
         let (prs, decisions, shared) = (prs.clone(), decisions.clone(), shared.clone());
-        let merger = automerge::AutoMerger::new(prs.clone(), auto_merge_on).with_roots(crate::impact::roots);
+        let merger = automerge::AutoMerger::new(prs.clone(), auto_merge_on).with_roots(crate::impact::roots).with_cards(decisions.clone());
         thread::Builder::new().name("prs".into()).spawn(move || {
             let mut was: Option<bool> = None;
             loop {
@@ -939,11 +939,30 @@ fn auto_merge_on() -> bool {
 /// The PRs that wait for the user's merge, as decisions: those the tower
 /// is on its way to merging itself (auto-merge on) wait for nobody.
 fn sync_merges(decisions: &decisions::Decisions, prs: &crate::prs::Prs) {
+    sync_merges_as(decisions, prs, auto_merge_on());
+}
+
+/// `sync_merges`, with the tower's own merges `on` or off.
+fn sync_merges_as(decisions: &decisions::Decisions, prs: &crate::prs::Prs, on: bool) {
     // (While the PRs aren't known, their cards stay as they are: none known isn't none open.)
     if prs.unread().is_some() {
         return;
     }
-    decisions.sync_prs(&crate::prscore::for_the_user(&prs.list(), auto_merge_on()));
+    if decisions.holds_lost() {
+        if !decisions.holds_marked() {
+            prs.holds_unknown(crate::history::now_ms());
+        }
+        decisions.mark_holds(prs.saved());
+    }
+    // (Before what is asked there goes into the merge card its PR gets now.)
+    for (keys, since) in decisions.held_among(&prs.list()) {
+        prs.hold_merging(&keys, since);
+    }
+    decisions.sync_prs(&crate::prscore::for_the_user(&prs.list(), on));
+    // What a card on hold has is held, those too that weren't known when it was put there, or that an older tower's card has.
+    for (keys, since) in decisions.held_merges() {
+        prs.hold_merging(&keys, since);
+    }
 }
 
 /// A PR's review score when it is found: the prediction it is in the plan
@@ -2036,6 +2055,8 @@ impl Daemon {
         };
         match self.decisions.hold_with(id, reason, unhold, &by) {
             Ok(v) => Response { ok: true, error: None, state: Some(v) },
+            // (It is over, and their word counts for its merge.)
+            Err(decisions::Refused::MergeWaits(says)) => Response { ok: true, error: None, state: Some(serde_json::json!({ "id": id, "hold": null, "says": says })) },
             Err(e) => Response::err(e),
         }
     }

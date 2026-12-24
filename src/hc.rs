@@ -740,20 +740,22 @@ pub fn send(terminal: &str, text: &str) -> Result<()> {
 /// `send`, only while the terminal's status is exactly `status` (`idle`,
 /// `working`): hc looks again as it types, and refuses otherwise.
 pub fn send_if(terminal: &str, text: &str, status: Option<&str>) -> Result<()> {
-    send_started(terminal, text, status, HISTORY_ENDS).map(drop)
+    send_started(terminal, text, status, HISTORY_ENDS, || Ok(())).map(drop)
 }
 
 /// `send`, for a caller that hands something to others too (`typing_within`, `SOON`).
 pub fn send_soon(terminal: &str, text: &str) -> Result<()> {
-    send_started(terminal, text, None, SOON).map(drop)
+    send_started(terminal, text, None, SOON, || Ok(())).map(drop)
 }
 
 /// `send_if`, and whether hc saw the program start on it (it waits a few
 /// seconds for that). While the program works it can't tell, and says yes.
 /// `limit`: how long it waits for others at that terminal (`typing_within`).
-pub fn send_started(terminal: &str, text: &str, status: Option<&str>, limit: Duration) -> Result<bool> {
+/// `ready`: asked once nobody else types there; its error, and not a key goes.
+pub fn send_started(terminal: &str, text: &str, status: Option<&str>, limit: Duration, ready: impl Fn() -> Result<()>) -> Result<bool> {
     let text = clean(text);
     let _typing = typing_within(terminal, limit)?;
+    ready()?;
     let mut args = vec!["send", "--json"];
     if let Some(s) = status {
         args.extend(["--if", s]);

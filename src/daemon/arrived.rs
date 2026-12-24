@@ -339,6 +339,41 @@ fn since(path: &Path, since_ms: u64) -> std::io::Result<Vec<String>> {
     Ok(lines_since(path, since_ms)?.iter().flat_map(messages).collect())
 }
 
+/// The side chat of the session at `address` as its transcript has it: each
+/// question and its answer. Claude Code writes the whole chat down anew at a
+/// turn's end, or as an answer comes while it rests, and that it was closed.
+/// None: nobody can tell, or it never had one.
+pub fn side_chat(address: &str) -> Option<Vec<(String, String)>> {
+    let (path, _) = written_by(address).ok()??.into_iter().find(|(_, its_own)| *its_own)?;
+    side_chat_in(&path)
+}
+
+fn side_chat_in(path: &Path) -> Option<Vec<(String, String)>> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let mut take = 1024 * 1024;
+    loop {
+        let from = len.saturating_sub(take);
+        f.seek(SeekFrom::Start(from)).ok()?;
+        let mut bytes = vec![];
+        f.by_ref().take(len - from).read_to_end(&mut bytes).ok()?;
+        let text = String::from_utf8_lossy(&bytes);
+        // (The first line may be cut, and is none then: read whole with the next step.)
+        let last = text.lines().filter(|l| l.contains("\"pluginRow\"")).filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|v| {
+            v["type"] == "system" && v["pluginRow"]["plugin"] == "cc-plugin-btw" && v["pluginRow"]["name"] == "state:kept"
+        });
+        if let Some(v) = last.last() {
+            let said = |x: &Value, k: &str| x[k].as_str().unwrap_or("").to_string();
+            let all = v["pluginRow"]["data"]["value"].as_array().cloned().unwrap_or_default();
+            return Some(all.iter().map(|x| (said(x, "question"), said(x, "answer"))).collect());
+        }
+        if from == 0 {
+            return None;
+        }
+        take *= 8;
+    }
+}
+
 fn lines_since(path: &Path, since_ms: u64) -> std::io::Result<Vec<Value>> {
     let mut f = std::fs::File::open(path)?;
     let len = f.metadata()?.len();
@@ -481,6 +516,37 @@ mod tests {
         ] {
             assert!(!found(text, since_s), "{text}: {why}");
         }
+    }
+
+    /// What is typed into a side chat stands in the transcript too, as a question of that chat: it reached nobody.
+    #[test]
+    fn a_question_in_a_side_chat_is_no_arrival() {
+        let path = std::env::temp_dir().join(format!("tower-arrived-chat-{}.jsonl", std::process::id()));
+        let kept = |value: Value| {
+            let row = serde_json::json!({"plugin": "cc-plugin-btw", "name": "state:kept", "data": {"key": "chat", "id": "btw-1", "value": value}});
+            serde_json::json!({"type": "system", "subtype": "informational", "content": "", "timestamp": "2026-12-23T18:25:13.043Z", "pluginRow": row}).to_string()
+        };
+        let say = |lines: &[String]| std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let words = "Paint the shed blue, and leave the door as it is.";
+        let user = serde_json::json!({"type": "user", "timestamp": "2026-12-23T18:25:14.000Z", "message": {"role": "user", "content": words}}).to_string();
+        let chat = kept(serde_json::json!([{"question": "is it tight?", "calls": [], "answer": "It is."}, {"question": words, "calls": [], "answer": "I can't."}]));
+        say(&[chat.clone()]);
+        assert_eq!(in_transcripts(&[(path.clone(), true)], words, 1), Some(false));
+        assert_eq!(side_chat_in(&path).unwrap()[1], (words.to_string(), "I can't.".to_string()));
+        say(&[chat.clone(), user.clone()]);
+        assert_eq!(in_transcripts(&[(path.clone(), true)], words, 1), Some(true));
+        // Another row of it says nothing of what is in it.
+        say(&[chat.clone(), kept(Value::Null).replace("state:kept", "state:shown")]);
+        assert_eq!(side_chat_in(&path).unwrap().len(), 2);
+        // Closed: nothing is in it any more. Far back, behind much else, it is found as well.
+        say(&[chat.clone(), kept(Value::Null)]);
+        assert_eq!(side_chat_in(&path), Some(vec![]));
+        let long = serde_json::json!({"type": "assistant", "text": "x".repeat(700_000)}).to_string();
+        say(&[user.clone(), chat, long.clone(), long]);
+        assert_eq!(side_chat_in(&path).unwrap().len(), 2);
+        say(&[user]);
+        assert_eq!(side_chat_in(&path), None);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// It says "not there" only of the transcript the session writes now.
