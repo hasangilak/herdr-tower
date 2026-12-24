@@ -1,0 +1,19 @@
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  Pond   A header longer than it…   Submit
+
+  │ The pond loses water.
+  │
+  │ 1. The liner may be torn.
+  │ 2. The pump may leak.
+  │
+  │ - **Liner**: a day of work
+  │ - `pump`: an hour
+  │
+  │ What should be looked at first?
+  ❯ 1. The liner
+       Empty it, then look.
+    2. The pump
+       Quick.�1. Switch it off�2. Dry it
+    3. Type something else
+
+  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel

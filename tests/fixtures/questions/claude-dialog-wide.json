@@ -1,0 +1,62 @@
+[
+ {
+  "header": "Plant list",
+  "question": "Shall the list of plants for the front bed be written down in the garden book, with the place, the month and who waters it?",
+  "multiSelect": false,
+  "options": [
+   {
+    "label": "Write it down with the place and the month (Recommended)",
+    "description": "Everybody finds it there."
+   },
+   {
+    "label": "Only the names",
+    "description": "Shorter. The month can be added when somebody has planted them and knows how they do in the shade of the wall."
+   }
+  ]
+ },
+ {
+  "header": "Duration",
+  "question": "How long will the front bed take?",
+  "multiSelect": false,
+  "options": [
+   {
+    "label": "2h",
+    "description": "Two people."
+   },
+   {
+    "label": "4h",
+    "description": "One person: digging, planting, watering."
+   }
+  ]
+ },
+ {
+  "header": "Duration",
+  "question": "How long will the back bed take?",
+  "multiSelect": false,
+  "options": [
+   {
+    "label": "1h",
+    "description": "It is small."
+   },
+   {
+    "label": "3h",
+    "description": "Many roots."
+   }
+  ]
+ },
+ {
+  "header": "Extras",
+  "question": "Which extras do you want?",
+  "multiSelect": true,
+  "options": [
+   {
+    "label": "A bench",
+    "description": ""
+   },
+   {
+    "label": "A light",
+    "description": "Solar."
+   }
+  ]
+ }
+]

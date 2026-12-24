@@ -1,0 +1,11 @@
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  Paint ✔   Tools ✔   When ✔   Submit
+
+  Paint:  Dark green (Recommended)
+  Tools:  Rake, Ladder
+  When:   Next week
+
+  ❯ 1. Submit answers
+    2. Cancel
+
+  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel
