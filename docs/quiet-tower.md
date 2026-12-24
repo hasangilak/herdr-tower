@@ -910,8 +910,8 @@ card, means the card is still the user's but not now. Holding it
     that one ("Is PR #61 ready to be merged?"; `asks_just_that_merge`). Any
     other word may mean another one ("… and the docs", "… first?"), and so may
     an answer. Then, as with a question that names none, every open PR of its
-    session waits, and those it or an answer names, whosever the answer's are;
-    its session has none: every open one of its space. A PR too many waits for a
+    session waits, and those it or an answer names, whosever they are; its
+    session has none: every open one of its space. A PR too many waits for a
     press; one too few would be merged against the user's word. The one it names
     is merged: nothing waits with it any more.
   - It asks for a merge when it, its message or an answer says so ("merge",

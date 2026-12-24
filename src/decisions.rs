@@ -996,7 +996,7 @@ impl Decision {
         // (Cut off, what it asks may name another.)
         let whole = self.tabs <= 1 && !self.title.contains('…') && !self.title.contains("...");
         if !speaks {
-            return (open(asked.into_iter().chain(answers()).chain(self.tells().iter().flat_map(|s| named(s, false))).collect()), vec![]);
+            return (open(asked.into_iter().chain(answers()).chain(self.tells().iter().flat_map(|s| named(s, true))).collect()), vec![]);
         }
         if whole && asked.iter().any(|p| p.open() && sure(p)) {
             return (open(asked), vec![]);
@@ -1004,7 +1004,9 @@ impl Decision {
         if whole && !asked.is_empty() && asked.iter().all(|p| p.state == "merged" && sure(p)) {
             return (vec![], asked);
         }
-        let mut meant = asked;
+        // (Here each PR it may be waits, so its own number is looked for as an answer's is.)
+        let mut meant = named(&self.title, true);
+        meant.extend(self.tells().iter().flat_map(|s| named(s, true)));
         meant.extend(answers());
         meant.extend(named(self.read(), false));
         meant.extend(prs.iter().filter(|p| own(p)));
@@ -8114,7 +8116,11 @@ mod tests {
             // None, or several, or one that isn't known, or not open any more.
             ("Shall I merge it?", "The cart is done: #61.", "t7", vec![61, 62]),
             ("Merge #61 and #62?", "", "t7", vec![61, 62]),
-            ("Merge #62 or #64?", "", "t7", vec![62, 61]),
+            ("Merge #62 or #64?", "", "t7", vec![62, 64, 61]),
+            ("Merge #64?", "", "t7", vec![64, 61, 62]),
+            ("Which colour for the door in #64?", "", "t7", vec![]),
+            ("Shall I go on?", "#64 can land now.", "t7", vec![64]),
+            ("Shall I merge it?", "#64 can land now.", "t7", vec![64, 61, 62]),
             ("Merge #99?", "", "t7", vec![61, 62]),
             ("Merge #59?", "", "t7", vec![61, 62]),
             // It is in: nothing is left to wait.
