@@ -51,7 +51,7 @@ const SAID: Duration = Duration::from_millis(2_600);
 /// Why a press didn't count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum No {
-    /// It came up only just now.
+    /// It came up only just now, or came out from under something.
     New,
     /// It stood somewhere else a moment ago.
     Moved,
@@ -194,6 +194,8 @@ impl Places {
         let next = match self.marks.get(&id) {
             None => mark(now, No::New, None),
             Some(had) if had.what != what => mark(now, No::Changed, None),
+            // (Out of view until now, and nobody scrolled to it: a reply that lay over it is gone.)
+            Some(had) if !had.shown && shown && !turned => mark(now, No::New, None),
             Some(had) => {
                 let off = |a: Pixels, b: Pixels| (f32::from(a) - f32::from(b)).abs();
                 let (dx, dy) = (off(had.bounds.origin.x, bounds.origin.x), off(had.bounds.origin.y, bounds.origin.y));

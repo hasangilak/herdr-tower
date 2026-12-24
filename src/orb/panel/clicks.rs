@@ -1768,14 +1768,14 @@ fn an_answer_that_waits_moves_no_card(cx: &mut TestAppContext) {
 }
 
 /// A key as the Mac sends it, down and up.
-fn key(w: &mut Win, key: &'static str) {
+pub(super) fn key(w: &mut Win, key: &'static str) {
     let keystroke = gpui::Keystroke::parse(key).unwrap();
     w.cx.simulate_event(gpui::KeyDownEvent { keystroke: keystroke.clone(), is_held: false, prefer_character_input: false });
     w.cx.simulate_event(gpui::KeyUpEvent { keystroke });
     w.draw();
 }
 
-fn tab_to(w: &mut Win, id: &str) {
+pub(super) fn tab_to(w: &mut Win, id: &str) {
     for _ in 0..90 {
         let to = w.at(id).unwrap_or_else(|| panic!("{id} isn't drawn"));
         key(w, "tab");
