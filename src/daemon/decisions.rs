@@ -64,6 +64,8 @@ pub struct Decisions {
     book: Arc<Mutex<Book>>,
     /// `decisions.json`, when they are kept (the daemon's; tests keep none unless they say where).
     path: Option<Arc<PathBuf>>,
+    /// That file couldn't be written the last time.
+    unkept: Arc<std::sync::atomic::AtomicBool>,
     shared: Shared,
     /// The muted spaces now (`spaces.json`).
     muted: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
@@ -109,6 +111,7 @@ impl Decisions {
         Decisions {
             book: Arc::default(),
             path: None,
+            unkept: Arc::default(),
             shared,
             muted: Arc::new(Vec::new),
             level: crate::tell::level,
@@ -184,11 +187,20 @@ impl Decisions {
     }
 
     fn save(&self, book: &Book) {
-        if let Some(path) = &self.path
-            && let Err(e) = book.save(path)
-        {
-            eprintln!("[decisions] can't keep them in {}: {e:#}", path.display());
+        if let Some(path) = &self.path {
+            let kept = book.save(path);
+            self.unkept.store(kept.is_err(), std::sync::atomic::Ordering::SeqCst);
+            if let Err(e) = kept {
+                eprintln!("[decisions] can't keep them in {}: {e:#}", path.display());
+            }
         }
+    }
+
+    /// `says`, the answer to a hold or a dismissal of a merge; and that no file has that yet, where this one couldn't be
+    /// written nor the PRs' (`owe_marks`): a tower that stops before it can be wouldn't know it at its next start.
+    fn and_kept(&self, says: String) -> String {
+        let nowhere = self.unkept.load(std::sync::atomic::Ordering::SeqCst) && !lock(&self.book).marks_owed.is_empty();
+        [says.as_str(), if nowhere { NOWHERE } else { "" }].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
     }
 
     /// The open decisions in queue order as the state carries them (each
@@ -548,7 +560,7 @@ impl Decisions {
 
     fn with_says(&self, d: &Decision, says: Option<String>) -> Value {
         let mut v = d.view(in_muted(d, &(self.muted)()));
-        if let Some(says) = says.filter(|s| !s.is_empty()) {
+        if let Some(says) = says.map(|s| self.and_kept(s)).filter(|s| !s.is_empty()) {
             v["says"] = says.into();
         }
         v
@@ -1949,7 +1961,7 @@ impl Decisions {
         if d.closed_ms.is_some() {
             // (A merge card that went by itself just before: the tower takes its PR over, say. Their word counts all the same.)
             let says = if merges && d.state == State::Stopped { self.not_behind_their_back(&d) } else { String::new() };
-            return Ok(dismissed(id, d.state, &says));
+            return Ok(dismissed(id, d.state, &if merges { self.and_kept(says) } else { says }));
         }
         if d.kind.asks() {
             let unseen = d.sessions.iter().filter_map(|w| w.question_id.as_deref()).any(|q| asks.another_than(shown, q));
@@ -1975,7 +1987,7 @@ impl Decisions {
         }
         let says = if merges { self.not_behind_their_back(&d) } else { String::new() };
         match self.dismiss(id) {
-            Ok(d) => Ok(dismissed(id, d.state, &says)),
+            Ok(d) => Ok(dismissed(id, d.state, &if merges { self.and_kept(says) } else { says })),
             Err(e) => Err(Refused::Failed(format!("{e:#}"))),
         }
     }
@@ -1993,6 +2005,9 @@ impl Decisions {
         if out.is_empty() { String::new() } else { format!("GitHub is merging {} at this moment: that came too late for it.", decisions::in_numbers(&out)) }
     }
 }
+
+/// What the user hears of a hold or a dismissal that no file could take yet.
+pub(super) const NOWHERE: &str = "It couldn't be written down yet (is the disk full?): it counts while this tower runs, and is written once there is room. If the tower stops before that, say it again.";
 
 /// What dismissing the decision `id` answers.
 fn dismissed(id: &str, state: State, says: &str) -> Value {

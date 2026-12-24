@@ -2403,6 +2403,49 @@ mod tests {
         }
     }
 
+    /// Neither the PRs' file nor the cards' can be written: a hold and a dismissal count, and the answer says that they are
+    /// in no file yet. With one of the two written there is nothing to say.
+    #[test]
+    fn a_hold_that_no_file_takes_yet_says_so() {
+        for (n, how) in ["held", "held late", "by its number", "dismissed", "dismissed late"].into_iter().enumerate() {
+            for (prs_too, cards_too) in [(true, true), (true, false), (false, true), (false, false)] {
+                let what = format!("{how}, PRs' file closed {prs_too}, cards' {cards_too}");
+                let gh = fake_gh(&format!("hold-nowhere-{n}-{prs_too}-{cards_too}"));
+                serve(&gh, 61, "dev", &["src/Cart.tsx"], "s1");
+                let k = "o/app#61".to_string();
+                let prs = found(&gh, 61, &ui(), true);
+                pass_all(&prs, &k);
+                let (cards, _, m) = with_cards(&gh, &prs);
+                let id = if how.ends_with("late") {
+                    card_that_went(&prs, &cards)
+                } else {
+                    cards.sync_prs(&prs.list());
+                    cards.merge_card()
+                };
+                if prs_too {
+                    std::fs::remove_file(prs.path()).unwrap();
+                    std::fs::create_dir(prs.path()).unwrap();
+                }
+                if cards_too {
+                    std::fs::create_dir(gh.with_file_name(format!("decisions.json.{}.tmp", std::process::id()))).unwrap();
+                }
+                let said = match how {
+                    "held" | "held late" => cards.hold_with(&id, "not now", false, "mac").unwrap(),
+                    "by its number" => cards.hold_pr(&prs.get(&k).unwrap(), "not now", "mac").unwrap(),
+                    _ => {
+                        let asks = super::super::asks::Asks::new(super::super::Shared::new(crate::daemon::state::State::new("off", "test", "test")), Default::default(), "normal");
+                        cards.dismiss_with(&id, &asks).unwrap()
+                    }
+                };
+                let says = said["says"].as_str().unwrap_or("");
+                assert_eq!(says.contains(super::super::decisions::NOWHERE), prs_too && cards_too, "{what}: {says}");
+                assert!(how == "held late" || prs_too && cards_too || says.is_empty(), "{what}: {says}");
+                assert!(prs.get(&k).unwrap().held_ms.is_some() && m.tick().is_empty(), "{what}");
+                assert!(!calls(&gh).contains("pr merge"), "{what}: {}", calls(&gh));
+            }
+        }
+    }
+
     /// The cards can't be read at the start: every open PR may be on hold, so none is merged by itself, before that is on
     /// them and after. One found later isn't touched by it.
     #[test]
