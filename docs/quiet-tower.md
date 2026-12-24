@@ -872,6 +872,64 @@ card, means the card is still the user's but not now. Holding it
   --reason "…"`; the phone's `POST /v1/decisions/{id}/hold`; or a tower,
   told so in chat: its instructions say to hold, never dismiss, with the
   user's words (`assets/tower-core.md`, "On hold, not dismissed").
+- **A merge card on hold holds its merges**, all of the card's:
+  - The tower merges none of them by itself, whatever is pushed, agreed or
+    turns green, and a "Merge all" that is under way stops. Asked right before
+    `gh pr merge` goes out: the card (`Decisions::holds_merge`), and the PR,
+    which carries it too (`Prs::hold_merging`: `held_ms` in `prs.json`), so it
+    stands over a restart. A press that was still asking GitHub as the card
+    went on hold merges nothing and says so.
+  - It ends when the user presses to merge (the card is on hold no longer).
+    Back to waiting, whoever let it go and whatever brought it back, the card
+    waits for that press: its PRs are the user's to merge, also those the tower
+    would merge by itself.
+  - Put on hold a moment after its card went (the tower takes its PR over, say),
+    that word counts all the same (`Decisions::hold_over`): what of it is still
+    open is held from then on and has its card again, on hold. From a tower or a
+    session only on the user's word, as on an open card.
+  - The last question before `gh pr merge` and the merge are one step
+    (`Prs::sets_out`): a hold either stops it or finds it out. Then the answer
+    says so (`says`): GitHub is merging it at this moment, and it is on hold if
+    that comes to nothing. With all of it merged or closed before, nothing is put
+    on hold, and the answer says what became of each.
+  - The card stays while a PR of it is open, as a draft or under review again
+    too, and also when its space is closed (so does a later card of such a PR,
+    `PrRef::held`: the tower doesn't merge it any more). It comes back by itself once one is
+    ready for the user (`Hold::resting`, and `Hold::due` for what brought it).
+    Its PRs merged or closed elsewhere: it is over, says how, and that is said
+    once ("No longer on hold: …").
+  - `decisions.json` can't be read: every PR open then may be on hold, so they
+    are all the user's to merge, and say why (`Book::holds_lost`,
+    `Pr::held_unknown`). That stays so, over a restart too, until `prs.json` has
+    it: on a full disk that can be a while.
+- **So does what a session asks for a merge** ("merge #61, please"), or a
+  tower's raise about one, when the user puts that on hold: the PRs it means
+  are held as a merge card's own are (`Decision::merges_meant`,
+  `Hold::merges`).
+  - The one it names, when each word of the question is about the merge of just
+    that one ("Is PR #61 ready to be merged?"; `asks_just_that_merge`). Any
+    other word may mean another one ("… and the docs", "… first?"), and so may
+    an answer. Then, as with a question that names none, every open PR of its
+    session waits, and those it or an answer names, whosever they are; its
+    session has none, and it names none of its space: every open one of its
+    space, beside one from elsewhere that is named. A PR too many waits for a
+    press; one too few would be merged against the user's word. The one it names
+    is merged: nothing waits with it any more.
+  - It asks for a merge when it, its message or an answer says so ("merge",
+    "be merged"), and in other words ("go in", "land", "into dev", …) where a PR
+    is named. A PR that another question names waits with that one, alone; so
+    does one that the message names in one sentence with such other words ("#61
+    can land now"), or right before one that goes on about it ("#61 is green. It
+    can land now").
+  - Its row under "On hold", `tower hold`'s answer and the phone's `hold` say
+    which. They are looked up again at each look, so a PR that comes later is
+    held too, and while none is known, each one it may mean is.
+  - The merge card that it goes into takes the hold over, with the user's
+    words, when it is about nothing else (`Book::hold_for_card`). Any other
+    merge card comes as ever and asks them; its held PRs are theirs to press.
+  - Put on hold when it is over already (its session went on, or it is on its
+    merge card), the word counts for the merge: those PRs are the user's to press,
+    and the answer says so (`Decisions::merge_held`). It isn't back itself.
 - **Held**: still open, still listed, but out of the queue and every count
   (the state has it in `decisions_held`, not `decisions`; not in
   `decisions_count`, the orb's badge, the phone's `count`, a mission's
@@ -896,7 +954,7 @@ card, means the card is still the user's but not now. Holding it
     `covered` makes; `Hold::weighed` keeps each read once) and found to
     be what it waited for;
   - let go: `tower unhold`, "Back to waiting", `/unhold`, or a tower that
-    saw what it waited for done.
+    saw what it waited for done. (A merge then waits for the user's press.)
 - History: a `decision` entry with `status` `on hold` or `back`, for the
   record.
 

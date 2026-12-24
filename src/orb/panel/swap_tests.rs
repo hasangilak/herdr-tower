@@ -552,7 +552,7 @@ fn a_countdown_is_no_change(cx: &mut TestAppContext) {
         for key in [false, true] {
             let at = |left: u32| {
                 let mut s = set("d1", "claude-permission", 1, false);
-                s["detail"] = json!(format!("Claude Code will automatically block this request in 1:{left}"));
+                s["detail"] = json!(format!("⚠ Claude Code will automatically block this request in 1:{left}"));
                 let mut d = asked("d1", "permission");
                 d["detail"] = s["detail"].clone();
                 (d, s)

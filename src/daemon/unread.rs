@@ -208,6 +208,10 @@ impl Files {
             }
         }
         self.prs.save_again();
+        // (Their file has all of it by now, and with it what only the cards' file kept until then.)
+        if self.decisions.holds_lost() && self.prs.saved() {
+            (self.known)();
+        }
         self.reviews.save_again();
         self.prs.take_missed();
     }
@@ -291,6 +295,47 @@ mod tests {
         assert_eq!(Kept::of("agenda"), None);
     }
 
+    /// The files kept under `dir`, and how often the cards were looked at (`look`).
+    fn files(dir: &std::path::Path, decisions: Decisions, look: impl Fn(&Decisions, &Prs) + Send + Sync + 'static) -> (Files, Arc<AtomicU32>) {
+        let prs = Prs::at(dir.join("ui/prs.json"), "/usr/bin/false".into());
+        let hands = crate::daemon::reviews::Real { sendq: crate::daemon::sendq::SendQueue::at(dir.join("queue.json")), decisions: decisions.clone(), watches: Default::default() };
+        let reviews = Reviews::at(dir.join("reviews.json"), dir.join("own"), prs.clone(), None, Arc::new(hands));
+        let known: Arc<AtomicU32> = Arc::default();
+        let (k, d, p) = (known.clone(), decisions.clone(), prs.clone());
+        let known_now = move || {
+            k.fetch_add(1, Ordering::SeqCst);
+            look(&d, &p);
+        };
+        (Files { ui: dir.join("ui"), prs, reviews, decisions, known: Arc::new(known_now) }, known)
+    }
+
+    /// Which merges are on hold is lost, and the PRs' file can't be written with that. Once it can, the watch has it
+    /// written, and that is the end of it: the cards are looked at once.
+    #[test]
+    fn lost_holds_are_settled_as_the_prs_can_be_written_again() {
+        let dir = std::env::temp_dir().join(format!("tower-unread-lost-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ui")).unwrap();
+        let file = dir.join("ui/prs.json");
+        std::fs::write(&file, br#"{"prs": [{"repo": "acme/shop", "number": 7, "state": "open"}]}"#).unwrap();
+        std::fs::write(dir.join("decisions.json"), "{\"open\": [{").unwrap();
+        let decisions = Decisions::at(Shared::new(State::new("off", "test", "test")), dir.join("decisions.json"));
+        let (files, known) = files(&dir, decisions, |d, p| crate::daemon::sync_merges_as(d, p, true));
+        let mut w: [Watch; 3] = Default::default();
+        // (No file is moved onto a folder.)
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        crate::daemon::sync_merges_as(&files.decisions, &files.prs, true);
+        files.look(&mut w, 0);
+        assert_eq!((files.decisions.holds_lost(), known.load(Ordering::SeqCst)), (true, 0));
+        std::fs::remove_dir(&file).unwrap();
+        files.look(&mut w, 5_000);
+        files.look(&mut w, 10_000);
+        assert_eq!((files.decisions.holds_lost(), known.load(Ordering::SeqCst)), (false, 1));
+        assert!(Prs::at(file, "/usr/bin/false".into()).get("acme/shop#7").unwrap().held_unknown);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The three files unread as the tower starts, then watched: a card each
     /// after a minute, gone once each reads; the PRs' cards are looked at then.
     #[test]
@@ -305,14 +350,8 @@ mod tests {
             std::fs::write(p, g).unwrap();
             spoil(p, "cut off");
         }
-        let prs = Prs::at(paths[1].clone(), "/usr/bin/false".into());
-        let shared = Shared::new(State::new("off", "test", "test"));
-        let decisions = Decisions::new(shared);
-        let hands = crate::daemon::reviews::Real { sendq: crate::daemon::sendq::SendQueue::at(dir.join("queue.json")), decisions: decisions.clone(), watches: Default::default() };
-        let reviews = Reviews::at(paths[2].clone(), dir.join("own"), prs.clone(), None, Arc::new(hands));
-        let known: Arc<AtomicU32> = Arc::default();
-        let k2 = known.clone();
-        let files = Files { ui: ui.clone(), prs, reviews, decisions, known: Arc::new(move || { k2.fetch_add(1, Ordering::SeqCst); }) };
+        let decisions = Decisions::new(Shared::new(State::new("off", "test", "test")));
+        let (files, known) = files(&dir, decisions, |_, _| ());
         let mut w: [Watch; 3] = Default::default();
         let open = || Kept::ALL.map(|k| files.decisions.unread_card_open(k.word()));
         files.look(&mut w, 0);

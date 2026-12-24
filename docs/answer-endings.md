@@ -57,7 +57,7 @@ history; "note" is said to the user (`tower history` keeps it too).
 
 | | How it ends | Who hears | Test |
 |---|---|---|---|
-| E1 | It stops half way, or somebody else is at its terminal for as long as it waits | Whoever pressed reads why; the card has the error | `the_same_set_read_again_keeps_where_it_stands` |
+| E1 | It stops half way, or somebody else is at its terminal for as long as it waits | Whoever pressed reads why; the card is open and says why, wherever it is looked at | `the_same_set_read_again_keeps_where_it_stands`, `a_card_says_why_its_answer_stopped` |
 | E2 | It has a result, or the dialog is gone and its command runs | Nothing is claimed | `a_dialog_is_judged_by_its_result` |
 | E3 | The dialog still stands there | The card is open again, told once | the same |
 | E4 | Claude Code had refused the command by itself already | A note: it came too late, and what was asked. Not after a plain no, and not when the session has a card by then that says so (one that comes later adds that it stopped there). For a question nobody can tell why it is over (it may have been the user's own Esc): record only. What they had typed on the card before is said with it (F10), also when the session's card says the rest; not after a plain no, which is done as they meant it, nor for such a question: they may have ended it there | `a_yes_that_came_after_claude_code_refused_is_told` |

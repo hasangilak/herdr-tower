@@ -425,6 +425,7 @@ fn refused(t: &dyn Tower, id: &str, r: Refused) -> Response {
         Refused::Unknown(_) => Response::error(404, "no_decision", "no decision with that id"),
         Refused::Closed { id, state } => closed(id, state.word()),
         Refused::Merge(_) => merge_error(&now),
+        Refused::TooLate(why) | Refused::MergeWaits(why) => Response::error(409, "closed", why),
         Refused::Bad(why) => Response::error(400, "bad_answer", why),
         Refused::Changed(why) => Response::error(409, "changed", why),
         Refused::Soon(soon) => too_soon(soon),
@@ -481,9 +482,17 @@ fn hold_decision(t: &dyn Tower, req: &Request, device: &auth::Device, id: &str, 
     let body = req.json().unwrap_or_default();
     let words = body[if unhold { "why" } else { "reason" }].as_str().unwrap_or("");
     match t.hold(id, words, unhold, &format!("phone:{}", device.id)) {
-        Ok(d) => Ok(Response::json(200, &json!({ "decision": d }))),
+        Ok(mut d) => {
+            let says = d.as_object_mut().and_then(|d| d.remove("says"));
+            let mut v = json!({ "decision": d });
+            if let Some(says) = says {
+                v["says"] = says;
+            }
+            Ok(Response::json(200, &v))
+        }
         Err(Refused::Unknown(_)) => Err(Response::error(404, "no_decision", "no decision with that id")),
         Err(Refused::Closed { state, .. }) => Err(Response::error(409, "closed", &format!("it is {} already", state.word()))),
+        Err(Refused::TooLate(why) | Refused::MergeWaits(why)) => Err(Response::error(409, "closed", &why)),
         Err(e) => Err(Response::error(409, if unhold { "not_on_hold" } else { "cannot_hold" }, &e.to_string())),
     }
 }
@@ -1218,6 +1227,41 @@ mod tests {
         r.delete(&format!("/v1/decisions/{other}"));
         let (st, v) = r.post(&format!("/v1/decisions/{other}/hold"), "{}");
         assert_eq!((st, code(&v)), (409, Some("closed")), "{v}");
+    }
+
+    /// Put on hold on the phone as its card went: it is back on hold, and `says` tells it; or its PR is merged, and the
+    /// refusal says that.
+    #[test]
+    fn a_merge_card_that_went_is_put_on_hold_from_the_phone() {
+        let r = rig("hold-gone");
+        let pr = crate::prs::Pr { repo: "acme/shop".into(), number: 7, base: "dev".into(), state: "open".into(), waiting: true, space: Some("Shop".into()), ..Default::default() };
+        let now = Arc::new(Mutex::new(pr.clone()));
+        let stand = now.clone();
+        r.tower.decisions.on_hold(|_| (), move |_| Ok(vec![(false, stand.lock().unwrap().clone())]));
+        let hold = |merged: bool| {
+            r.tower.decisions.sync_prs(std::slice::from_ref(&pr));
+            let id = r.tower.decisions.merge_card();
+            r.tower.decisions.sync_prs(&[]);
+            if merged {
+                *now.lock().unwrap() = crate::prs::Pr { state: "merged".into(), merged_by: Some("tower".into()), ..pr.clone() };
+            }
+            r.post(&format!("/v1/decisions/{id}/hold"), r#"{"reason":"after lunch"}"#)
+        };
+        let (st, v) = hold(false);
+        assert_eq!((st, v["says"].as_str(), v["decision"]["hold"]["reason"].as_str()), (200, Some("Its card was gone already. It is back, on hold: only your press merges PR #7."), Some("after lunch")), "{v}");
+        assert!(v["decision"].get("says").is_none());
+        let id = v["decision"]["id"].as_str().unwrap().to_string();
+        let (st, v) = r.post(&format!("/v1/decisions/{id}/hold"), "{}");
+        assert!(st == 200 && v.get("says").is_none(), "{v}");
+        // What a session asked for, gone as well: over it is, and the message says that its merge waits.
+        let ask = crate::decisions::Raise { text: "Merge #7, please".into(), why: "design".into(), space: Some("Shop".into()), ..Default::default() };
+        let id = r.tower.decisions.raise(ask).0.id;
+        r.tower.decisions.dismiss(&id).unwrap();
+        let (st, v) = r.post(&format!("/v1/decisions/{id}/hold"), r#"{"reason":"after lunch"}"#);
+        assert_eq!((st, code(&v), v["error"]["message"].as_str()), (409, Some("closed"), Some("It is over already. Its merge waits all the same: only your press merges #7.")), "{v}");
+        r.tower.decisions.sync_prs(&[crate::prs::Pr { state: "merged".into(), ..pr.clone() }]);
+        let (st, v) = hold(true);
+        assert_eq!((st, code(&v), v["error"]["message"].as_str()), (409, Some("closed"), Some("Not put on hold: the tower merged PR #7 already.")), "{v}");
     }
 
     /// The phone's Undo while an answer still waits: `take-back`, by the

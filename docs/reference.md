@@ -45,6 +45,7 @@ tower decisions [--space <space>]   # what only you can decide, most pressing fi
 tower take-back <id> --why "…"       # a tower takes back its own raise that is moot; the record says who, when and why
 tower hold <id> [--reason "…"]      # on hold: listed under On hold, not counted or said, back when it changes or what it waits for is done
 tower unhold <id> [--why "…"]       # back to waiting for you: counted again, said once
+                                   # (a merge that was on hold is never merged by the tower itself, only by your press)
 tower orb           # just the orb
 ```
 
@@ -1028,12 +1029,35 @@ something of the session's waits behind the panel, or an instruction is to go
 in, the panel is closed all the same. The Esc is noted before it is pressed
 and never pressed twice; a screen that can't be read changes nothing.
 
+Newer versions of Claude Code (seen from 2.1.353 on, not for everybody) have a
+side chat instead: right of the session behind a border, or in a frame over the
+input box when the window is narrow. Every side question goes into the same
+one, it stays until somebody closes it, and after a question what is typed goes
+into the chat, not into the session. Its last line says which of the two it is:
+"esc to go back" or "esc to stop" is the chat, "ctrl+x tab to type here" is the
+session. The tower never presses Esc for it: that doesn't close it, and stops
+the turn when the typing is the session's. It closes the chat with `ctrl+x x`,
+which does nothing unless the typing is in the chat; when it isn't, `ctrl+x tab`
+goes first, and only while the session is at rest. It closes only a chat in
+which every question is the tower's own and nothing is half typed; when it goes
+on under what shows of it, only its transcript can say so. One that
+can't be closed now stays, with a line in the record, and is tried again every
+half a minute; nobody is asked about it. A chat of the tower's that an earlier
+version left open is closed the same way after a start. Where a side chat of
+the user's own is open, also a hidden one, the tower asks nothing in it: the
+question is answered from the transcript.
+
 A panel is never a card or an alert, and nothing is typed under it: one of the
 user's own is left alone, and what is to go in waits until it is closed, an
-answer of the user's too, also one to a session at rest. Only when a request
-of the session's waited behind one for two minutes is there a card that says
-so. When instructions wait that long, the brain gets one note, and `tower
-queue list` says why they wait.
+answer of the user's too, also one to a session at rest. The same holds for a
+side chat while it has the typing; while the session has it, nothing waits, and
+the session may restart on an update, but not while an answer is written in the
+chat or the chat goes on under what shows. Something that looks like a side chat but
+says neither is never taken for a free way: nothing is typed, and the reason is
+said. Only when a request of the session's waited behind one for two minutes is
+there a card that says so (behind something half typed in a side chat too:
+`ctrl+x tab` there shows it). When instructions wait that long, the brain gets
+one note, and `tower queue list` says why they wait.
 
 Any other session, or one whose answer doesn't show within 90 s, is answered
 from its transcript, and says why. The question and the answer go into the
