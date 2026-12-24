@@ -607,6 +607,18 @@ impl Plans {
         for (id, address) in list {
             self.look_at(&id, &address);
         }
+        self.none_missed();
+    }
+
+    /// A plan that is over, or whose planner is gone, misses none any more:
+    /// the card for those that don't start says nothing of it (`planner_down`).
+    fn none_missed(&self) {
+        let has: Vec<String> = lock(&self.book).plans.iter().filter(|p| p.is_open() && p.address.is_some()).map(|p| p.id.clone()).collect();
+        let over: Vec<String> = lock(&self.back).iter().filter(|(id, b)| !b.busy && !has.contains(id)).map(|(id, _)| id.clone()).collect();
+        for id in over {
+            lock(&self.back).remove(&id);
+            super::brains::planner_down(&plans::planner_name(&id), None);
+        }
     }
 
     /// Every place is taken, and a plan that may have a planner waits for one.
@@ -1616,6 +1628,12 @@ mod tests {
         plans.look_at("p1", "tw-pl");
         assert_eq!((lock(&fake.back).len(), lock(&plans.back)["p1"].failed), (2, 2));
         assert_eq!(lock(&plans.book).get("p1").unwrap().address.as_deref(), Some("tw-pl"), "not given up");
+        plans.look(true);
+        assert!(lock(&plans.back).contains_key("p1"));
+        // The plan is over: its planner isn't missed any more, and no card says so.
+        plans.change(|b| b.close("p1", None, 9)).unwrap();
+        plans.look(true);
+        assert!(lock(&plans.back).is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 
