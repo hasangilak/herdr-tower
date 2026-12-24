@@ -189,10 +189,20 @@ impl Decisions {
     fn save(&self, book: &Book) {
         if let Some(path) = &self.path {
             let kept = book.save(path);
-            self.unkept.store(kept.is_err(), std::sync::atomic::Ordering::SeqCst);
-            if let Err(e) = kept {
-                eprintln!("[decisions] can't keep them in {}: {e:#}", path.display());
+            let failed_before = self.unkept.swap(kept.is_err(), std::sync::atomic::Ordering::SeqCst);
+            // (Said once a stretch: it is tried every few seconds.)
+            if let Err(e) = kept
+                && !failed_before
+            {
+                eprintln!("[decisions] can't keep them in {} ({e:#}): tried again", path.display());
             }
+        }
+    }
+
+    /// Written again, when the last write failed (a full disk, say): what is on hold would be lost at the next start.
+    pub fn save_again(&self) {
+        if self.unkept.load(std::sync::atomic::Ordering::SeqCst) {
+            self.save(&lock(&self.book));
         }
     }
 

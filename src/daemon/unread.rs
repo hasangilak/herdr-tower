@@ -207,6 +207,7 @@ impl Files {
                 Want::Leave => {}
             }
         }
+        self.decisions.save_again();
         self.prs.save_again();
         // (Their file has all of it by now, and with it what only the cards' file kept until then.)
         if (self.decisions.holds_lost() || !self.decisions.marks_owed().is_empty()) && self.prs.saved() {
@@ -360,6 +361,29 @@ mod tests {
         files.look(&mut w, 10_000);
         assert_eq!((files.decisions.marks_owed().len(), known.load(Ordering::SeqCst)), (0, 1));
         assert_eq!(Prs::at(file, "/usr/bin/false".into()).get("acme/shop#7").unwrap().held_ms, Some(5));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The cards couldn't be written, and nothing on them changes since: they are in their file all the same as soon as
+    /// that can be, with a hold on a PR nobody knows yet.
+    #[test]
+    fn cards_no_file_had_are_written_as_soon_as_they_can_be() {
+        let dir = std::env::temp_dir().join(format!("tower-unread-cards-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ui")).unwrap();
+        let (file, k) = (dir.join("decisions.json"), "acme/shop#8");
+        let at = || Decisions::at(Shared::new(State::new("off", "test", "test")), dir.join("decisions.json"));
+        let (files, _) = files(&dir, at(), |_, _| {});
+        let mut w: [Watch; 3] = Default::default();
+        // (No file is moved onto a folder.)
+        std::fs::create_dir(&file).unwrap();
+        files.decisions.hold_ahead(k, "not yet", "cli");
+        files.look(&mut w, 0);
+        assert!(files.decisions.list(None, false)["unkept"].is_string());
+        std::fs::remove_dir(&file).unwrap();
+        files.look(&mut w, 5_000);
+        assert!(files.decisions.list(None, false)["unkept"].is_null());
+        assert!(at().ahead(k).is_some_and(|a| a.reason == "not yet"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
