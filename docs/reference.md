@@ -1039,7 +1039,8 @@ session. The tower never presses Esc for it: that doesn't close it, and stops
 the turn when the typing is the session's. It closes the chat with `ctrl+x x`,
 which does nothing unless the typing is in the chat; when it isn't, `ctrl+x tab`
 goes first, and only while the session is at rest. It closes only a chat in
-which every question is the tower's own and nothing is half typed. One that
+which every question is the tower's own and nothing is half typed; when it goes
+on under what shows of it, only its transcript can say so. One that
 can't be closed now stays, with a line in the record, and is tried again every
 half a minute; nobody is asked about it. A chat of the tower's that an earlier
 version left open is closed the same way after a start. Where a side chat of

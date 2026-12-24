@@ -47,8 +47,6 @@ const BEHIND_MS: u64 = 2 * 60_000;
 const AGAIN_MS: u64 = 30_000;
 /// And while it can't be told whose it is. (That may take a look at the whole transcript.)
 const UNSURE_AGAIN_MS: u64 = 10 * 60_000;
-/// A side chat's newest question is in sight; so soon after the tower's, no other one went into it unseen.
-const FRESH_MS: u64 = 2 * 60_000;
 /// Seen again after more than this, something waiting behind a panel is another.
 const BEHIND_GAP_MS: u64 = 90_000;
 
@@ -153,17 +151,16 @@ impl Asked {
     }
 
     /// The tower may close this chat: it is all its own, and nothing is half
-    /// typed in it. What is scrolled away counts too: a question and its answer
-    /// are more than one row, and the newest question is always in sight, but
-    /// for somebody who scrolled back. Else its transcript says it, which has
-    /// the whole chat once the turn is over.
-    fn may_close(&self, c: &Chat, h: &Hands, now: u64) -> bool {
+    /// typed in it. What is scrolled away counts too: one row over what shows is
+    /// no question with its answer, but under it anything may stand, however
+    /// new the tower's question is. Else its transcript says it, which has the
+    /// whole chat once the turn is over.
+    fn may_close(&self, c: &Chat, h: &Hands) -> bool {
         if c.draft || c.request || c.typing == Typing::Unknown || !self.all_mine(c) {
             return false;
         }
         let first = c.over <= 1 && !c.said[0].0.is_empty();
-        let last = c.under == 0 || now.saturating_sub(self.at_ms) <= FRESH_MS;
-        first && last || (h.rest)() && (h.kept)().is_some_and(|all| {
+        first && c.under == 0 || (h.rest)() && (h.kept)().is_some_and(|all| {
             let newest = c.said.iter().rev().find(|(q, _)| !q.is_empty());
             all.iter().all(|(q, _)| self.asked_it(q)) && all.last().is_some_and(|(q, _)| newest.is_none_or(|(n, _)| same_question(n, q)))
         })
@@ -430,9 +427,9 @@ fn chat_over(book: &Mutex<Book>, address: &str, mut asked: Asked, c: &Chat, h: &
         let whole = all.into_iter().rev().find(|(q, a)| same_question(q, &asked.question) && !a.trim().is_empty());
         asked.answer = whole.map_or_else(|| format!("{} …", asked.answer), |(_, a)| a.trim().to_string());
     }
-    let closed = shut(&asked, c, h, now);
+    let closed = shut(&asked, c, h);
     let whose = !closed && !c.draft && !c.request && c.typing != Typing::Unknown && (h.rest)();
-    let unsure = whose.then(|| !asked.may_close(c, h, now));
+    let unsure = whose.then(|| !asked.may_close(c, h));
     if let Some(unsure) = unsure {
         let mut b = held(book);
         let a = b.entry(address, asked.at_ms)?;
@@ -473,8 +470,8 @@ fn chat_over(book: &Mutex<Book>, address: &str, mut asked: Asked, c: &Chat, h: &
 ///
 /// (Should the look before `ctrl+x x` say no after that, the typing stays in
 /// the chat: only for somebody who began to type within that half second.)
-fn shut(asked: &Asked, c: &Chat, h: &Hands, now: u64) -> bool {
-    if c.typing == Typing::Session && !(h.rest)() || !asked.may_close(c, h, now) {
+fn shut(asked: &Asked, c: &Chat, h: &Hands) -> bool {
+    if c.typing == Typing::Session && !(h.rest)() || !asked.may_close(c, h) {
         return false;
     }
     let shows = || match open(&(h.screen)()?) {
@@ -482,7 +479,7 @@ fn shut(asked: &Asked, c: &Chat, h: &Hands, now: u64) -> bool {
         Some(Open::Panel(_)) => None,
         None => Some(None),
     };
-    let ready = |to: Typing| shows().flatten().is_some_and(|c| c.typing == to && asked.may_close(&c, h, now));
+    let ready = |to: Typing| shows().flatten().is_some_and(|c| c.typing == to && asked.may_close(&c, h));
     if !(h.free)() {
         return false;
     }
@@ -1565,14 +1562,15 @@ pub mod tests {
         }
     }
 
-    /// An answer longer than the chat stands still in it while it is still being written.
+    /// An answer longer than the chat stands still in it while it is still being written. It is told once it is there; the
+    /// chat is closed only when its transcript says that nothing else is under what shows.
     #[test]
     fn a_long_answer_is_not_cut_off_in_a_side_chat() {
         let rows = ["", " ❯ is the roof tight?", "", " ⏺ 1. Heron", "   2. Tern", " ↑ 1 more · ↓ 14 more"];
-        for (rest, kept, answer) in [
-            (false, None, "1. Heron\n2. Tern …"),
-            (true, Some(pairs(&[(ROOF_Q, "1. Heron\n2. Tern\n3. Gull")])), "1. Heron\n2. Tern\n3. Gull"),
-            (true, None, "1. Heron\n2. Tern …"),
+        for (rest, kept, answer, closed) in [
+            (false, None, "1. Heron\n2. Tern …", false),
+            (true, Some(pairs(&[(ROOF_Q, "1. Heron\n2. Tern\n3. Gull")])), "1. Heron\n2. Tern\n3. Gull", true),
+            (true, None, "1. Heron\n2. Tern …", false),
         ] {
             let s = Side::new("long", beside(&[], &rows, None, COMING));
             s.rest.set(rest);
@@ -1580,7 +1578,7 @@ pub mod tests {
             assert!((0..6).all(|_| s.look(2_000).is_none()) && s.went() == (vec![], true));
             s.show(beside(&[], &rows, None, IN_CHAT));
             assert_eq!((s.look(3_000), s.went()), (None, (vec![], true)));
-            assert_eq!((s.look(3_000), s.went()), (end(answer), (all(&[X]), false)));
+            assert_eq!((s.look(3_000), s.went()), (end(answer), if closed { (all(&[X]), false) } else { (vec![], true) }));
         }
     }
 
@@ -1690,15 +1688,15 @@ pub mod tests {
         assert_eq!(s.went().0, all(&[X]));
     }
 
-    /// Each of it alone: rows over what shows, an answer whose question is over it, and rows under it once it isn't new
-    /// any more.
+    /// Each of it alone: rows over what shows, an answer whose question is over it, and rows under it, however new it is.
     #[test]
     fn a_part_of_a_side_chat_is_no_proof() {
+        const LATE: u64 = 3 * 60_000;
         let over = ["", " ❯ is the roof tight?", "", " ⏺ It is.", " ↑ 4 more"];
         let answer = ["   It hangs.", "", " ❯ is the roof tight?", "", " ⏺ It is."];
         let under = ["", " ❯ is the roof tight?", "", " ⏺ It is.", " ↓ 3 more"];
         let whole = ["", " ❯ is the roof tight?", "", " ⏺ It is.", " ↑ 1 more"];
-        for (rows, after_ms, closed) in [(&over[..], 0, false), (&answer[..], 0, false), (&under[..], 0, true), (&under[..], FRESH_MS + 1, false), (&whole[..], FRESH_MS + 1, true)] {
+        for (rows, after_ms, closed) in [(&over[..], 0, false), (&answer[..], 0, false), (&under[..], 0, false), (&under[..], LATE, false), (&whole[..], 0, true), (&whole[..], LATE, true)] {
             let s = Side::new("part", beside(&[], rows, None, IN_CHAT));
             s.rest.set(true);
             assert_eq!((0..3).filter_map(|_| s.look(1_000 + after_ms)).count(), 1, "{rows:?}");
@@ -1748,7 +1746,7 @@ pub mod tests {
             kept: &|| None,
             every: Duration::ZERO,
         };
-        assert!(!shut(&a, &c, &hands, 2_000));
+        assert!(!shut(&a, &c, &hands));
     }
 
     /// Something is to be typed: who gets it, by what stands there.
