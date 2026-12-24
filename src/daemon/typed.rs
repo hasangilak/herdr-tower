@@ -229,6 +229,18 @@ impl Log {
         Whose::User
     }
 
+    /// `said`, a message in `terminal`'s transcript, isn't the user's own
+    /// typing there: the tower typed it (its prompt taken or not; a command
+    /// by its name), it is the task its terminal was started with (`given`),
+    /// or another terminal or session sent it. The text `but` is the one
+    /// asked about, and doesn't count. Takes nothing.
+    pub fn known(&self, terminal: &str, said: &str, given: Option<&str>, but: &str) -> bool {
+        let (text, but) = (words(said), words(but));
+        let is = |t: &Typed| same_words(&text, &t.words) || (text.starts_with('/') && t.words.split(' ').next() == Some(text.as_str()));
+        let sent = || hc_sender(said).is_some() || crate::introduce::is_introduction(said) || crate::peers::sender_in(&text).is_some();
+        sent() || given.is_some_and(|g| same_words(&text, &words(g))) || self.typed.iter().any(|t| t.terminal == terminal && t.words != but && is(t))
+    }
+
     /// The tower typed into `terminal` within `within` ms of `now` (its prompt taken or not).
     pub fn typed_lately(&self, terminal: &str, now: u64, within: u64) -> bool {
         self.typed.iter().any(|t| t.terminal == terminal && now.saturating_sub(t.done_ms.unwrap_or(t.at_ms)) <= within)
@@ -248,10 +260,14 @@ fn hc_sender(prompt: &str) -> Option<String> {
     Some(from.to_string())
 }
 
-/// A text's words for comparing: without what delivered it (`<hc from=…>`,
-/// `<pasted_content …>` and their ends), without control characters, every
-/// run of whitespace one space, in lower case.
+/// A text's words for comparing: as `plain` has them, in lower case.
 pub fn words(text: &str) -> String {
+    plain(text).to_lowercase()
+}
+
+/// A text without what delivered it (`<hc from=…>`, `<pasted_content …>` and
+/// their ends), without control characters, every run of whitespace one space.
+pub fn plain(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
     while let Some(i) = rest.find('<') {
@@ -270,13 +286,13 @@ pub fn words(text: &str) -> String {
         }
     }
     out.push_str(rest);
-    crate::hc::clean(&out).split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+    crate::hc::clean(&out).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The same words: equal, or (for a text long enough to tell) the start of
 /// the shorter is in the longer one (a prompt can come with more around it,
 /// or cut).
-fn same_words(a: &str, b: &str) -> bool {
+pub fn same_words(a: &str, b: &str) -> bool {
     if a.is_empty() || b.is_empty() {
         return false;
     }
@@ -294,6 +310,14 @@ fn same_words(a: &str, b: &str) -> bool {
 fn log() -> std::sync::MutexGuard<'static, Log> {
     static LOG: OnceLock<Mutex<Log>> = OnceLock::new();
     LOG.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Since when all that the tower types is in here: what an earlier run of it
+/// typed isn't, nor what that one still had under way as it stopped. (Asked
+/// once as the daemon starts.)
+pub fn remembers_since() -> u64 {
+    static BEGAN: OnceLock<u64> = OnceLock::new();
+    BEGAN.get_or_init(crate::history::now_ms) + JUST_MS
 }
 
 /// The daemon's: the tower is about to type `text` into `terminal`.
@@ -314,6 +338,11 @@ pub fn done(id: u64, ok: bool) {
 /// The daemon's: whose a prompt is (see `Log::whose`).
 pub fn whose(terminal: &str, prompt: &str, given: Option<&str>, at_ms: u64) -> Whose {
     log().whose(terminal, prompt, given, at_ms)
+}
+
+/// The daemon's: `said` isn't the user's own typing in `terminal` (see `Log::known`).
+pub fn known(terminal: &str, said: &str, given: Option<&str>, but: &str) -> bool {
+    log().known(terminal, said, given, but)
 }
 
 /// The daemon's: the tower typed into `terminal` lately.
@@ -366,6 +395,32 @@ mod tests {
         for same in [Whose::Terminal("t7h".into()), Whose::Session, Whose::Tower(NOTE.into()), Whose::Tower("reply".into()), Whose::Tower("start".into())] {
             assert_eq!(order(same.clone()), Order::Same, "{same:?}");
         }
+    }
+
+    /// A message in a transcript is known when the tower typed it, whether
+    /// its prompt took it or not, or when another terminal sent it.
+    #[test]
+    fn a_message_is_known_when_the_tower_typed_it_or_another_sent_it() {
+        let mut l = Log::default();
+        for text in ["Count the oars.", "/compact keep the list of boats", "Yes"] {
+            let id = l.note("t5", text, "reply", T0);
+            l.done(id, true, T0 + 10);
+        }
+        assert_eq!(l.whose("t5", "Count the oars.", None, T0 + 20), Whose::Tower("reply".into()));
+        for said in ["count the  oars.", "/compact", "yes", "<hc from=\"t9\">Close the gate.</hc>", "From t7h: where are the oars?"] {
+            assert!(l.known("t5", said, None, ""), "{said}");
+        }
+        for (at, said) in [("t5", "Close the gate."), ("t5", "/clear"), ("t5", "Yes, but only the first."), ("t6", "Count the oars.")] {
+            assert!(!l.known(at, said, None, ""), "{at}: {said}");
+        }
+        // The task it was started with; and the text asked about, inside a longer message, isn't what makes that one known.
+        assert!(l.known("t5", "Close the gate.", Some("close the gate."), ""));
+        let id = l.note("t5", "Yes, sort them by name.", "reply", T0);
+        l.done(id, true, T0 + 10);
+        let longer = "and the oarsYes, sort them by name.";
+        assert!(l.known("t5", longer, None, "") && !l.known("t5", longer, None, "Yes, sort them by name."));
+        // (Looking takes nothing: a prompt with those words is the tower's all the same.)
+        assert_eq!(l.whose("t5", "Yes", None, T0 + 30), Whose::Tower("reply".into()));
     }
 
     #[test]

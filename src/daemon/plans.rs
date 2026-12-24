@@ -101,7 +101,8 @@ impl World {
 
 /// How the space, the account and the user's word on `p` stand now.
 fn facts_of(p: &Plan) -> Facts {
-    let mut f = rules::space_facts(&crate::spaces::load(), space_of(p));
+    let Some(spaces) = crate::spaces::last_known(&config::ui_dir()) else { return Facts { unknown: true, ..Default::default() } };
+    let mut f = rules::space_facts(&spaces, space_of(p));
     // (The accounts are asked only when nothing else says no: that runs a program.)
     if rules::waits(p, &f, now()).is_none() {
         account_facts(p, &mut f);
@@ -1223,6 +1224,10 @@ impl Plans {
             let long = |p: &Plan| rules::untold(p, from, false).iter().any(|f| now().saturating_sub(f.at_ms) >= rules::TAKES_MS);
             let why = if p.status == plans::Status::Live { rules::waits(p, &facts, now()).or_else(|| self.turn(&p.id, &starting).filter(|_| long(p))) } else { Some("its planner has ended".into()) };
             let Some(why) = why else { continue };
+            // (Whether anybody still asks there isn't known: told once it is.)
+            if facts.unknown {
+                continue;
+            }
             // (Nobody asks in a closed space: what is left there is told here, once.)
             let over = matches!(facts.space, None | Some(crate::missions::State::Closed));
             if facts.muted && space.is_none() && !over {
@@ -1274,18 +1279,14 @@ impl Plans {
         let Some(n) = what.strip_prefix("rev:").and_then(|n| n.parse::<u32>().ok()) else {
             return self.answer(id, what, answer, "you");
         };
-        let apply = answer.trim().to_lowercase().starts_with("apply");
+        let Some(apply) = plans::applies(answer) else { bail!("say \"apply it\" or \"keep the plan as it is\" (what else you write goes to the planner)") };
         let p = self.change(|b| b.decide_revision(id, n, apply, now()).map(|_| b.get(id).cloned().unwrap_or_default()))?;
         eprintln!("[plans] {id}: revision {n} {}", if apply { "applied by the user" } else { "kept out by the user" });
         if apply {
             self.route(id);
         }
         if let Some(address) = p.address.clone().filter(|_| !cfg!(test)) {
-            let note = if apply {
-                format!("[plan {id}] The user applied revision {n}: the plan is version {} now. Put it in plan.md and republish the same artifact with what changed.", p.version)
-            } else {
-                format!("[plan {id}] The user kept the plan as it is: revision {n} is not applied ({answer}). Find another way for its findings, or say with `tower plan keep {id} --why \"…\" --finding <ids>` why there is none.")
-            };
+            let note = plans::revision_note(id, n, apply, p.version, answer);
             let _ = self.sendq.add_note(&address, &note);
         }
         Ok(json!({ "plan": id, "revision": n, "applied": apply, "version": p.version }))
@@ -2452,6 +2453,43 @@ mod tests {
         let b = lock(&plans.book);
         assert_eq!(b.get("p1").unwrap().prs[1].pr.as_deref(), Some("acme/web#5"));
         drop(b);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A PR is its prediction by the files it has now: two it moved don't count twice against it.
+    /// Its score goes by where they were, too.
+    #[test]
+    fn a_pr_that_moves_files_is_still_its_prediction() {
+        use crate::prs::tests::{fake_gh, serve};
+        let gh = fake_gh("plans-moved");
+        let dir = gh.parent().unwrap().to_path_buf();
+        let plans = Plans::at(dir.join("plans.json"), Shared::new(State::new("off", "test", "test")), SendQueue::open());
+        let draft = json!({ "space": "caption-lanes", "goal": "Captions follow speakers", "sessions": [{ "repo": "/w/acme/web", "why": "the player" }] });
+        plans.change(|b| Ok(b.add(Form::Page, "Captions follow speakers", draft, |id| dir.join(id), 1).0)).unwrap();
+        std::fs::create_dir_all(dir.join("p1")).unwrap();
+        let mut r = ask("prs", "p1");
+        if let Request::Plan { prs, .. } = &mut r {
+            *prs = Some(json!({ "prs": [{ "repo": "web", "title": "Caption lanes per speaker", "files": ["src/player/lanes.ts", "src/player/fade.ts"],
+                "checks": [{ "what": "Each speaker gets a lane", "how": "npm test -- lanes.test.ts", "evidence": "the test output" }],
+                "edge_cases": [{ "case": "One speaker only", "checks": ["c1"] }], "outside": "nothing else draws captions" }] }));
+        }
+        assert!(plans.request(&r).ok);
+        plans.change(|b| {
+            let p = b.plans.iter_mut().find(|p| p.id == "p1").unwrap();
+            p.launched = Some("caption-lanes".into());
+            Ok(p.clone())
+        })
+        .unwrap();
+        serve(&gh, 7, "OPEN", json!([]), "h1");
+        let moved = |old: &str, new: &str| json!({ "filename": new, "previous_filename": old, "status": "renamed" });
+        let files = [moved("src/auth/lanes.ts", "src/player/lanes.ts"), moved("src/old/fade.ts", "src/player/fade.ts"), json!({ "filename": "src/tidy.ts", "status": "modified" })];
+        std::fs::write(dir.join("names-7.json"), json!({ "files": files }).to_string()).unwrap();
+        // (Its title says nothing the plan does: only its files show it.)
+        let pr = crate::prs::Pr { repo: "acme/web".into(), number: 7, base: "dev".into(), title: "Tidy up".into(), space: Some("caption-lanes".into()), state: "open".into(), ..Default::default() };
+        let found = super::super::score_found(&plans, &gh, &pr, &[]);
+        let score = found.score.unwrap();
+        assert_eq!((score.planned.as_deref(), found.validation.map(|v| v.checks.len())), (Some("p1#1"), Some(1)));
+        assert!(score.flags.contains(&"auth".to_string()), "{score:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

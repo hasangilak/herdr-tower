@@ -311,7 +311,7 @@ pub fn follow_with(ui_dir: &std::path::Path, space: &str, words: &str, heard_ms:
         Verdict::Grows { goal: g, done_when: d, why } => {
             let change = Change { by: "request".into(), request: crate::launch::clip_words(&words, REQUEST_CHARS), why };
             let now = crate::history::now_ms();
-            let done = spaces::update_in(ui_dir, |s| missions::goal_from_request(s, &name, (&goal, &done_when), &g, &d, &change, now));
+            let done = spaces::update_in(ui_dir, |s| missions::goal_from_request(s, &name, (&goal, &done_when), &g, &d, &change, now))?;
             Ok(match done {
                 Some(c) => Outcome::Updated(c),
                 None => Outcome::Overtaken,
@@ -335,7 +335,7 @@ fn write_first(ui_dir: &std::path::Path, space: &str, requests: &[String], notes
     let request = crate::launch::clip_words(&requests.iter().map(|r| r.trim()).collect::<Vec<_>>().join(" · "), REQUEST_CHARS);
     let change = Change { by: "request".into(), request, why };
     let now = crate::history::now_ms();
-    let done = spaces::update_in(ui_dir, |s| missions::first_goal_from_requests(s, &name, &goal, &done_when, &change, now));
+    let done = spaces::update_in(ui_dir, |s| missions::first_goal_from_requests(s, &name, &goal, &done_when, &change, now))?;
     Ok(match done {
         Some(c) => Outcome::Written(c),
         None => Outcome::Overtaken,
@@ -485,7 +485,7 @@ mod tests {
     fn with_space(ui: &std::path::Path, name: &str, goal: &str, done: &str) {
         spaces::update_in(ui, |s| {
             missions::goal_by(s, name, Some(goal), Some(done), &Change::by("launch"), 1_000);
-        });
+        }).unwrap();
     }
 
     #[test]
@@ -571,7 +571,7 @@ mod tests {
         let meanwhile = move |_: &str| -> Result<String> {
             spaces::update_in(&ui2, |s| {
                 missions::goal_by(s, "case-exports", Some("Export cases as PDF, for the court"), None, &Change::by("you"), 2_000);
-            });
+            }).unwrap();
             Ok(r#"{"changes": true, "goal": "Export cases as PDF and CSV", "done_when": "CSV works", "why": "adds CSV"}"#.into())
         };
         assert_eq!(follow_with(&ui, "case-exports", "also export them as CSV for the finance team", None, false, &meanwhile).unwrap(), Outcome::Overtaken);
@@ -590,7 +590,7 @@ mod tests {
             s.missions.get_mut("keep").unwrap().standing = true;
             missions::goal_by(s, "done", Some("Old work"), None, &Change::by("launch"), 1);
             s.missions.get_mut("done").unwrap().state = State::Closed;
-        });
+        }).unwrap();
         let never = |_: &str| -> Result<String> { panic!("not asked") };
         for space in ["keep", "done"] {
             assert!(matches!(follow_with(&ui, space, "also build the admin dashboard for it", None, false, &never).unwrap(), Outcome::NotWeighed(_)), "{space}");
@@ -619,7 +619,7 @@ mod tests {
         let ui = dir("chat");
         spaces::update_in(&ui, |s| {
             s.missions.insert("search-llm".into(), Mission::born(1));
-        });
+        }).unwrap();
         // A request that only opens the space: no goal yet.
         let setup = |p: &str| -> Result<String> {
             assert!(p.contains("open a new herdr space with my second account"));
@@ -652,7 +652,7 @@ mod tests {
         // The user sets the goal by hand: requests leave it as they wrote it.
         spaces::update_in(&ui, |s| {
             missions::goal_by(s, "search-llm", Some("Ship the LLM search behind the per-storefront switch"), Some("on in prod for one storefront"), &Change::by("you"), crate::history::now_ms());
-        });
+        }).unwrap();
         assert!(matches!(follow_with(&ui, "search-llm", "also add a reranker for the catalogue route", None, false, &never).unwrap(), Outcome::NotWeighed(_)));
         let s = spaces::load_from(&ui);
         assert_eq!(s.agendas["search-llm"], "Ship the LLM search behind the per-storefront switch");
@@ -665,7 +665,7 @@ mod tests {
         let ui = dir("standing");
         spaces::update_in(&ui, |s| {
             s.missions.insert("M5 Pro".into(), Mission { standing: true, ..Mission::born(1) });
-        });
+        }).unwrap();
         let never = |_: &str| -> Result<String> { panic!("not asked") };
         assert!(matches!(follow_with(&ui, "M5 Pro", "build the tower's goal following for chat spaces", None, false, &never).unwrap(), Outcome::NotWeighed(_)));
         let mut ledger = crate::agenda::Ledger::default();
@@ -683,7 +683,7 @@ mod tests {
             s.missions.insert("search-llm".into(), Mission::born(1));
             s.missions.insert("quiet-one".into(), Mission::born(1));
             missions::goal_by(s, "Shop", Some("Ship the checkout"), None, &Change::by("launch"), 1);
-        });
+        }).unwrap();
         let a = |id: &str, words: &str, origin: &str, at: u64, space: &str| crate::agenda::Agenda {
             id: id.into(),
             words: words.into(),
@@ -731,7 +731,7 @@ mod tests {
         spaces::update_in(&ui, |s| {
             let m = s.missions.get_mut("case-exports").unwrap();
             (m.state, m.ready_since_ms, m.report) = (State::Ready, Some(5), "Done: PDF export.".into());
-        });
+        }).unwrap();
         let grows = |_: &str| -> Result<String> { Ok(r#"{"changes": true, "goal": "Export cases as PDF and CSV", "why": "adds CSV"}"#.into()) };
         assert!(matches!(follow_with(&ui, "case-exports", "also export them as CSV for the finance team", None, false, &grows).unwrap(), Outcome::Updated(_)));
         let m = &spaces::load_from(&ui).missions["case-exports"];

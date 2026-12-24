@@ -132,6 +132,10 @@ repos and writes the plan as a page on your claude.ai account:
   a warning when two sessions share your Chrome.
 - **After a restart.** What a restart of the Mac or of Herdr closed is
   reopened, each session resuming its own conversation (`tower reopen`).
+- **Claude Code updates.** A session that says "Update installed · /restart to
+  apply" is restarted on it once it has been idle for a few minutes: the same
+  conversation, name, model, effort and permission mode, and ultracode on again
+  if it was on (`tower auto-restart off` turns that off).
 
 <p align="center">
   <img src="docs/screenshots/session-progress.webp" width="760" alt="A session: its progress line, How is it going?, the decision it waits on, what it was asked and last said">
@@ -150,7 +154,8 @@ Every PR a space's sessions open is followed through to production:
   names who outside depends on what it changes.
 - The merge card merges it, or a **chain** of PRs in order; with `tower
   automerge on` the tower merges low-risk PRs into dev itself. A PR whose
-  conflicts its session can't resolve comes back to you. A check that failed
+  conflicts its session can't resolve, or whose session is gone, comes back to
+  you. A check that failed
   can be repaired by its session at a press; one that never ran says so.
 - The **release track** shows where each change stands, repo by repo: open,
   on dev, on prod.
@@ -222,7 +227,7 @@ The brain uses the same commands you do. `tower <command> --help` says more.
 | Work | `agenda`, `job-running`, `history`, `summary`, `screenshot`, `screenshots` |
 | Decisions | `decisions`, `answer`, `take-back`, `explain`, `hold`, `unhold`, `dismiss`, `questions`, `policy`, `raise`, `undo`, `acts` |
 | PRs | `review`, `pr`, `automerge`, `deploys`, `validate`, `impact`, `releases` |
-| Accounts | `accounts --usage`, `failover`, `todo-tools` |
+| Accounts | `accounts --usage`, `failover`, `todo-tools`, `auto-restart` |
 | Run | `up`, `down`, `restart`, `status`, `doctor`, `orb`, `install`, `model` |
 | Talk | `ask`, `tell`, `say`, `talk`, `hush`, `mode`, `mute`, `mac-voice` |
 | Phone | `phone enable / pair / devices / network` |
@@ -239,7 +244,7 @@ picks up a change). The main settings:
 | `[scoring] low`, `medium`, `learn` | The confidence it needs to answer for you, by risk (0.6 and 0.85; high risk never), and whether your answers teach it (`tower scoring preset fewer\|balanced\|careful`, Settings) |
 | `[tell] level` | How much it tells you: `decisions`, `results`, `everything` |
 | `[spaces]` | Worktrees per space, dev ports, when a quiet space closes |
-| `[sessions] introduce`, `todo_tools` | Sessions in a space introduced to each other; a task list for the sessions it starts |
+| `[sessions] introduce`, `todo_tools`, `restart_on_update` | Sessions in a space introduced to each other; a task list for the sessions it starts; idle sessions restarted on a Claude Code update |
 | `[queue]`, `[agenda]` | Delivering to busy sessions, re-trying failed tasks |
 | `[prs] auto_merge_low_risk` | The tower merges low-risk PRs into dev itself (off) |
 | `[lan]` | The phone API (off until `tower phone enable`) |
@@ -251,5 +256,6 @@ picks up a change). The main settings:
 - [docs/planning-v2.md](docs/planning-v2.md): plans with stages, critic, spikes and revisions.
 - [docs/state-machines.md](docs/state-machines.md): the state machines behind sessions, questions, queued instructions and jobs.
 - [docs/questions.md](docs/questions.md): how session questions are read and answered.
+- [docs/answer-endings.md](docs/answer-endings.md): every way an answer of yours can end, and who hears of it.
 - [docs/quiet-tower.md](docs/quiet-tower.md): the panel's design, every state.
 - [docs/mobile-api.md](docs/mobile-api.md): the phone API.

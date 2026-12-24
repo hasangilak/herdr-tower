@@ -175,7 +175,7 @@ pub fn at_limit(address: &str) -> bool {
     if get().is_none() {
         return false;
     }
-    hc::run(&["read", address, "--lines", "15"]).is_ok_and(|o| o.code == 0 && limit_on_screen(&o.stdout))
+    hc::screen(address).is_ok_and(|o| o.code == 0 && limit_on_screen(&o.stdout))
 }
 
 /// The last lines of a screen show a usage limit (`failover::limit_of`);
@@ -188,6 +188,50 @@ pub fn limit_on_screen(screen: &str) -> bool {
 
 fn program(t: &Value) -> String {
     t["foreground"]["argv"][0].as_str().unwrap_or("").rsplit('/').next().unwrap_or("").to_string()
+}
+
+/// Ends the program `pid` in `address`, and waits for the shell Herdr leaves in its place.
+pub(super) fn end_for_a_shell(h: &dyn Hands, address: &str, pid: u32) -> Result<()> {
+    h.keep(address, true)?;
+    h.end(pid)?;
+    let mut waited = 0;
+    loop {
+        match h.get(address) {
+            Some(t) if crate::reopen::kept_shell(&t) => return Ok(()),
+            Some(t) if t["state"] != "live" => bail!("its terminal ended instead of keeping a shell"),
+            None => bail!("its terminal is gone"),
+            _ if waited >= SHELL_WAIT_MS => bail!("no shell came up in its terminal"),
+            _ => {}
+        }
+        h.sleep(300);
+        waited += 300;
+    }
+}
+
+/// Waits for the session resumed in `address`, past its first-run question (`at`: " on work", for the words).
+pub(super) fn started(h: &dyn Hands, address: &str, at: &str) -> Result<()> {
+    let mut waited = 0;
+    loop {
+        let t = h.get(address);
+        if t.as_ref().is_some_and(|t| program(t) == "claude") {
+            break;
+        }
+        if t.as_ref().is_none_or(|t| t["state"] != "live") {
+            bail!("its terminal ended as the session started{at}");
+        }
+        if waited >= START_WAIT_MS {
+            bail!("the session didn't start again{at}");
+        }
+        h.sleep(500);
+        waited += 500;
+    }
+    h.settle(address);
+    Ok(())
+}
+
+/// Herdr and the rest of the tower, for another part that resumes a session in its terminal.
+pub(super) fn hands(sendq: super::sendq::SendQueue) -> Arc<dyn Hands> {
+    Arc::new(Real { sendq })
 }
 
 impl Failover {
@@ -507,21 +551,7 @@ impl Failover {
             .or_else(|| t["foreground"]["pid"].as_u64().map(|p| p as u32))
             .context("no claude runs there")?;
         let was_kept = t["keep"].as_bool() == Some(true);
-        h.keep(address, true)?;
-        h.end(pid)?;
-        // The shell Herdr leaves in its place.
-        let mut waited = 0;
-        loop {
-            match h.get(address) {
-                Some(t) if crate::reopen::kept_shell(&t) => break,
-                Some(t) if t["state"] != "live" => bail!("its terminal ended instead of keeping a shell"),
-                None => bail!("its terminal is gone"),
-                _ if waited >= SHELL_WAIT_MS => bail!("no shell came up in its terminal"),
-                _ => {}
-            }
-            h.sleep(300);
-            waited += 300;
-        }
+        end_for_a_shell(h.as_ref(), address, pid)?;
         // The tower's own folders when they aren't the usual ones, and the planner's plan (it runs with it in its environment).
         let mut env = crate::plans::tower_env();
         if let Some(plan) = t["labels"][crate::plans::LABEL_PLAN].as_str().filter(|p| !p.is_empty()) {
@@ -540,22 +570,7 @@ impl Failover {
         let line = failover::resume_line(&cwd, &failover::resume_argv(&cca, to, &name, &flags, &session_id, &env));
         eprintln!("[failover] {address}: {line}");
         h.type_line(address, &line)?;
-        let mut waited = 0;
-        loop {
-            let t = h.get(address);
-            if t.as_ref().is_some_and(|t| program(t) == "claude") {
-                break;
-            }
-            if t.as_ref().is_none_or(|t| t["state"] != "live") {
-                bail!("its terminal ended as the session started on {to}");
-            }
-            if waited >= START_WAIT_MS {
-                bail!("the session didn't start again on {to}");
-            }
-            h.sleep(500);
-            waited += 500;
-        }
-        h.settle(address);
+        started(h.as_ref(), address, &format!(" on {to}"))?;
         if !was_kept {
             let _ = h.keep(address, false);
         }
@@ -989,7 +1004,8 @@ impl Failover {
     /// `tower failover clear [<account>]`, the user's own word that it (or
     /// every one) has usage again, a limit reset used, say: what was found
     /// out of it is forgotten, what the mod records as spent reads as
-    /// refilled, and what waits goes on.
+    /// refilled, and what waits goes on. For every one while the mod doesn't
+    /// answer: `unread` says why what it records stays as it is.
     pub fn clear(&self, account: &str) -> Result<Value> {
         let now = self.hands.now();
         let read = self.hands.accounts();
@@ -997,7 +1013,10 @@ impl Failover {
             "" => None,
             a => Some(crate::accounts::resolve(Some(a), &read.as_ref().map_err(|e| anyhow::anyhow!("the accounts mod didn't answer: {e:#}"))?.0)?.context("no accounts")?),
         };
-        let usage = read.map(|(_, u)| u).unwrap_or_default();
+        let (usage, unread) = match read {
+            Ok((_, u)) => (u, None),
+            Err(e) => (BTreeMap::new(), Some(format!("{e:#}"))),
+        };
         let (n, waiting) = {
             let mut b = lock(&self.book);
             let names: BTreeSet<String> = match &one {
@@ -1024,7 +1043,11 @@ impl Failover {
             let me = self.clone();
             let _ = thread::Builder::new().name("failover-clear".into()).spawn(move || me.tick());
         }
-        Ok(json!({ "account": one, "forgot_out": n, "going_on": waiting }))
+        let mut v = json!({ "account": one, "forgot_out": n, "going_on": waiting });
+        if let Some(why) = unread {
+            v["unread"] = why.into();
+        }
+        Ok(v)
     }
 }
 
@@ -1134,7 +1157,7 @@ impl Hands for Real {
     }
 
     fn screen(&self, address: &str) -> String {
-        hc::run(&["read", address, "--lines", "15"]).ok().filter(|o| o.code == 0).map(|o| o.stdout).unwrap_or_default()
+        hc::screen(address).ok().filter(|o| o.code == 0).map(|o| o.stdout).unwrap_or_default()
     }
 
     fn counted(&self, t: &Value) -> Option<failover::Counted> {
@@ -1166,6 +1189,8 @@ mod tests {
         screen: String,
         /// The plan's usage as Claude Code last counted it.
         counted: Mutex<Option<failover::Counted>>,
+        /// The accounts mod doesn't answer.
+        silent: Mutex<bool>,
     }
 
     impl Fake {
@@ -1211,6 +1236,9 @@ mod tests {
             t["account"].as_str().map(String::from)
         }
         fn accounts(&self) -> Result<(Vec<Account>, BTreeMap<String, Usage>)> {
+            if *self.silent.lock().unwrap() {
+                anyhow::bail!("no answer in time");
+            }
             Ok((self.accounts.clone(), self.usage.clone()))
         }
         fn cca(&self) -> Option<String> {
@@ -1917,8 +1945,15 @@ mod tests {
         assert_eq!(b.starts_on.as_deref(), Some("default"));
         assert!(lock(&f.book).paid.is_empty());
         assert_eq!(f.clear("default").unwrap()["forgot_out"], 0, "it isn't out now");
-        // None named: every one.
-        assert_eq!(f.clear("").unwrap()["forgot_out"], 2);
+        // None named: every one. While the mod doesn't answer, those the tower found, and it says so.
+        *lock(&fake.silent) = true;
+        assert!(f.clear("spare").unwrap_err().to_string().contains("the accounts mod didn't answer"));
+        let v = f.clear("").unwrap();
+        assert_eq!((v["forgot_out"].as_u64(), v["unread"].as_str()), (Some(1), Some("no answer in time")), "{v}");
+        *lock(&fake.silent) = false;
+        assert_eq!(f.board().unwrap().list.iter().map(|l| l.out_until_ms).collect::<Vec<_>>(), [None, Some(reset), None]);
+        let v = f.clear("").unwrap();
+        assert_eq!((v["forgot_out"].as_u64(), v.get("unread")), (Some(1), None), "{v}");
         assert!(f.board().unwrap().list.iter().all(|l| l.out_until_ms.is_none()));
         let _ = std::fs::remove_dir_all(&dir);
     }

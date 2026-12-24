@@ -1,0 +1,11 @@
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  Paint   Tools   When   Submit
+
+  Which tools go into the shed?
+  ❯ 1. [ ] Rake
+           For the leaves.
+  ↓ 2. [ ] Watering can
+           The big one.
+       Next
+  +2 more options
+  ↑/↓ to navigate · ←/→ to switch · space to toggle · esc to cancel

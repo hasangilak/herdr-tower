@@ -30,10 +30,9 @@ pub trait Tower: Send + Sync {
     fn decisions(&self, space: Option<&str>, all: bool) -> Value;
     /// One decision as the queue carries it: open, or closed lately.
     fn decision(&self, id: &str) -> Option<Value>;
-    /// `tower answer <decision>`: `{"choice": n}`, `{"other": "…"}`, or its question's answers.
-    fn answer(&self, id: &str, body: &Value, submit: bool) -> Result<Value, Refused>;
-    /// The open decision that stands for a question set.
-    fn card_of(&self, set: &str) -> Option<String>;
+    /// `tower answer <decision or question set>`: `{"choice": n}`, `{"other": "…"}`,
+    /// or its question's answers. Every answer goes in here (`askback::given`).
+    fn answer(&self, target: &str, body: &Value, submit: bool) -> Result<Value, Refused>;
     /// `tower take-back <decision or question set>`, by the user.
     fn take_back(&self, id: &str) -> Result<Value, Refused>;
     /// Whether an answer to `target` (a decision, a question set, a PR to
@@ -93,9 +92,9 @@ pub trait Tower: Send + Sync {
     fn ask(&self, text: &str, phone: Option<String>, source: &str, space: Option<&str>) -> Result<()>;
     /// "Resolve conflicts" on PR `key` (`owner/repo#n`), by `by`: its session
     /// is asked to resolve them (`fixes::resolve`). The PR, its fix, whether
-    /// someone was asked now.
-    fn resolve_pr(&self, key: &str, by: &str) -> Result<Value> {
-        let _ = (key, by);
+    /// someone was asked now. `shown`: what the button was shown to send; another text by now is `fixes::Other`.
+    fn resolve_pr(&self, key: &str, shown: Option<&str>, by: &str) -> Result<Value> {
+        let _ = (key, shown, by);
         anyhow::bail!("this tower can't resolve a PR's conflicts")
     }
 }

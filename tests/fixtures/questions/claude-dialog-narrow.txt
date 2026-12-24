@@ -1,0 +1,17 @@
+──────────────────────────────────────────────────
+  Ask  Plant list   Duration   Duration
+   Extras   Submit
+
+  │ Shall the list of plants for the front bed
+  │ be written down in the garden book, with the
+  │ place, the month and who waters it?
+  ❯ 1. Write it down with the place and the
+       month (Recommended)
+       Everybody finds it there.
+    2. Only the names
+       Shorter. The month can be added when
+       somebody has planted them and knows how
+       they do in the shade of the wall.
+    3. Type something else
+
+  enter to select · esc to cancel

@@ -102,7 +102,7 @@ pub fn does(d: &Decision) -> Vec<&'static str> {
 /// All an option says: its label, the words sent when it is chosen, and
 /// what it picks in the session's dialog when that is called something else.
 fn said(o: &Opt) -> Vec<&str> {
-    let sent = o.answers.as_array().into_iter().flatten().filter_map(|a| a["choice"]["other"].as_str());
+    let sent = o.answers.as_array().into_iter().flatten().filter_map(|a| a["choice"]["other"].as_str().or(a["choice"]["spoken"].as_str()).or(a["choice"].as_str()));
     [o.label.as_str(), &o.text, &o.picks].into_iter().chain(sent).collect()
 }
 

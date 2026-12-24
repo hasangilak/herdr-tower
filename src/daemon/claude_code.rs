@@ -246,6 +246,12 @@ mod tests {
             Act::ClaudeCode { version: "9.4.12".into(), look: false, label: "Dismiss".into() }
         );
         assert!(matches!(look(serde_json::json!({ "other": "yes, look into it" })), Act::ClaudeCode { look: true, .. }));
+        // What the button files, and that it is published, stands on the card.
+        let sends = card.sends_now();
+        assert_eq!((sends.len(), sends[0].label.as_str(), sends[0].note.as_str()), (1, "Look into it", cc::LOOK_DOES));
+        cc::look_into_at(&dir.join("findings.json"), "9.4.12", card.read(), Some("/repo".into()), |_| false, &|_| Ok(()), 5).unwrap();
+        let filed: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("findings.json")).unwrap()).unwrap();
+        assert!(filed.to_string().contains(&serde_json::to_string(&sends[0].text).unwrap()), "{filed}");
         assert!(matches!(look(serde_json::json!({ "other": "dismiss it" })), Act::ClaudeCode { look: false, .. }));
         assert!(act(&card, &serde_json::json!({ "other": "hmm" }), true).is_err(), "neither: asked again");
         let _ = std::fs::remove_dir_all(&dir);

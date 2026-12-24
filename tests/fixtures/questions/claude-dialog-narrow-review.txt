@@ -1,0 +1,18 @@
+──────────────────────────────────────────────────
+  Ask  Plant list ✔   Duration ✔   Duration ✔
+   Extras ✔   Submit
+
+  Plant list:  Write it into the green book on
+               the shelf in the shed, because
+               the other one is full, and tell
+               everybody where it is from now
+               on, please
+  Duration:    4h
+  Duration:    1h
+  Extras:      A bench, A bell
+               for the gate
+
+  ❯ 1. Submit answers
+    2. Cancel
+
+  enter to select · esc to cancel

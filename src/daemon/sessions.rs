@@ -102,6 +102,10 @@ pub fn from_terminals_agent(ev: &AgentEvent, foreground_pid: Option<u64>) -> boo
     }
 }
 
+/// A turn the user spoke in that ended, as the session's own hook said. (Herdr
+/// doesn't count one that ends with a background job still going.)
+const OVER: u64 = u64::MAX;
+
 /// An agent session as its hooks describe it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct AgentSession {
@@ -141,7 +145,7 @@ pub struct AgentSession {
     /// nobody knows.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub works_for: String,
-    /// The turn (its count) the user spoke in last: theirs, whoever else writes into it.
+    /// The turn (its count) the user spoke in last: theirs, whoever else writes into it. `OVER` once it ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub users_turn: Option<u64>,
     pub event: String,
@@ -296,7 +300,7 @@ impl Sessions {
     /// Whose words the session in `terminal` works on from here: a tower's
     /// (`Some`: its name) or the user's (`None`), in the turn it is on
     /// (`turn`: its count). A turn the user spoke in stays theirs when a
-    /// tower's instruction comes into it as well.
+    /// tower's instruction comes into it as well, until it ends (`OVER`).
     pub fn given(&self, terminal: &str, tower: Option<&str>, turn: Option<u64>) {
         let mut b = self.lock();
         let Some(s) = b.sessions.get_mut(terminal) else {
@@ -327,7 +331,9 @@ impl Sessions {
         // A copy of the conversation it had (Claude Code went on with it under
         // a new id, as on another account): the same conversation, so what it
         // asked and said stays.
-        let copy = ev.event == "start" && !ev.session_id.is_empty() && !ev.forked_from.is_empty() && ev.forked_from == s.session_id;
+        // (So does one whose conversation was compacted.)
+        let forked = ev.event == "start" && !ev.forked_from.is_empty() && ev.forked_from == s.session_id;
+        let copy = !ev.session_id.is_empty() && (ev.event == "compact" || forked);
         if copy {
             s.session_id = ev.session_id.clone();
         }
@@ -374,6 +380,8 @@ impl Sessions {
                 }
                 Change::Started
             }
+            // Its conversation was compacted: it goes on with what it does, or stays idle.
+            "compact" => Change::Nothing,
             "prompt" => {
                 s.state = SessionStatus::Working;
                 s.prompt = text;
@@ -394,6 +402,7 @@ impl Sessions {
             "stop" | "stop-failed" => {
                 s.state = SessionStatus::Done;
                 s.limited_ms = 0;
+                s.users_turn = s.users_turn.map(|_| OVER);
                 if !text.is_empty() {
                     s.said = text.clone();
                     s.said_ms = now;
@@ -574,6 +583,13 @@ mod tests {
         // The user joins in later in that turn: theirs.
         r.given("t5", None, Some(3));
         assert_eq!(of(&r, "t5"), "");
+        // Something still runs as that turn ends, so Herdr doesn't count it: over all the same.
+        r.given("t5", Some("tower-harbour"), Some(3));
+        assert_eq!(of(&r, "t5"), "", "it goes on");
+        r.apply(&ev("stop", "Sorted, and the labels are printing.", 130));
+        assert_eq!(of(&r, "t5"), "", "their word was the last one");
+        r.given("t5", Some("tower-harbour"), Some(3));
+        assert_eq!(of(&r, "t5"), "tower-harbour");
         // It goes on in another terminal: with whose word it works on.
         r.given("t5", Some("tower-harbour"), Some(4));
         r.apply(&AgentEvent { terminal: "t9".into(), ..ev("start", "", 200) });
@@ -657,6 +673,28 @@ mod tests {
         assert_eq!(Sessions::at(p.clone()).get("t5").unwrap().said, "Fixed it; tests pass.");
         // An idle reminder after the turn is no question.
         assert_eq!(r.apply(&ev("notify", "Claude is waiting for your input", t0 + 4)), Change::Nothing);
+        let _ = std::fs::remove_file(p);
+    }
+
+    /// A long turn's conversation is compacted on the way: the session works
+    /// on, and what it says of itself then still counts. After a turn, it stays done.
+    #[test]
+    fn a_compaction_leaves_the_session_as_it_is() {
+        let (r, p) = reg();
+        let t0 = crate::history::now_ms();
+        r.apply(&ev("start", "", t0));
+        r.apply(&ev("prompt", "paint the boat shed", t0 + 1));
+        assert_eq!(r.apply(&ev("compact", "", t0 + 2)), Change::Nothing);
+        let s = r.get("t5").unwrap();
+        assert_eq!((s.state, s.prompt.as_str(), s.event_ms), (SessionStatus::Working, "paint the boat shed", t0 + 2));
+        assert_eq!(r.apply(&ev("notify", "Claude needs your permission to use Bash", t0 + 3)), Change::Waiting);
+        r.apply(&ev("stop", "Painted.", t0 + 4));
+        r.apply(&AgentEvent { session_id: "s2".into(), ..ev("compact", "", t0 + 5) });
+        let s = r.get("t5").unwrap();
+        assert_eq!((s.state, s.said.as_str(), s.session_id.as_str()), (SessionStatus::Done, "Painted.", "s2"));
+        // One that doesn't say which conversation it is: it stays the one it was.
+        r.apply(&AgentEvent { session_id: String::new(), ..ev("compact", "", t0 + 6) });
+        assert_eq!(r.get("t5").unwrap().session_id, "s2");
         let _ = std::fs::remove_file(p);
     }
 

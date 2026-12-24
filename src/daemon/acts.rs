@@ -212,6 +212,33 @@ fn keep_in_history(act: &Act) {
     crate::history::later(move || crate::history::append(entry));
 }
 
+/// What keeps a worktree from being taken away, its own sessions (`mine`) being ended: somebody
+/// else's session in it, said at once. Anything else there (one of `mine` that is still ending, a
+/// program it started) gets `wait` to go. `terminals` gives them all, each whole (`hc::wholes`).
+fn in_the_way(place: &Place, mine: &[String], wait: Duration, terminals: &dyn Fn() -> Result<Vec<Value>>) -> Option<String> {
+    use crate::worktrees::{NOBODY_SAYS, who_is_in};
+    let until = Instant::now() + wait;
+    let who = |t: &Value| format!("{} ({})", hc::spoken_name(t), t["address"].as_str().unwrap_or("?"));
+    loop {
+        let why = match terminals() {
+            Err(_) => NOBODY_SAYS.to_string(),
+            Ok(all) => {
+                let others: Vec<Value> = all.iter().filter(|t| hc::agent_app(t).is_some() && !mine.iter().any(|m| t["address"] == m.as_str())).cloned().collect();
+                if let Some(t) = who_is_in(place, &others) {
+                    return Some(format!("{} still works in it", who(t)));
+                }
+                let t = who_is_in(place, &all)?;
+                let what = if hc::agent_app(t).is_some() { "still works in it" } else { "is still open in it" };
+                format!("{} {what}", who(t))
+            }
+        };
+        if Instant::now() >= until {
+            return Some(why);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
 /// Undoing with the daemon's own hands: Herdr's terminals, git, and what
 /// the tower holds for a session (its task, its queue, its watch).
 pub struct Real<'a> {
@@ -223,8 +250,12 @@ pub struct Real<'a> {
 }
 
 impl Hands for Real<'_> {
-    fn runs(&self, s: &Opened) -> bool {
-        hc::get(&s.address).is_some_and(|t| t["state"] == "live" && crate::acts::same_terminal(s, &t))
+    fn runs(&self, s: &Opened) -> Option<bool> {
+        match hc::lookup(&s.address) {
+            hc::Lookup::Found(t) => Some(t["state"] == "live" && crate::acts::same_terminal(s, &t)),
+            hc::Lookup::Gone => Some(false),
+            hc::Lookup::Unreachable(_) => None,
+        }
     }
 
     fn dirty(&self, place: &Place) -> Option<String> {
@@ -237,31 +268,22 @@ impl Hands for Real<'_> {
         }
     }
 
-    fn in_space(&self, space: &str) -> Vec<String> {
-        let get = |a: &str| hc::get(a);
-        crate::missions::scan(&get, &|_| None)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|s| s.space.trim().eq_ignore_ascii_case(space.trim()))
-            .map(|s| s.address)
-            .collect()
+    fn in_space(&self, space: &str) -> Option<Vec<String>> {
+        crate::missions::in_space(space)
     }
 
-    fn shared(&self, place: &Place, mine: &[String]) -> bool {
-        hc::list_on(None)
-            .unwrap_or_default()
-            .iter()
-            .filter(|t| t["state"].as_str().is_none_or(|s| s == "live"))
-            .filter_map(|t| t["address"].as_str())
-            .filter(|a| !mine.iter().any(|m| m == a))
-            .filter_map(hc::get)
-            .any(|t| crate::worktrees::given(&t).worktree.as_deref() == Some(place.path.as_str()))
+    fn shared(&self, place: &Place, mine: &[String]) -> Option<String> {
+        in_the_way(place, mine, Duration::from_secs(8), &hc::wholes)
+    }
+
+    fn ignored(&self, place: &Place) -> Vec<String> {
+        crate::worktrees::ignored(place)
     }
 
     fn forget(&self, s: &Opened) {
         // Its task is dropped before its session ends: nothing is told as stalled or failed.
         if let Some(task) = &s.task {
-            let r = self.agendas.request(&crate::agenda::Cmd { action: "abandon".into(), target: task.clone(), text: "undone".into(), ..Default::default() });
+            let r = self.agendas.by_the_user(&crate::agenda::Cmd { action: "abandon".into(), target: task.clone(), text: "undone".into(), ..Default::default() });
             if !r.ok {
                 eprintln!("[acts] {task} stays as it is: {}", r.error.unwrap_or_default());
             }
@@ -273,30 +295,15 @@ impl Hands for Real<'_> {
     }
 
     fn end(&self, address: &str) -> Result<(), String> {
-        let killed = hc::run(&["kill", address]);
-        let _ = hc::run(&["rm", address]);
-        match killed {
-            Ok(o) if o.code == 0 || !hc::is_live(address) => Ok(()),
-            Ok(o) => Err(o.stderr.trim().to_string()),
-            Err(e) => Err(format!("{e:#}")),
-        }
+        hc::end(address)
     }
 
     fn remove(&self, space: Option<&str>, place: &Place) -> Removal {
-        // Its program lets go of the folder first.
-        let until = Instant::now() + Duration::from_secs(8);
-        let held = |p: &Place| {
-            hc::list_on(None).unwrap_or_default().iter().any(|t| {
-                t["state"].as_str().is_none_or(|s| s == "live") && t["cwd"].as_str().is_some_and(|c| c == p.path || c.starts_with(&format!("{}/", p.path)))
-            })
-        };
-        while held(place) && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(300));
-        }
         let done = crate::worktrees::remove(place);
         // The space no longer keeps a worktree that is gone.
         if let (Removal::Removed | Removal::Gone, Some(space)) = (&done, space) {
-            crate::spaces::update(|s| {
+            // (Not kept: closing the space finds it gone, and forgets it.)
+            let _ = crate::spaces::update(|s| {
                 if let Some(name) = crate::missions::of(s, space).map(|(k, _)| k.clone())
                     && let Some(m) = s.missions.get_mut(&name)
                 {
@@ -340,17 +347,20 @@ mod tests {
     /// Hands that end whatever they are asked to.
     struct Easy;
     impl Hands for Easy {
-        fn runs(&self, _: &Opened) -> bool {
-            true
+        fn runs(&self, _: &Opened) -> Option<bool> {
+            Some(true)
         }
         fn dirty(&self, _: &Place) -> Option<String> {
             None
         }
-        fn in_space(&self, _: &str) -> Vec<String> {
-            vec![]
+        fn in_space(&self, _: &str) -> Option<Vec<String>> {
+            Some(vec![])
         }
-        fn shared(&self, _: &Place, _: &[String]) -> bool {
-            false
+        fn shared(&self, _: &Place, _: &[String]) -> Option<String> {
+            None
+        }
+        fn ignored(&self, _: &Place) -> Vec<String> {
+            vec![]
         }
         fn forget(&self, _: &Opened) {}
         fn end(&self, _: &str) -> Result<(), String> {
@@ -417,5 +427,46 @@ mod tests {
         let l = a.record(&json!({ "kind": "launch", "space": "fix-login", "space_made": true, "goal": "Fix the login", "sessions": [{ "address": "t5", "name": "fix-login-eyzflow" }], "by": "phone:d_1", "assumed": { "setup": "eyzflow on orca", "setup_why": "the only one", "worktrees": true, "worktrees_why": "one per repo" } }), None).unwrap();
         assert_eq!((l["by"].as_str(), l["line"].as_str(), l["assumed"][1]["what"].as_str()), (Some("phone:d_1"), Some("Launched fix-login: 1 session, eyzflow."), Some("worktrees")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A worktree is only taken away once nobody is in it.
+    #[test]
+    fn a_worktree_somebody_is_in_stays() {
+        let place = Place { repo: "/w/shop".into(), path: "/w/.tower-worktrees/shop/web".into(), branch: "shop/web".into() };
+        let at = |address: &str, app: Option<&str>, cwd: &str| json!({ "address": address, "state": "live", "cwd": cwd, "status": { "app": app, "state": "idle" } });
+        let mine = ["t5".to_string()];
+        let look = |all: Vec<Value>| in_the_way(&place, &mine, Duration::ZERO, &|| Ok(all.clone()));
+        let says = |why: &str| Some(why.to_string());
+        let own = at("t5", Some("claude-code"), &place.path);
+        assert_eq!(look(vec![at("t9", Some("claude-code"), "/w/shop")]), None, "nobody is in it");
+        assert_eq!(look(vec![at("t9", Some("claude-code"), "/w/.tower-worktrees/shop/web-2")]), None, "a folder that begins alike");
+        // One opened there by hand: the tower never gave it the worktree.
+        assert_eq!(look(vec![at("t9", Some("claude-code"), &place.path)]), says("web (t9) still works in it"));
+        assert_eq!(look(vec![at("t9", Some("codex"), "/w/.tower-worktrees/shop/web/src")]), says("src (t9) still works in it"), "in a folder of it");
+        let mut moved = at("t9", Some("claude-code"), "/w/shop");
+        moved["foreground"] = json!({ "cwd": place.path });
+        assert!(look(vec![moved]).is_some_and(|w| w.ends_with("(t9) still works in it")), "one that went there");
+        let mut given = at("t9", Some("claude-code"), "/w/shop");
+        given["labels"] = json!({ "tower.worktree": place.path, "tower.name": "fix-the-menu" });
+        assert_eq!(look(vec![given]), says("fix the menu (t9) still works in it"), "one it was given to, by its name");
+        // Its own session that hasn't ended yet, a shell, or no answer: it stays too.
+        assert_eq!(look(vec![own.clone()]), says("web (t5) still works in it"));
+        assert_eq!(look(vec![at("t9", None, &place.path)]), says("web (t9) is still open in it"));
+        assert_eq!(in_the_way(&place, &mine, Duration::ZERO, &|| bail!("no answer")), says(crate::worktrees::NOBODY_SAYS));
+        // They get the time to go, and Herdr the time to answer.
+        let looks = std::cell::Cell::new(0);
+        let later = || {
+            looks.set(looks.get() + 1);
+            match looks.get() {
+                1 => bail!("no answer"),
+                2 => Ok(vec![own.clone()]),
+                _ => Ok(vec![]),
+            }
+        };
+        assert_eq!((in_the_way(&place, &mine, Duration::from_secs(8), &later), looks.get()), (None, 3));
+        // Somebody else's session isn't waited for.
+        let started = Instant::now();
+        assert_eq!(in_the_way(&place, &mine, Duration::from_secs(8), &|| Ok(vec![own.clone(), at("t9", Some("claude-code"), &place.path)])), says("web (t9) still works in it"));
+        assert!(started.elapsed() < Duration::from_secs(4));
     }
 }

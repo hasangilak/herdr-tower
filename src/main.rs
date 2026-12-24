@@ -54,6 +54,7 @@ mod hooks;
 mod impact;
 mod install;
 mod introduce;
+mod kept;
 mod launch;
 mod links;
 mod mcps;
@@ -71,6 +72,7 @@ mod protocol;
 mod projects;
 mod releases;
 mod reopen;
+mod restart;
 mod pressed;
 mod prs;
 mod prscore;
@@ -101,7 +103,7 @@ mod backfill;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
@@ -383,6 +385,15 @@ enum Cmd {
         #[arg(default_value = "status")]
         action: String,
     },
+    /// Whether an idle Claude Code session is restarted on an update that is installed ("Update
+    /// installed · /restart to apply"; on by default): the same conversation, name, model, effort and
+    /// permission mode, and ultracode on again if it was on. `[sessions] restart_on_update` in
+    /// config.toml. (`tower restart` is the tower itself.)
+    AutoRestart {
+        /// on, off or status (default).
+        #[arg(default_value = "status")]
+        action: String,
+    },
     /// The model and effort the Claude sessions the tower opens start on: `tower start`, `tower
     /// launch`, `tower dispatch`, reviewers, bug spaces' sessions and the planner (`claude --model
     /// <model> --effort <level>`). `tower session-model` (the setting), `tower session-model "Opus 5.6"
@@ -539,10 +550,13 @@ enum Cmd {
     /// `tower pr track <pr> [--session <address>] [--space <space>]`: a PR the tower didn't see
     /// opened (opened through GitHub's API or a web page) becomes that session's (yours when
     /// none is given), in its space: its chip, its review, its release line, and once reviewed
-    /// its merge card (one merged already: its release line only). A PR is its key
+    /// its merge card (one merged already: its release line only).
+    /// `tower pr hold <pr> --reason "<the user's words>"`: they said not to merge it yet. It is on
+    /// hold with those words, card or no card, and nothing but their press merges it, until
+    /// `tower pr unhold <pr>`: they said it may go in after all. A PR is its key
     /// (owner/repo#12), its link, or #12 (in the session's repo).
     Pr {
-        /// cant-fix, resolve or track.
+        /// cant-fix, resolve, track, hold or unhold.
         action: String,
         /// The PR: owner/repo#12, its link, or #12.
         pr: String,
@@ -554,6 +568,9 @@ enum Cmd {
         /// track: the space it is in; the session's own when not given.
         #[arg(long)]
         space: Option<String>,
+        /// hold, unhold: what the user said, in their words.
+        #[arg(long, default_value = "")]
+        reason: String,
         #[arg(long)]
         json: bool,
     },
@@ -1382,6 +1399,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Youtrack { action, args } => youtrack_cmd(&action, &args),
         Cmd::ClaudeCode { action, since, to, changelog, json } => claude_code::cmd(&action, since.as_deref(), to.as_deref(), changelog.as_deref(), json),
         Cmd::TodoTools { action } => todo_tools_cmd(&action),
+        Cmd::AutoRestart { action } => auto_restart_cmd(&action),
         Cmd::Advisor { model } => advisor_cmd(&model),
         Cmd::SessionModel { model, effort, json } => session_model_cmd(model.as_deref(), effort.as_deref(), json),
         Cmd::Scoring { action, value, low, medium, json } => scoring_cmd(&action, value.as_deref(), low, medium, json),
@@ -1391,7 +1409,8 @@ fn run(cli: Cli) -> Result<()> {
             findings::cmd(findings::Args { action, id, from, title, what, repo, places, repro, evidence, url, off_goal, not_same, new, dry_run, bug_sessions, sessions, memory, free_percent, swap_gb, json })
         }
         Cmd::Impact { pr, verdict, text, json } => impact_cmd(&pr, verdict.as_deref(), &text.join(" "), json),
-        Cmd::Pr { action, pr, why, session, space, json } if action == "track" => track_cmd(&pr, session.as_deref(), space.as_deref(), json && why.is_empty()),
+        Cmd::Pr { action, pr, why, session, space, json, .. } if action == "track" => track_cmd(&pr, session.as_deref(), space.as_deref(), json && why.is_empty()),
+        Cmd::Pr { action, pr, why, reason, .. } if action == "hold" || action == "unhold" => hold_pr_cmd(&pr, &format!("{reason} {}", why.join(" ")), action == "unhold"),
         Cmd::Pr { action, pr, why, .. } => pr_cmd(&action, &pr, &why.join(" ")),
         Cmd::Validate { pr, check, status, evidence, predicted: Some(predicted), json } if check.is_none() && status.is_none() && evidence.is_none() => predicted_cmd(&pr, &predicted, json),
         Cmd::Validate { predicted: Some(_), .. } => bail!("tower validate <pr> --predicted <plan>:<n> takes no check: re-link it first, then report"),
@@ -1566,6 +1585,7 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 let Some(set) = daemon::asks::detect(&target) else { bail!("{target} isn't blocked on a dialog the tower can read") };
                 let answers: Vec<questions::Answer> = serde_json::from_value(answers)?;
+                let _typing = hc::typing_within(&set.session, hc::HISTORY_ENDS)?;
                 let mut term = questions::Hc { address: set.session.clone() };
                 return match questions::drive(&mut term, &set, &answers, !no_submit) {
                     Ok(()) => {
@@ -1638,8 +1658,8 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Dismiss { id, user_said } => {
-            answers::dismiss_as(&id, peers::caller(), &user_said)?;
-            println!("Dismissed {id}.");
+            let says = answers::dismiss_as(&id, peers::caller(), &user_said)?;
+            println!("Dismissed {id}.{}{says}", if says.is_empty() { "" } else { " " });
             Ok(())
         }
         Cmd::Hold { id, reason } => hold_cmd(&id, &reason, false),
@@ -1841,7 +1861,7 @@ fn review_cmd(action: &str, pr: &str, critical: Option<u32>, text: &str, as_json
         }
         r.state.unwrap_or_default()
     } else {
-        let book = reviews::Book::load_from(&reviews::path());
+        let book: reviews::Book = kept::read(&reviews::path()).map_err(|e| anyhow::anyhow!("the reviews can't be read ({e})"))?;
         match action.as_str() {
             "list" => json!({ "reviews": book.reviews.iter().rev().map(reviews::Review::view).collect::<Vec<_>>() }),
             "show" => json!({ "review": book.find(pr, None)?.view() }),
@@ -1981,7 +2001,7 @@ fn track_cmd(pr: &str, session: Option<&str>, space: Option<&str>, as_json: bool
 /// `tower pr cant-fix <pr> "<why>"`, `tower pr resolve <pr>`.
 fn pr_cmd(action: &str, pr: &str, why: &str) -> Result<()> {
     if action == "resolve" {
-        let r = protocol::send(&Request::ResolvePr { pr: pr.trim().to_string(), by: "cli".into() })?;
+        let r = protocol::send(&Request::ResolvePr { pr: pr.trim().to_string(), sends: None, by: "cli".into() })?;
         if !r.ok {
             bail!("{}", r.error.unwrap_or_default());
         }
@@ -1994,7 +2014,7 @@ fn pr_cmd(action: &str, pr: &str, why: &str) -> Result<()> {
         return Ok(());
     }
     if action != "cant-fix" {
-        bail!("tower pr cant-fix <pr> \"<why you can't resolve its conflicts or repair its checks>\", tower pr resolve <pr>, or tower pr track <pr> --session <address>");
+        bail!("tower pr cant-fix <pr> \"<why you can't resolve its conflicts or repair its checks>\", tower pr resolve <pr>, tower pr track <pr> --session <address>, or tower pr hold <pr> --reason \"<the user's words>\"");
     }
     if why.trim().is_empty() {
         bail!("say why: tower pr cant-fix {pr} \"<why you can't resolve its conflicts or repair its checks>\"");
@@ -2173,7 +2193,6 @@ fn automerge_cmd(action: &str) -> Result<()> {
 /// `tower youtrack …`: `[youtrack]` in config.toml (read by the daemon as it
 /// goes), its token in the Keychain, and the daemon's tickets.
 fn youtrack_cmd(action: &str, args: &[String]) -> Result<()> {
-    use anyhow::Context as _;
     let path = config::config_file();
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let now = config::Config::from_text(&text)?.youtrack;
@@ -2506,26 +2525,46 @@ fn chrono_hm(ms: u64) -> String {
     format!("{:02}-{:02} {:02}:{:02}", tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
 }
 
-/// `tower todo-tools on|off|status`: `[sessions] todo_tools` in config.toml.
-fn todo_tools_cmd(action: &str) -> Result<()> {
+/// `tower <cmd> on|off|status`: the switch `key` of `[sessions]` in
+/// config.toml (`of`: as a config has it). How it is now, and how it was.
+fn sessions_switch(cmd: &str, key: &str, action: &str, of: fn(&config::Sessions) -> bool) -> Result<(bool, bool)> {
     let path = config::config_file();
     let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let now = config::Config::from_text(&text)?.sessions.todo_tools;
+    let now = of(&config::Config::from_text(&text)?.sessions);
     let on = match action.trim() {
         "on" => true,
         "off" => false,
         "status" | "" => now,
-        _ => bail!("tower todo-tools on|off|status"),
+        _ => bail!("tower {cmd} on|off|status"),
     };
     if on != now {
-        let new = config::with_table_key(&text, "sessions", "todo_tools", if on { "true" } else { "false" });
+        let new = config::with_table_key(&text, "sessions", key, if on { "true" } else { "false" });
         // Kept only once it reads back as asked.
-        if config::Config::from_text(&new)?.sessions.todo_tools != on {
-            bail!("couldn't set [sessions] todo_tools in {}", path.display());
+        if of(&config::Config::from_text(&new)?.sessions) != on {
+            bail!("couldn't set [sessions] {key} in {}", path.display());
         }
         std::fs::create_dir_all(config::config_dir())?;
         crate::save::whole(&path, new)?;
     }
+    Ok((on, now))
+}
+
+/// `tower auto-restart on|off|status`: `[sessions] restart_on_update` in config.toml.
+fn auto_restart_cmd(action: &str) -> Result<()> {
+    let (on, was) = sessions_switch("auto-restart", "restart_on_update", action, |s| s.restart_on_update)?;
+    if !std::io::stdout().is_terminal() {
+        println!("{}", serde_json::json!({ "restart_on_update": on, "changed": on != was }));
+    } else if on {
+        println!("On: an idle Claude Code session is restarted on an installed update, and ultracode is turned on again if it was on.");
+    } else {
+        println!("Off: a session stays on the Claude Code it runs until you type /restart in it (that turns ultracode off).");
+    }
+    Ok(())
+}
+
+/// `tower todo-tools on|off|status`: `[sessions] todo_tools` in config.toml.
+fn todo_tools_cmd(action: &str) -> Result<()> {
+    let (on, now) = sessions_switch("todo-tools", "todo_tools", action, |s| s.todo_tools)?;
     if !std::io::stdout().is_terminal() {
         println!("{}", serde_json::json!({ "todo_tools": on, "changed": on != now }));
     } else if on {
@@ -2734,10 +2773,16 @@ fn hold_cmd(id: &str, words: &str, unhold: bool) -> Result<()> {
     if !r.ok {
         bail!("{}", r.error.unwrap_or_default());
     }
+    let says = r.says();
     let v = r.state.unwrap_or_default();
     let title = v["title"].as_str().unwrap_or("");
-    if unhold {
-        println!("{id} waits for you again: {title}. It is counted and said once.");
+    if unhold && !v["hold"].is_null() {
+        println!("{id} comes back once a pull request on it is ready: {title}. Until then it stays on hold.");
+    } else if unhold {
+        let merge = if v["kind"] == "merge" { " Nothing but your press merges it." } else { "" };
+        println!("{id} waits for you again: {title}. It is counted and said once.{merge}");
+    } else if v["hold"].is_null() {
+        println!("{says}");
     } else {
         let reason = v["hold"]["reason"].as_str().filter(|r| !r.is_empty()).map(|r| format!(" (\"{r}\")")).unwrap_or_default();
         let until: Vec<&str> = v["hold"]["until_prs"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
@@ -2745,6 +2790,40 @@ fn hold_cmd(id: &str, words: &str, unhold: bool) -> Result<()> {
             "{id} is on hold{reason}: {title}. Not counted or said until it is updated{}, or `tower unhold {id}`.",
             if until.is_empty() { String::new() } else { format!(" or {} merges", until.join(" or ")) }
         );
+        if !says.is_empty() {
+            println!("{says}");
+        }
+        let merges: Vec<String> = v["hold"]["merges"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+        if !merges.is_empty() {
+            println!("The tower merges none of these by itself, they wait for the user: {}.", decisions::in_numbers(&merges));
+        }
+    }
+    Ok(())
+}
+
+/// `tower pr hold` and `tower pr unhold`.
+fn hold_pr_cmd(pr: &str, words: &str, unhold: bool) -> Result<()> {
+    if !unhold && words.trim().is_empty() {
+        bail!("say what they said: tower pr hold {pr} --reason \"<the user's words>\"");
+    }
+    let r = protocol::send(&Request::Hold { id: pr.trim().into(), reason: words.trim().into(), unhold, by: String::new(), from: peers::caller() })?;
+    if !r.ok {
+        bail!("{}", r.error.unwrap_or_default());
+    }
+    let says = r.says();
+    let v = r.state.unwrap_or_default();
+    if unhold {
+        println!("{} is on hold no longer. {}", v["pr"].as_str().unwrap_or(pr), v["line"].as_str().unwrap_or(""));
+        return Ok(());
+    }
+    let k = v["prs"][0]["key"].as_str().unwrap_or(pr);
+    println!(
+        "{k} is on hold (\"{}\"): only the user's press merges it. It is listed under On hold ({}), and comes back to them when it is updated. Once they say it may go in: tower pr unhold {k}",
+        v["hold"]["reason"].as_str().unwrap_or(""),
+        v["id"].as_str().unwrap_or("")
+    );
+    if !says.is_empty() {
+        println!("{says}");
     }
     Ok(())
 }
@@ -2896,7 +2975,12 @@ fn queue_cmd(args: &[String]) -> Result<()> {
             if items.is_empty() {
                 println!("Nothing queued.");
             }
-            let status = |s: &str| hc::get(s).filter(|t| t["state"] == "live").map(|t| hc::status_word(&t).unwrap_or_default());
+            let status = |s: &str| {
+                let word = hc::get(s).filter(|t| t["state"] == "live").map(|t| hc::status_word(&t).unwrap_or_default())?;
+                // Free, and still nothing goes in: why.
+                let why = v["in_the_way"][s].as_str().filter(|_| hc::SessionStatus::parse(&word).ready());
+                Some(why.map_or(word.clone(), |why| format!("{word}, but {why}")))
+            };
             for line in daemon::sendq::describe(&items, status) {
                 println!("{line}");
             }
@@ -2987,19 +3071,22 @@ fn agent_rows(all: bool) -> (Vec<Value>, Vec<Value>) {
     for (machine, list) in lists {
         match list {
             Ok(list) => {
-                for t in list {
-                    let status = hc::status_word(&t);
-                    let name = t["name"].as_str().unwrap_or("");
+                for row in list {
+                    let name = row.name.as_deref().unwrap_or("");
                     // The tower's own terminals (its brains, its voice) are no agents to steer.
                     if name == brain::VOICE_NAME || (machine.is_none() && brain::is_brain_name(name)) {
                         continue;
                     }
-                    if status.is_none() && !all {
+                    if row.status.is_none() && !all {
                         continue;
                     }
+                    // Read whole here: a row has neither the name given in a space, nor what it does and is titled.
+                    // (Another machine's stays a row: each look is a trip there.)
+                    let t = if machine.is_none() { row.whole() } else { None }.unwrap_or_else(|| row.thin());
+                    let status = hc::status_word(&t);
                     // `hc ls` has the reporting app (or else the program) as `agent`.
-                    let app = hc::agent_app(&t).or_else(|| t["agent"].as_str().map(String::from));
-                    let account = if machine.is_none() { accounts::of_address(t["address"].as_str().unwrap_or("")) } else { None };
+                    let app = hc::agent_app(&t).or_else(|| Some(row.agent.clone()).filter(|a| !a.is_empty()));
+                    let account = if machine.is_none() { accounts::of_terminal(&t) } else { None };
                     let (jobs, servers) = if machine.is_none() { running(t["address"].as_str().unwrap_or("")) } else { (vec![], json!([])) };
                     rows.push(json!({
                         "address": t["address"],
@@ -3174,7 +3261,9 @@ fn start(
     if let Some(sp) = space_name.as_deref().filter(|_| on.is_none() && !no_worktree) {
         let rules = config::Config::load().map(|c| c.spaces).unwrap_or_default();
         let folder = cwd.clone().or_else(|| target.as_ref().map(|t| t.folder.clone()).filter(|f| !f.is_empty()));
-        if let Some(folder) = folder.filter(|_| rules.worktrees && missions::is_mission(sp)) {
+        if let Some(folder) = folder.filter(|_| rules.worktrees)
+            && missions::is_mission(sp).with_context(|| format!("not started: whether {sp}'s sessions get a worktree isn't known (--no-worktree starts it in {folder} itself)"))?
+        {
             match worktrees::ensure(std::path::Path::new(&folder), sp) {
                 Ok(Some(m)) => {
                     port = worktrees::pick_port(&rules.port_range, &worktrees::handed_ports());
@@ -3187,8 +3276,10 @@ fn start(
                         port.map(|p| format!(", with port {p} for a dev server")).unwrap_or_default()
                     ));
                     // Remembered with the space before the session opens: closing the space finds it either way.
-                    if worktrees::place(std::path::Path::new(&m.place.repo), sp).path == m.place.path {
-                        missions::opened(sp, Some(&m.place));
+                    if worktrees::place(std::path::Path::new(&m.place.repo), sp).path == m.place.path
+                        && let Err(e) = missions::opened(sp, Some(&m.place))
+                    {
+                        notes.push(format!("{sp} doesn't remember that worktree ({e:#}): its session does"));
                     }
                     cwd = Some(m.cwd.clone());
                     made = Some(m);
@@ -3265,7 +3356,8 @@ fn start(
             let undone = match worktrees::take_back(&m.place, m.branch_made) {
                 worktrees::Removal::Removed | worktrees::Removal::Gone => {
                     if let Some(sp) = space_name.as_deref() {
-                        missions::forget_worktree(sp, &m.place.path);
+                        // (Still remembered: closing the space finds it gone, and forgets it.)
+                        let _ = missions::forget_worktree(sp, &m.place.path);
                     }
                     format!("the worktree made for it ({}) was taken back", m.place.path)
                 }
@@ -3279,7 +3371,9 @@ fn start(
     if space.is_some()
         && let Some(sp) = &placed
     {
-        missions::opened(sp, None);
+        if let Err(e) = missions::opened(sp, None) {
+            notes.push(format!("{sp} isn't marked open ({e:#})"));
+        }
     }
     let on_account = account.as_deref().map(|a| format!(" on the {a} account")).unwrap_or_default();
     let in_space = match &placed {
@@ -3514,7 +3608,8 @@ fn progress_cmd(session: Option<&str>, question: &str, by: &str, json_out: bool)
     if !protocol::is_running() {
         bail!("the tower's voice isn't running (tower up): it asks the sessions");
     }
-    let r = protocol::send(&Request::Progress { session: session.into(), question: question.into(), by: by.into() })?;
+    let from = std::env::var("HC_TERMINAL_ID").unwrap_or_default();
+    let r = protocol::send(&Request::Progress { session: session.into(), question: question.into(), by: by.into(), from })?;
     if !r.ok {
         bail!("{}", r.error.unwrap_or_default());
     }
@@ -3561,7 +3656,13 @@ fn failover_cmd(action: &str, target: &str, to: &str, json_out: bool) -> Result<
             Some(0) => println!("The {} account wasn't out of usage.", s(&v, "account")),
             _ => println!("The {} account has usage again; {} session(s) waiting for one go on.", s(&v, "account"), v["going_on"]),
         },
-        "clear" => println!("Every account has usage again: forgot {} found out of usage; {} session(s) waiting for one go on.", v["forgot_out"], v["going_on"]),
+        "clear" => match v["unread"].as_str() {
+            Some(why) => println!(
+                "Forgot {} the tower had found out of usage; {} session(s) waiting for one go on. The accounts mod didn't answer ({why}), so what it counts as spent stays: say it again once it answers.",
+                v["forgot_out"], v["going_on"]
+            ),
+            None => println!("Every account has usage again: forgot {} found out of usage; {} session(s) waiting for one go on.", v["forgot_out"], v["going_on"]),
+        },
         _ => {
             for a in v["accounts"].as_array().into_iter().flatten() {
                 let out = match (a["out_until"].as_str(), a["back"]["at"].as_str()) {

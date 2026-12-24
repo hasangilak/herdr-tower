@@ -713,7 +713,7 @@ pub fn read(set: &QuestionSet, at: &Place) -> Option<Read> {
             } else {
                 let i = tab.options.iter().position(|o| {
                     let text = format!("{} {}", o.label, o.description);
-                    questions::plain_yes(o) || (said(&text, true) == Some(Said::Go) && ask_of(&format!("{text}, on dev?")).is_some_and(|a| !a.merge && !a.migration))
+                    questions::says_yes(o) || (said(&text, true) == Some(Said::Go) && ask_of(&format!("{text}, on dev?")).is_some_and(|a| !a.merge && !a.migration))
                 })?;
                 RuleYes { label: tab.options[i].label.clone(), choice: json!(i), why: why.into() }
             }

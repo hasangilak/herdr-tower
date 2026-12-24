@@ -45,6 +45,8 @@ tower decisions [--space <space>]   # what only you can decide, most pressing fi
 tower take-back <id> --why "…"       # a tower takes back its own raise that is moot; the record says who, when and why
 tower hold <id> [--reason "…"]      # on hold: listed under On hold, not counted or said, back when it changes or what it waits for is done
 tower unhold <id> [--why "…"]       # back to waiting for you: counted again, said once
+                                   # (a merge that was on hold is never merged by the tower itself, only by your press)
+tower pr hold <pr> --reason "…"    # one pull request isn't merged yet, card or no card: on hold with your words until you press, or say it may go in (tower pr unhold <pr>)
 tower orb           # just the orb
 ```
 
@@ -209,7 +211,9 @@ checks fail takes a third step, from its own row; a draft or a conflict is
 held back). A check that never really ran says so, with the reason; one that
 did fail can be repaired by the PR's session at a press (`tower pr resolve`),
 or, while that session is there, by itself with `[prs] repair_failed_checks = true`. "Merge all 3" is confirmed once for the whole chain, and the
-tower merges the PRs in order by itself: it waits for GitHub between
+tower merges the PRs in order by itself, each as the card showed it (one with
+a new commit since, or that goes into another branch by now, stays on the
+card and says so): it waits for GitHub between
 them, has a PR that fell behind or conflicts fixed by its session, and
 only hands one back to you (once, saying why) when it can't be fixed. What the brain raised shows its choices as buttons, the
 tower's pick in amber with its reason, and Other; a task that failed twice
@@ -603,17 +607,28 @@ card_under_gb = 5    # you get one card (earlier when a PR has waited 30 minutes
   and the sessions' scratchpads, from 1 GB up. Each folder is told to one
   tower, with the sessions that work there. Where none does, it says what is
   known: the space it was made for, or the PR its branch belongs to. The
-  tower asks the sessions to clear their own. What isn't measured in time is
-  named as such. A note no tower can take just then goes out later. `node_modules` isn't counted: most of it is usually shared
-  with a store, so clearing it frees less than it seems to weigh.
+  tower asks the sessions to clear their own. What sessions that have ended
+  left in their scratchpads is counted too, each from 1 GB up and all of them
+  together; clearing it is up to you, and the card has it once the disk is
+  almost full. (Not the whole folder they are in: running sessions have theirs
+  in it too, and both the note and the card say so.) What somebody may still
+  need isn't called left over: the files of a session you can still reopen, of
+  a Claude Code outside the tower, of a conversation whose copy still runs, or
+  a folder another session works in. A folder that takes long is measured
+  again after the others, and what isn't measured in time is named as such;
+  the next time those and the new ones come first, then what has grown. That
+  no folder is big is only said when every one of these was found and
+  measured. A session's builds outside a git checkout aren't looked at. A note
+  no tower can take just then goes out later. `node_modules` isn't counted:
+  most of it is usually shared with a store, so clearing it frees less than it
+  seems to weigh.
 - **What waits.** `tower start`, `launch`, `dispatch` and `plan new`, run by a
   tower or a session, are refused with why, before anything is made. With
   `--force` they open it anyway: only for your own wish to have it now. What
   you press on the Mac or the phone, or type in a shell of your own, opens,
   in a bug space too (its own room and memory count there as before). A
-  reviewer waits under its review, a bug space in its line, a session for a
-  PR's conflicts until there is room (*Resolve conflicts* opens it at once),
-  a planner for new findings with them, and a start that waits for another
+  reviewer waits under its review, a bug space in its line, a planner for
+  new findings with them, and a start that waits for another
   task in the queue: once it could go, its space's tower hears of it one
   time, and `tower queue force <id>` opens it when you want it now. Each
   opens by itself once there is room.
@@ -1004,14 +1019,51 @@ moves, and to its own terminals.
 view, and the phone) asks the session itself without stopping it. A working
 Claude Code session gets the question as its own `/btw` side question: the
 daemon types it (as itself: typed as a session's message, `<hc from=…>`, it
-would be a queued prompt, not a command), reads the answer off the overlay,
-and closes the overlay with Esc, also when no answer came in time. It presses
-Esc only while the overlay stands at the bottom of the screen (Esc on a working
-session without it would stop its turn). Nothing of it enters the session's
-conversation. Any other session, or one whose answer doesn't show within
-90 s, is answered from its transcript, and says why. The question and the
-answer go into the history (`kind: progress`) and the session's thread. The
-brain asks this way when the user asks how something is going.
+would be a queued prompt, not a command), reads the answer off its panel, and
+closes the panel with one Esc, pressed only while exactly that panel stands at
+the bottom of the screen (Esc on a working session without it would stop its
+turn). Nothing of it enters the session's conversation. The tower keeps the
+question until its panel is closed (`side-questions.json`,
+`src/daemon/aside.rs`): an answer that comes after the 90 s goes to the session
+that asked as a note, and into the record; after ten minutes, or when
+something of the session's waits behind the panel, or an instruction is to go
+in, the panel is closed all the same. The Esc is noted before it is pressed
+and never pressed twice; a screen that can't be read changes nothing.
+
+Newer versions of Claude Code (seen from 2.1.353 on, not for everybody) have a
+side chat instead: right of the session behind a border, or in a frame over the
+input box when the window is narrow. Every side question goes into the same
+one, it stays until somebody closes it, and after a question what is typed goes
+into the chat, not into the session. Its last line says which of the two it is:
+"esc to go back" or "esc to stop" is the chat, "ctrl+x tab to type here" is the
+session. The tower never presses Esc for it: that doesn't close it, and stops
+the turn when the typing is the session's. It closes the chat with `ctrl+x x`,
+which does nothing unless the typing is in the chat; when it isn't, `ctrl+x tab`
+goes first, and only while the session is at rest. It closes only a chat in
+which every question is the tower's own and nothing is half typed; when it goes
+on under what shows of it, only its transcript can say so. One that
+can't be closed now stays, with a line in the record, and is tried again every
+half a minute; nobody is asked about it. A chat of the tower's that an earlier
+version left open is closed the same way after a start. Where a side chat of
+the user's own is open, also a hidden one, the tower asks nothing in it: the
+question is answered from the transcript.
+
+A panel is never a card or an alert, and nothing is typed under it: one of the
+user's own is left alone, and what is to go in waits until it is closed, an
+answer of the user's too, also one to a session at rest. The same holds for a
+side chat while it has the typing; while the session has it, nothing waits, and
+the session may restart on an update, but not while an answer is written in the
+chat or the chat goes on under what shows. Something that looks like a side chat but
+says neither is never taken for a free way: nothing is typed, and the reason is
+said. Only when a request of the session's waited behind one for two minutes is
+there a card that says so (behind something half typed in a side chat too:
+`ctrl+x tab` there shows it). When instructions wait that long, the brain gets
+one note, and `tower queue list` says why they wait.
+
+Any other session, or one whose answer doesn't show within 90 s, is answered
+from its transcript, and says why. The question and the answer go into the
+history (`kind: progress`) and the session's thread. The brain asks this way
+when the user asks how something is going.
 
 #### A session with a job running
 
@@ -1148,9 +1200,10 @@ isn't one.
   anew only now and then, and a model's limit ("You've reached your Fable
   limit for this week") isn't among what the tower reads there, so a limit
   reset can go unnoticed. Then say so: `tower failover clear default`
-  brings that account back at once, `tower failover clear` every one. New
-  sessions start on it again, the sessions waiting for it go
-  on at once, and the card goes when nothing waits. What cca recorded as
+  brings that account back at once, `tower failover clear` every one (while
+  the accounts mod doesn't answer, only those the tower itself found out of
+  usage, and it says so). New sessions start on it again, the sessions
+  waiting for it go on at once, and the card goes when nothing waits. What cca recorded as
   spent then, and the window the limit named, read as not known ("–") and
   don't hold it out until they reset or that window hits its limit again
   (`cca ls` itself still shows the old percent). Sessions moved off it stay
@@ -1222,6 +1275,88 @@ tower claude-code changes                           # what the last update chang
 tower claude-code changes --since 2.1.341 --to 2.1.353    # a range (the binary of --since, or the newest older one installed)
 tower claude-code changes --changelog ./CHANGELOG.md --json  # a copy of the changelog instead of fetching it; as JSON
 ```
+
+#### Restarting sessions on an update
+
+Claude Code installs an update beside the one a session runs, and says so
+over the session's input box: "Update installed · /restart to apply".
+`/restart` keeps the conversation, its name, model, effort and permission
+mode, but turns ultracode off (that is on for one start only). The tower does
+it for you, in every Claude Code session on this Mac:
+
+- **When.** The session has been idle for five minutes, and nothing on its
+  screen, in its hooks or from the tower happened in them. Text, a panel, a
+  draft put aside or another permission mode start them anew. In the tab that
+  Herdr shows it is thirty minutes, as someone may be reading there. No shell,
+  job, agent or helper (`hc run`) of its own runs; its input box is there and empty, with no draft put
+  aside (ctrl+s); no question or card about it waits for you, no answer or
+  message is on its way to it, and it isn't moving to another account. Every
+  one of these is asked twice, the second time once the session is held.
+  "Update installed · Restart to update", without the slash (as with Remote
+  Control connected), is another offer: such a session is left alone.
+- **Held.** From then until it is over, what waits for it in the queue, an
+  answer of yours and its agenda's checks wait, and go on afterwards.
+- **How.** `/effort status` says its effort and whether ultracode is on, then
+  `/restart`. Once it is back, the conversation, name, model, effort and
+  permission mode are compared with what they were, and `/effort ultracode`
+  turns ultracode on for that session only. No setting of the account changes.
+- **Not as it was.** The tower resumes its conversation once with what it had,
+  in the same terminal (or in a tab of its space, should the terminal be
+  gone). If that doesn't do it: one card. It doesn't try that update there
+  again. This ends the session's program, so the tower looks once more right
+  before, and does it only for what nobody but the restart can have changed.
+  A session started with `--dangerously-skip-permissions` that was in another
+  mode comes back in that one, with the bypass only on offer.
+- **You were there.** Once you typed, sent, answered or chose something after
+  the restart, what is different is yours: it stays, and the record says so.
+  Another conversation you opened there is left alone, and a session you ended
+  stays ended, also at the new version's first question. Where the tower can't
+  tell whether you ended it, it doesn't open it again; the record says how to.
+  Ultracode waits until your text is sent or cleared, for up to
+  half an hour, then for you (a card).
+- **A question the new version comes up with** is yours, as any other;
+  ultracode follows once it is answered. Two the tower answers itself, as
+  Claude Code asks them only because it was started again and one answer
+  leaves the session as it was: whether to go on from a summary or with the
+  whole conversation (the whole), and whether a folder may be added again
+  (yes, for exactly the folders it was started with, `--add-dir`).
+- **Nothing goes in.** Something else may have hold of its terminal just
+  then, so that the tower's typing hangs. Nothing changed; it tries again
+  after 3, 5 and 10 minutes, then as below. After the third time in a row
+  you get one card, "… stays on Claude Code 9.0.1 for now", with what to
+  type yourself. It goes by itself once the session runs another version, is
+  closed, the switch is off, or Claude Code says no (the record has that).
+- **It says no.** Claude Code refuses while work of its own runs in the
+  background, and in a few sessions it can't start again. Nothing changed
+  then, and the tower asks again after half an hour, two, six and then every
+  24 hours; not at all where the reason stays.
+- **Left alone:** the towers' own terminals, the planner and the reviewers,
+  Codex, other machines, a `/loop` that paces itself, while it waits for its
+  next wake-up (a restart drops it), and a session with a prompt scheduled in
+  it that hasn't come and wasn't deleted (`CronCreate`, or a `/loop` with a
+  fixed interval), also one from before a `/clear`: whether `/restart` keeps
+  those isn't known. Nor is a session restarted where that can't be told, as
+  after a `/resume` inside it.
+- One session at a time: while one waits for you, no other is restarted. One
+  that went well is a line in the record (`tower history`), with no card and
+  nothing said.
+
+`[sessions] restart_on_update = false` in config.toml (`tower auto-restart
+off`, or Settings) turns it off. What it is in the middle of is in
+`~/.local/state/herder-tower/restarts.json`; a daemon that ends in between
+goes on from there. The daemon's log says why a session with an update waits
+(`[restart] t5 has a Claude Code update and waits: …`).
+
+The model is put right only where one was picked in the session and nothing
+answered since: only then does the transcript say for sure which one it was.
+Else a difference is a word in the record (a model chosen with alt+p leaves
+no trace, and `/restart` keeps it).
+
+What `/restart` itself doesn't keep, and the tower doesn't put back: an
+`--advisor` given on the command line (the one in Claude Code's settings
+counts from then on). Where the tower has to resume a conversation, it also
+lacks `--mcp-config`, `--allowedTools`, `--plugin-dir` and every folder after
+the first of one `--add-dir`.
 
 ### Questions: answered for you, or with a tap
 
@@ -1430,7 +1565,7 @@ tower job start|done|failed <t> "…"  # record a job (the brain does this)
 tower summary <t> "…"                # record what a session has done (the brain does this)
 tower queue <t> "…"                  # an instruction for a session: now if it's free, else the moment it stops working; watched
 tower queue <t> --after 3 "…"        # ... once instruction #3 (on any session) is done
-tower queue list | cancel <id> | retarget <id> <t>   # what waits (in order, kept across restarts, sent once)
+tower queue list | cancel <id> | retarget <id> <t>   # what waits (in order, kept across restarts, sent once; the user's own answer to a card is theirs to take back: `tower take-back`)
 tower queue force <id>               # a start that waits for room on the disk: opened all the same
 tower dispatch --json '{"request":"…","tasks":[…]}'   # several tasks: each to its project's session or a new one (--dry-run)
 tower agenda [--all] | tasks         # what the user asked for and isn't finished: each request, its tasks and their state
@@ -1494,10 +1629,17 @@ for **Herdr Core**, because the voice runs in a Herdr terminal.
   what finished, blocked or ended while it was down, for watched sessions and
   for sessions with an open job. A watch leaves the file in the same write
   that queues its report, so each finish is told once, and a report waits
-  (said out loud once) until the brain is there to take it.
+  (said out loud once) until the brain is there to take it. A prompt the
+  tower reads is reported only when the session still stands at it five
+  seconds later, and once. No prompt uses the watch up: the end of the turn
+  is reported too. A session of
+  this Mac that stops at a prompt is said to be waiting for you only when it
+  still stands there after two and a half minutes and no card asks you (at `[tell]
+  level` `decisions` and `results`).
 - Every agent session's hooks (`tower hook agent claude|codex`, on
   SessionStart, UserPromptSubmit, Notification, PermissionRequest, Stop,
-  StopFailure and SessionEnd) tell the daemon what each one does the moment
+  StopFailure and SessionEnd; a SessionStart after a compaction changes
+  nothing: the session goes on) tell the daemon what each one does the moment
   it does it, tied to its Herdr terminal by `HC_TERMINAL_ID` (and a
   `tower.session` label on the terminal). A watch fires on the Stop hook,
   with what the session said; the send queue sees a session take its
@@ -1513,9 +1655,18 @@ for **Herdr Core**, because the voice runs in a Herdr terminal.
   queued instructions don't follow). A turn counted by Herdr that ended
   since the last look is a finish, even if nobody saw it working.
 - The send queue (`tower queue`) claims an instruction on disk before it
-  types it, and after a restart checks Herdr's turn count: moved means it
-  went in, so nothing is typed twice. A session that ends parks what waits
-  for it (`retarget` or `cancel`); a machine out of reach is waited for,
+  types it, and counts it as delivered once it is in the session's
+  transcript (`src/daemon/arrived.rs`): what a session shows in place of its
+  input box can take the keys. What didn't arrive is typed again when the
+  session is free, after one more look whether it came late, so nothing is
+  typed twice; after three times it is parked and its tower told. Which
+  transcript a session writes now, Claude Code says itself (its
+  `sessions/<pid>.json`), so this holds for the towers too, which have no
+  hooks. Where no transcript can say (Codex, another machine, a `/command`,
+  a text Claude Code writes down in other words, such as a picture's path),
+  Herdr's word and its turn count do. A session that ends parks what waits
+  for it (`retarget` or `cancel`); reopened in another terminal, it gets
+  that after all, what had reached it left out. A machine out of reach is waited for,
   not given up on. What you type in a session's own terminal is checked
   against what waits for it, and a message your words already cover ("merged
   on dev" before "PR #787 was merged") is not sent. A space's conversation
@@ -1555,7 +1706,7 @@ for **Herdr Core**, because the voice runs in a Herdr terminal.
   one you open), the tower sends the newcomer, through the send queue
   (never into a working session), the others' names, addresses, folders
   and what you asked each of them for, and how to reach them (`tower queue
-  <address> "…"`, `hc read <address> --lines 60`). Each session gets one
+  <address> "…"`, `hc read <address> --lines 0`). Each session gets one
   introduction: those already there are not introduced again when another
   joins, nor is a session that drops out of view and comes back (a tower
   restart, Herdr reading it a moment without its agent); a terminal's

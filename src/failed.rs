@@ -229,11 +229,11 @@ pub fn step(pr: &Pr, f: &Fix, trouble: Option<&'static str>, now: u64, unread: b
         return Act::Clear;
     };
     let pushed = pr.head_sha != f.head_asked;
-    if trouble.is_some_and(|t| t != CHECKS) && (pushed || f.back.is_some() || f.asking.is_some()) {
+    if trouble.is_some_and(|t| t != CHECKS) && (pushed || f.back.is_some() || f.asking.is_some() || f.unasked()) {
         // Something else is in the way first: its session hears of that next.
         return Act::Clear;
     }
-    if f.back.is_some() {
+    if f.back.is_some() && !f.busy() {
         return Act::Nothing;
     }
     if at_head(pr).is_some_and(|k| k.runs.is_some()) && !real(pr) {
@@ -248,6 +248,14 @@ pub fn step(pr: &Pr, f: &Fix, trouble: Option<&'static str>, now: u64, unread: b
         if at_head(pr).is_some_and(|k| k.misses >= READS) {
             return Act::Back("the tower stopped before it had asked anybody, and GitHub doesn't say now what its checks did".into());
         }
+    }
+    // Its session wasn't there: looked for again. (They run again: how that ends is waited for.)
+    if f.unasked() {
+        return match at_head(pr) {
+            _ if real(pr) => Act::Ask { what: CHECKS, tries: f.tries.max(1) },
+            Some(k) if k.misses >= READS => Act::Back(crate::fixes::NOBODY.into()),
+            _ => Act::Nothing,
+        };
     }
     if unread {
         return if pushed && real(pr) { Act::Follow } else { Act::Nothing };
@@ -350,10 +358,16 @@ pub fn line(pr: &Pr, f: &Fix) -> Option<String> {
         Some(why) if failing => format!("Not repaired: {why}. Yours to look at."),
         Some(_) => return None,
         None if f.asking.is_some() => format!("A session is being asked to repair {which}."),
+        None if f.unasked() => format!("Its session isn't there right now: it is looked for again, to repair {which}."),
         None if f.queued.is_some() => format!("{who} is asked to repair {which} once its turn is over."),
         None if !failing => format!("Its checks run again after {who}'s repair."),
         None => format!("Being repaired by {who}: {which}."),
     })
+}
+
+/// Its checks that really failed, as they are read: what a repair is asked about.
+pub fn to_repair(pr: &Pr) -> impl Iterator<Item = &Run> {
+    pr.failed.iter().flat_map(|f| f.runs.iter().flatten()).filter(|r| r.came == Came::Failed)
 }
 
 /// What its session is told. `quotes`: what the log of each failed check says.
@@ -362,7 +376,7 @@ pub fn ask_text(pr: &Pr, tries: u32, own: bool, quotes: &[(Run, Option<String>)]
     let (head, repo, n) = (on.branch(), &pr.repo, pr.number);
     let sha: String = pr.head_sha.chars().take(7).collect();
     let which: Vec<String> = quotes.iter().map(|(r, _)| format!("{} (its step \u{201c}{}\u{201d})", r.name, r.why)).collect();
-    let (whose, over) = if own { ("Your PR", "") } else { ("PR", " It isn't your PR: its own session is gone, and you take it over.") };
+    let (whose, over) = if own { ("Your PR", "") } else { ("PR", " It isn't your PR: its own session can't take it up, and you take it over.") };
     let again = match (tries > 1, own) {
         (false, _) => "",
         (_, true) => " Your last repair didn't do it.",

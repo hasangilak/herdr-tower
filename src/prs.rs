@@ -137,6 +137,8 @@ fn no_checks(pr: &Pr) -> bool {
 /// how it validated it. Of the 58 answers from 25 Nov to 21 Dec, half came
 /// within 46 seconds and 51 within this.
 pub const VALIDATION_WAIT_MS: u64 = 10 * 60_000;
+/// Why a PR waits for the user when it can't be told whether they had its merge on hold (`Prs::holds_unknown`).
+pub const HOLDS_LOST: &str = "whether you had its merge on hold isn't known any more, so it waits for your press";
 
 fn is_zero(n: &u64) -> bool {
     *n == 0
@@ -171,6 +173,10 @@ pub struct Pr {
     /// The session that made it (address), its name and space.
     pub session: String,
     pub name: String,
+    /// Addresses its repairs were asked at where another session is by now:
+    /// that one knows nothing of it, and is never asked (`own_session`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub strangers: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub space: Option<String>,
     /// The session finished its turn on it, or asked the user to merge it,
@@ -209,6 +215,28 @@ pub struct Pr {
     /// The tower's own merge of it (`[prs] auto_merge_low_risk`): merged, or why it couldn't.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto: Option<crate::prscore::Auto>,
+    /// The user stopped a "Merge all" that still had it to merge, and when
+    /// (unix ms): the tower doesn't merge it by itself, whatever is pushed
+    /// or agreed meanwhile, until they press for it again (`Prs::stop_merging`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped_ms: Option<u64>,
+    /// `stopped_ms`, and not by the user: this PR ("#12") came back to them, and that ended
+    /// the "Merge all" that had this one after it (`Prs::stop_behind`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub stopped_behind: String,
+    /// The user put its merge card on hold, and when (`Prs::hold_merging`): theirs to merge until they
+    /// press for it, also when the card is back from hold, by itself or because they let it go.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held_ms: Option<u64>,
+    /// `held_ms`, and not known to be so: the cards on hold couldn't be read (`Decisions::holds_lost`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub held_unknown: bool,
+    /// What made it `held_ms`, when that isn't a hold.
+    #[serde(skip_serializing_if = "HeldAs::hold")]
+    pub held_as: HeldAs,
+    /// What made it `stopped_ms`, when that isn't "Stop merging".
+    #[serde(skip_serializing_if = "StoppedAs::said")]
+    pub stopped_as: StoppedAs,
     /// Its session was told once to report how it validated it (a low-risk PR
     /// into dev that no plan predicted: `prscore::unvalidated_note`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -247,7 +275,69 @@ pub struct Pr {
     pub ticket: Option<crate::youtrack::Ticket>,
 }
 
+/// What holds the tower's own merge of a PR until the user presses (`Pr::stopped_ms`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StoppedAs {
+    /// They stopped a "Merge all" that had it (or it was behind one that came back: `stopped_behind`).
+    #[default]
+    Said,
+    /// It was closed without a merge, and opened again on GitHub.
+    Reopened,
+    /// Whether they stopped it isn't known: the file that said it was put aside (`Prs::go_on_without`).
+    /// (Or a later tower wrote a word for it that this one doesn't know: its file reads all the same.)
+    #[serde(other)]
+    Unknown,
+}
+
+impl StoppedAs {
+    fn said(&self) -> bool {
+        *self == StoppedAs::Said
+    }
+}
+
+/// What the user did that its merge waits for their press (`Pr::held_ms`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HeldAs {
+    /// They dismissed its merge card.
+    Dismissed,
+    /// They put it on hold. (Or a later tower wrote a word for it that this one doesn't know.)
+    #[default]
+    #[serde(other)]
+    Hold,
+}
+
+impl HeldAs {
+    fn hold(&self) -> bool {
+        *self == HeldAs::Hold
+    }
+}
+
 impl Pr {
+    /// Why the tower doesn't merge it by itself, when it is stopped (`stopped_ms`).
+    pub fn stopped_line(&self) -> String {
+        match self.stopped_behind.as_str() {
+            "" => match self.stopped_as {
+                StoppedAs::Said => "you stopped its merge",
+                StoppedAs::Unknown => "whether you had stopped it isn't known any more, so it waits for your press",
+                StoppedAs::Reopened => "it was closed and opened again, so it waits for your press",
+            }
+            .into(),
+            n => format!("it was to go in after {n}, which came back to you"),
+        }
+    }
+
+    /// Why it isn't merged by itself, when its merge card was put on hold (`held_ms`).
+    pub fn held_line(&self) -> Option<String> {
+        let why = match self.held_as {
+            _ if self.held_unknown => HOLDS_LOST,
+            HeldAs::Hold => "you put its merge on hold, so it waits for your press",
+            HeldAs::Dismissed => "you dismissed its merge card, so it waits for your press",
+        };
+        self.held_ms.map(|_| why.into())
+    }
+
     /// What a merge card's step on it was taken against: its commit, its
     /// state, draft or not, whether it merges cleanly, its checks (and
     /// which fail) and its review. Any change and a step taken before it
@@ -392,6 +482,9 @@ pub fn turn_text(jsonl: &str) -> String {
     let mut creates: Vec<(String, Option<String>)> = vec![];
     for line in jsonl.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if crate::questions::own_command(&v) {
+            continue;
+        }
         let c = &v["message"]["content"];
         match v["type"].as_str() {
             Some("user") => {
@@ -905,13 +998,13 @@ pub fn repo_at(dir: &Path) -> Option<String> {
 
 /// Branch names that are a base, never a PR's own: pushing one opens nothing.
 pub fn is_base_branch(b: &str) -> bool {
-    matches!(b, "main" | "master" | "dev" | "develop" | "development" | "staging" | "stage" | "prod" | "production" | "release" | "gh-pages")
+    is_prod(b) || matches!(b.to_lowercase().as_str(), "dev" | "develop" | "development" | "staging" | "stage" | "gh-pages")
 }
 
 // ---- what GitHub says ----
 
 /// The fields asked of `gh pr view`.
-pub const FIELDS: &str = "number,title,url,state,isDraft,mergeable,mergeStateStatus,statusCheckRollup,baseRefName,headRefName,headRefOid,mergedAt,closedAt,mergeCommit,body";
+pub const FIELDS: &str = "number,title,url,state,isDraft,mergeable,mergeStateStatus,statusCheckRollup,baseRefName,headRefName,headRefOid,mergedAt,closedAt,mergeCommit,body,createdAt";
 
 /// The PR as `gh pr view --json FIELDS` gives it, onto `pr` (keeping who
 /// made it and what the tower knows). For a copy: it asks GitHub which
@@ -1303,13 +1396,91 @@ pub struct Merging {
 }
 
 impl Merging {
-    pub fn paths(&self) -> Vec<String> {
+    /// Its files, each once, by the path it has now.
+    pub fn names(&self) -> Vec<String> {
         self.files.iter().map(|f| f.path.clone()).collect()
+    }
+
+    /// Every path in it: a file that moved is there by its old one too.
+    pub fn paths(&self) -> Vec<String> {
+        self.files.iter().flat_map(|f| std::iter::once(&f.path).chain(&f.was)).cloned().collect()
     }
 }
 
 const MERGING: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){\
-state mergeable headRefOid baseRef{target{oid}} potentialMergeCommit{oid parents(first:3){nodes{oid}}} mergeCommit{oid parents(first:3){nodes{oid}}}}}}";
+state mergeable changedFiles headRefOid baseRef{target{oid}} potentialMergeCommit{oid changedFilesIfAvailable parents(first:3){nodes{oid}}} \
+mergeCommit{oid changedFilesIfAvailable parents(first:3){nodes{oid}}}}}}";
+
+/// GitHub names this many files of two compared commits at most, and doesn't say when there are more.
+const COMPARED_MAX: usize = 300;
+
+/// GitHub's own list of the files a change has, to its last page. `count`:
+/// how many it says there are; None: of two compared commits. Err: the
+/// list isn't whole, or not of the same change.
+fn listed(bin: &Path, path: &str, count: Option<u64>) -> Result<Vec<crate::impact::FileDiff>> {
+    let compared = count.is_none();
+    // (Two compared: the files are all on the first page, the next ones only have more commits.)
+    let out = if compared { gh(bin, &["api", &format!("{path}?per_page=1")])? } else { gh(bin, &["api", &format!("{path}?per_page=100"), "--paginate"])? };
+    let mut all = vec![];
+    for page in serde_json::Deserializer::from_str(&out).into_iter::<Value>() {
+        let page = page.context("reading GitHub's list of its files")?;
+        for f in page.as_array().or(page["files"].as_array()).context("GitHub doesn't name its files")? {
+            all.push(crate::impact::FileDiff {
+                path: f["filename"].as_str().context("GitHub names a file without its path")?.to_string(),
+                was: f["previous_filename"].as_str().map(String::from),
+                gone: f["status"] == "removed",
+                unread: true,
+                ..Default::default()
+            });
+        }
+    }
+    match count {
+        _ if all.is_empty() => bail!("GitHub names no file of it"),
+        Some(n) if n != all.len() as u64 => bail!("GitHub names {} of its {n} files", all.len()),
+        None if all.len() >= COMPARED_MAX => bail!("it changes more files than GitHub names"),
+        _ => Ok(all),
+    }
+}
+
+/// What a change's diff says (`text`) and GitHub's list of its files: those
+/// of the diff, and those only the list has. A file in either one counts.
+fn read_both(text: &str, list: Vec<crate::impact::FileDiff>) -> Result<(Vec<crate::impact::FileDiff>, Vec<crate::impact::FileDiff>)> {
+    let mut files = crate::impact::parse_diff(text);
+    let mut besides = vec![];
+    for l in list {
+        match files.iter_mut().find(|f| unquoted(&f.path) == l.path) {
+            Some(f) if l.was.is_none() || f.was.as_deref().map(unquoted) == l.was => {}
+            Some(f) if f.was.is_none() => f.was = l.was,
+            _ => besides.push(l),
+        }
+    }
+    if files.is_empty() && besides.is_empty() {
+        bail!("GitHub shows no change in it");
+    }
+    Ok((files, besides))
+}
+
+/// A path as it is. (A diff writes one with other letters than ASCII in quotes, their bytes as numbers.)
+fn unquoted(path: &str) -> String {
+    let (bytes, mut out, mut at) = (path.as_bytes(), vec![], 0);
+    while let Some(&b) = bytes.get(at) {
+        at += 1;
+        if b != b'\\' {
+            out.push(b);
+            continue;
+        }
+        let number = bytes.get(at..at + 3).and_then(|d| u8::from_str_radix(std::str::from_utf8(d).ok()?, 8).ok());
+        at += if number.is_some() { 3 } else { 1 };
+        out.extend(number.or_else(|| {
+            Some(match bytes.get(at - 1)? {
+                b't' => b'\t',
+                b'n' => b'\n',
+                c => *c,
+            })
+        }));
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
 
 /// What merging a PR would change in its base's newest commit.
 ///
@@ -1326,6 +1497,9 @@ state mergeable headRefOid baseRef{target{oid}} potentialMergeCommit{oid parents
 /// A merged one: what its merge commit changed; closed, or merged another
 /// way: its diff, as GitHub keeps it. Err: GitHub couldn't say (or
 /// the diff is too large for it), and then nobody knows what it changes.
+///
+/// Its files are those of the diff and those GitHub's own list of the same
+/// commits names (`listed`); without that list, whole, it isn't read.
 pub fn fetch_merging(bin: &Path, repo: &str, number: u64) -> Result<Merging> {
     let (owner, name) = repo.split_once('/').with_context(|| format!("{repo} is no owner/repo"))?;
     let out = gh(
@@ -1336,25 +1510,32 @@ pub fn fetch_merging(bin: &Path, repo: &str, number: u64) -> Result<Merging> {
     let pr = &v["data"]["repository"]["pullRequest"];
     let word = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(String::from);
     let head = word(&pr["headRefOid"]).context("GitHub gives no head commit for it")?;
-    let read = |text: String| {
-        let files = crate::impact::parse_diff(&text);
-        if files.is_empty() { bail!("GitHub shows no change in it") } else { Ok(files) }
+    let diff = |of: &str, count: Option<u64>| {
+        let text = gh(bin, &["api", &format!("repos/{repo}/{of}"), "-H", "Accept: application/vnd.github.diff"])?;
+        read_both(&text, listed(bin, &format!("repos/{repo}/{of}"), count)?)
     };
-    let diff = |of: &str| gh(bin, &["api", &format!("repos/{repo}/{of}"), "-H", "Accept: application/vnd.github.diff"]).and_then(read);
+    let whole = |(mut files, besides): (Vec<crate::impact::FileDiff>, Vec<_>)| {
+        files.extend(besides);
+        files
+    };
+    let made_of = |c: &Value, m: &str| c["changedFilesIfAvailable"].as_u64().context("GitHub doesn't say how many files it changes").and_then(|n| diff(&format!("commits/{m}"), Some(n))).map(whole);
     let parents = |c: &Value| c["parents"]["nodes"].as_array().into_iter().flatten().filter_map(|p| word(&p["oid"])).collect::<Vec<_>>();
     if pr["state"].as_str().is_some_and(|s| s != "OPEN") {
         let made = &pr["mergeCommit"];
         if let Some(m) = word(&made["oid"]).filter(|_| parents(made).get(1) == Some(&head)) {
-            return Ok(Merging { files: diff(&format!("commits/{m}"))?, head, base: String::new() });
+            return Ok(Merging { files: made_of(made, &m)?, head, base: String::new() });
         }
-        return Ok(Merging { files: read(gh(bin, &["pr", "diff", &number.to_string(), "--repo", repo])?)?, head, base: String::new() });
+        let count = pr["changedFiles"].as_u64().context("GitHub doesn't say how many files it changes")?;
+        let text = gh(bin, &["pr", "diff", &number.to_string(), "--repo", repo])?;
+        let files = whole(read_both(&text, listed(bin, &format!("repos/{repo}/pulls/{number}/files"), Some(count))?)?);
+        return Ok(Merging { files, head, base: String::new() });
     }
     let base = word(&pr["baseRef"]["target"]["oid"]).context("its base branch is gone")?;
     let made = &pr["potentialMergeCommit"];
     if let Some(m) = word(&made["oid"]).filter(|_| parents(made) == [base.clone(), head.clone()]) {
-        return Ok(Merging { files: diff(&format!("commits/{m}"))?, head, base });
+        return Ok(Merging { files: made_of(made, &m)?, head, base });
     }
-    let mut files = diff(&format!("compare/{base}...{head}"))?;
+    let (mut files, besides) = diff(&format!("compare/{base}...{head}"), None)?;
     // (One that can't be read, or is too long to be whole: every file stays.)
     if let (Some(ours), Some(theirs)) = (tree(bin, repo, &base), tree(bin, repo, &head)) {
         // (A path in neither, of a file the diff doesn't delete, was read wrong: it stays.)
@@ -1370,7 +1551,61 @@ pub fn fetch_merging(bin: &Path, repo: &str, number: u64) -> Result<Merging> {
             }
         }
     }
-    Ok(Merging { files, head, base })
+    // (What only the list has isn't sorted out: nobody has read what is in it.)
+    Ok(Merging { files: whole((files, besides)), head, base })
+}
+
+const LANDED: &str = "query($owner:String!,$name:String!,$branch:String!){repository(owner:$owner,name:$name){\
+defaultBranchRef{name} \
+from:pullRequests(headRefName:$branch,last:20){nodes{number state baseRefName mergedAt isCrossRepository}} \
+into:pullRequests(baseRefName:$branch,states:MERGED){totalCount}}}";
+
+/// A branch this many PRs went into is one that lives on, whatever its name.
+const LIVES_ON: u64 = 10;
+
+/// Where `branch` landed with its PR `own`, which the caller saw go in: from
+/// then on nothing takes along what goes into that branch, a push to it
+/// neither. For a PR that is in the branch already, with when that was
+/// (`merged_ms`): whether it came too late. None: it goes on, being the
+/// repo's default, one many PRs went into, or one with another PR of its own
+/// open. Only for a stack: that a branch was merged once says nothing of a
+/// PR on its own (those that live on have all sorts of names).
+pub fn landed(bin: &Path, repo: &str, branch: &str, own: u64, merged_ms: Option<u64>) -> Result<Option<String>> {
+    let (owner, name) = repo.split_once('/').with_context(|| format!("{repo} is no owner/repo"))?;
+    let given = [format!("query={LANDED}"), format!("owner={owner}"), format!("name={name}"), format!("branch={branch}")];
+    let args: Vec<&str> = ["api", "graphql"].into_iter().chain(given.iter().flat_map(|g| ["-f", g.as_str()])).collect();
+    let v: Value = serde_json::from_str(&gh(bin, &args)?).context("reading gh's answer")?;
+    landed_in(&v["data"]["repository"], branch, own, merged_ms)
+}
+
+fn landed_in(repo: &Value, branch: &str, own: u64, merged_ms: Option<u64>) -> Result<Option<String>> {
+    let Some(all) = repo["from"]["nodes"].as_array() else { bail!("GitHub doesn't say what became of {branch}") };
+    let fork = |p: &Value| p["isCrossRepository"] == true;
+    let mine = |p: &Value| p["number"] == own;
+    if repo["defaultBranchRef"]["name"] == branch
+        || repo["into"]["totalCount"].as_u64().unwrap_or(0) >= LIVES_ON
+        // (Right after its merge GitHub's list may still have `own` as open.)
+        || all.iter().any(|p| !fork(p) && !mine(p) && p["state"] == "OPEN")
+        // A fork's branch, which only has the same name.
+        || all.iter().any(|p| fork(p) && mine(p))
+    {
+        return Ok(None);
+    }
+    let at = |p: &Value| p["mergedAt"].as_str().and_then(crate::releases::ms_of_iso);
+    let last = all.iter().filter(|p| !fork(p) && (mine(p) || p["state"] == "MERGED")).max_by_key(|p| at(p));
+    if let Some(ms) = merged_ms {
+        let Some(last) = last.and_then(at) else { bail!("GitHub doesn't say when {branch} landed") };
+        if last >= ms {
+            return Ok(None);
+        }
+    }
+    Ok(Some(last.and_then(|p| p["baseRefName"].as_str()).unwrap_or("its base").to_string()))
+}
+
+/// What `head` changes since it left `base` (two commits), as GitHub compares them.
+pub fn fetch_changes(bin: &Path, repo: &str, base: &str, head: &str) -> Result<Vec<crate::impact::FileDiff>> {
+    let text = gh(bin, &["api", &format!("repos/{repo}/compare/{base}...{head}"), "-H", "Accept: application/vnd.github.diff"])?;
+    Ok(crate::impact::parse_diff(&text))
 }
 
 /// Every file of a commit, with its mode and its content's id.
@@ -1387,6 +1622,12 @@ fn tree(bin: &Path, repo: &str, commit: &str) -> Option<std::collections::HashMa
 pub fn fetch_tip(bin: &Path, repo: &str, branch: &str) -> Result<String> {
     let tip = gh(bin, &["api", &format!("repos/{repo}/git/ref/heads/{branch}"), "--jq", ".object.sha"])?.trim().to_string();
     if tip.is_empty() { bail!("GitHub gives no commit for {branch}") } else { Ok(tip) }
+}
+
+/// The commit before `sha` on the branch it was made on: its first parent.
+pub fn parent(bin: &Path, repo: &str, sha: &str) -> Result<String> {
+    let of = gh(bin, &["api", &format!("repos/{repo}/commits/{sha}"), "--jq", ".parents[0].sha"])?.trim().to_string();
+    if of.is_empty() { bail!("GitHub gives no commit before {sha}") } else { Ok(of) }
 }
 
 /// The repo's default merge method for this user: `--merge`, `--squash` or `--rebase`.
@@ -1433,10 +1674,19 @@ impl Refusal {
 /// Merges `key` as the user confirmed it (`sha`: the head commit they saw;
 /// `override_failing`: they said the failing checks are unrelated). Looks
 /// at the PR again first; the gate holds then as it did. The repo's own
-/// default method, never `--admin`, pinned to `sha`. Returns the PR as
-/// GitHub has it afterwards.
-pub fn merge(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: bool) -> Result<Pr, Refusal> {
-    merge_when(bin, repo, number, sha, override_failing, None)
+/// default method, never `--admin`, pinned to `sha`, and only into `base`,
+/// as they saw it (empty: they weren't shown it). Returns the PR as GitHub
+/// has it afterwards.
+pub fn merge(bin: &Path, repo: &str, number: u64, sha: &str, base: &str, override_failing: bool) -> Result<Pr, Refusal> {
+    merge_when(bin, repo, number, sha, base, override_failing, None, None)
+}
+
+/// `merge`, for one of several the user confirmed at once ("Merge all"),
+/// whose turn may come long after that: `still` is asked last, when nothing
+/// stands between it and the merge. A stop pressed while GitHub answered
+/// still counts (Err: why; `Refusal::Changed`).
+pub fn merge_unless_stopped(bin: &Path, repo: &str, number: u64, sha: &str, base: &str, still: Still) -> Result<Pr, Refusal> {
+    merge_when(bin, repo, number, sha, base, false, None, Some(still))
 }
 
 /// The tower's own merge of `number`, which nobody confirms: only into
@@ -1446,13 +1696,25 @@ pub fn merge(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: b
 /// merge: what the tower was told while GitHub answered (a break) stops it
 /// (Err: why). `Refusal::Changed` else: it is looked at again.
 pub fn merge_own(bin: &Path, repo: &str, number: u64, sha: &str, base: &str, still: Still) -> Result<Pr, Refusal> {
-    merge_when(bin, repo, number, sha, false, Some((base, still)))
+    merge_when(bin, repo, number, sha, base, false, Some(still), None)
+}
+
+/// `Prs::stopped`, of the PR as it is.
+fn stopped_by(pr: Option<&Pr>) -> Result<(), String> {
+    match pr {
+        Some(pr) if pr.held_ms.is_some() => Err(pr.held_line().unwrap_or_default()),
+        Some(pr) if pr.stopped_ms.is_none() => Ok(()),
+        Some(pr) if pr.stopped_behind.is_empty() && pr.stopped_as.said() => Err("you stopped the merging".into()),
+        Some(pr) => Err(pr.stopped_line()),
+        None => Err("it went from the store".into()),
+    }
 }
 
 /// Whether the tower still wants to merge it, by all it knows now.
 pub type Still<'a> = &'a dyn Fn() -> Result<(), String>;
 
-fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: bool, own: Option<(&str, Still)>) -> Result<Pr, Refusal> {
+#[allow(clippy::too_many_arguments)]
+fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, base: &str, override_failing: bool, own: Option<Still>, still: Option<Still>) -> Result<Pr, Refusal> {
     // Asked first for the tower's own, so nothing stands between its look and its merge.
     let method = own.map(|_| merge_method(bin, repo));
     let mut pr = Pr { repo: repo.into(), number, ..Default::default() };
@@ -1465,7 +1727,10 @@ fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: 
     if !sha.is_empty() && pr.head_sha != sha {
         return Err(Refusal::Changed("It has new commits since you confirmed: look at it again.".into()));
     }
-    if let Some((base, _)) = own {
+    if own.is_none() && !base.is_empty() && pr.base != base {
+        return Err(Refusal::Changed(format!("It merges into {} now, not into {base} as you saw it: look at it again.", pr.base)));
+    }
+    if own.is_some() {
         if sha.is_empty() || base.is_empty() || pr.base != base {
             return Err(Refusal::Changed(format!("it merges into {} now, not {base}", if pr.base.is_empty() { "?" } else { &pr.base })));
         }
@@ -1480,7 +1745,7 @@ fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: 
     }
     let method = method.unwrap_or_else(|| merge_method(bin, repo));
     let n = number.to_string();
-    if let Some((_, still)) = own {
+    if let Some(still) = own.or(still) {
         still().map_err(Refusal::Changed)?;
     }
     let made = gh_within(bin, &["pr", "merge", &n, "--repo", repo, &method, "--match-head-commit", &pr.head_sha], MERGE_LIMIT);
@@ -1500,6 +1765,9 @@ fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: 
 #[serde(default)]
 struct File {
     prs: Vec<Pr>,
+    /// When the user went on without the file before this one (`Prs::go_on_without`; 0: they never did).
+    #[serde(skip_serializing_if = "is_zero")]
+    anew_ms: u64,
 }
 
 /// What changed, for whoever listens (the phones' `pr` event, the chat).
@@ -1526,12 +1794,51 @@ pub type OnOwner = Box<dyn Fn(&Pr, &str, bool) -> Option<Claimant> + Send + Sync
 /// How long a phone's merge token is good.
 const TOKEN_MS: u64 = 2 * MIN;
 /// A phone's confirmation: the PR's key, the device, the head commit, until when.
-type Token = (String, String, String, u64);
+type Token = (String, String, crate::merges::As, u64);
 
 /// PRs found while their session's turn went on, by session (`Prs::opened_mid_turn`).
 type MidTurn = BTreeMap<String, Vec<(String, u64)>>;
 
+/// A PR found while none was taken in (`Prs::shut`), with what `found_as` was told of it.
+#[derive(Debug, Clone, PartialEq)]
+struct Missed {
+    pr: (String, u64),
+    session: String,
+    name: String,
+    space: Option<String>,
+    waiting: bool,
+    mention: bool,
+}
+
+/// A PR found while GitHub couldn't say what it is: asked about again (`Prs::take_missed`).
+#[derive(Debug, Clone, PartialEq)]
+struct Unanswered {
+    found: Missed,
+    /// How often it was asked, since when, and when it is next (unix ms).
+    tries: u32,
+    since_ms: u64,
+    next_ms: u64,
+}
+
+/// How long GitHub is asked about a PR it couldn't say anything about.
+const ASKED_FOR_MS: u64 = 24 * 60 * MIN;
+
+/// GitHub's word that there is no such PR: that is an answer.
+fn no_such_pr(e: &anyhow::Error) -> bool {
+    let e = format!("{e:#}");
+    ["Could not resolve to a", "no pull requests found"].iter().any(|s| e.contains(s))
+}
+
+/// Why no new PR is taken in now, when it isn't for this store (None: they are).
+pub type HoldNew = Box<dyn Fn() -> Option<String> + Send + Sync>;
+
 /// The PRs the tower knows, kept in `prs.json`; the daemon's is the only one writing.
+///
+/// It is read once, at the start, and is what the store holds from then on.
+/// A file that is there and can't be read then keeps the store shut
+/// (`unread`): it knows no PR, takes none in and writes nothing, so what the
+/// user said of one (a stop, a merge that failed) is never begun anew. It is
+/// tried again (`read_again`) until it reads.
 #[derive(Clone)]
 pub struct Prs {
     path: PathBuf,
@@ -1552,16 +1859,51 @@ pub struct Prs {
     chat: bool,
     /// `[prs] repair_failed_checks`, as `fixes::tick` last read it.
     repairs: Arc<AtomicBool>,
+    /// Why what `path` holds isn't known; None: it is.
+    unread: Arc<Mutex<Option<crate::kept::Unread>>>,
+    /// Why no new PR may come in for another's sake (`hold_new`).
+    hold_new: Arc<OnceLock<HoldNew>>,
+    /// The PRs found meanwhile: looked at once they may (`take_missed`).
+    missed: Arc<Mutex<Vec<Missed>>>,
+    /// Those GitHub said nothing about as they were found: asked again (`take_missed`).
+    unanswered: Arc<Mutex<Vec<Unanswered>>>,
+    /// The last write failed: it is written again (`save_again`).
+    unsaved: Arc<AtomicBool>,
+    /// Those whose merge is out: GitHub is asked for it now (`sets_out`).
+    out: Arc<Mutex<Vec<String>>>,
+    /// `File::anew_ms`.
+    anew_ms: Arc<AtomicU64>,
+    /// When the user last let go of a PR's hold (`let_go`). Only for a look that began before (`hold_for`).
+    let_gos: Arc<Mutex<BTreeMap<String, u64>>>,
+}
+
+/// A merge that is out (`Prs::sets_out`), kept until it is known what came of it.
+pub struct Out {
+    key: String,
+    all: Arc<Mutex<Vec<String>>>,
+}
+
+impl Drop for Out {
+    fn drop(&mut self) {
+        let mut all = self.all.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = all.iter().position(|k| *k == self.key) {
+            all.remove(i);
+        }
+    }
 }
 
 pub fn path_in(ui_dir: &Path) -> PathBuf {
     ui_dir.join("prs.json")
 }
 
-/// What `prs.json` holds, for readers (the orb).
+/// What `prs.json` holds, for readers (the orb). While it can't be read: what it last held for this program.
 pub fn load_from(ui_dir: &Path) -> BTreeMap<String, Pr> {
-    let f: File = std::fs::read_to_string(path_in(ui_dir)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    f.prs.into_iter().map(|p| (p.key(), p)).collect()
+    static LAST: Mutex<BTreeMap<PathBuf, BTreeMap<String, Pr>>> = Mutex::new(BTreeMap::new());
+    let (path, mut last) = (path_in(ui_dir), LAST.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Ok(f) = crate::kept::read::<File>(&path) {
+        last.insert(path.clone(), f.prs.into_iter().map(|p| (p.key(), p)).collect());
+    }
+    last.get(&path).cloned().unwrap_or_default()
 }
 
 /// The daemon's store, once it runs (the asks' turn ends report to it).
@@ -1573,14 +1915,19 @@ pub fn daemon() -> Option<&'static Prs> {
 
 const MIN: u64 = 60_000;
 
+/// How long after a PR was closed without a merge GitHub is asked whether it is open again.
+const REOPENED_WITHIN_MS: u64 = 24 * 60 * MIN;
+
 /// When a PR is due to be looked at again (None: never).
 pub fn next_check(pr: &Pr) -> Option<u64> {
     if pr.settled {
         return None;
     }
     if !pr.open() {
-        // Closed: once more, a minute on (GitHub's final word), then never.
-        return Some(pr.closed_ms.unwrap_or(pr.checked_ms) + MIN);
+        // Closed: once more, a minute on (GitHub's final word). Merged, then never; else it may be
+        // opened again: every quarter of an hour for a day (`Prs::poll`).
+        let closed = pr.closed_ms.unwrap_or(pr.checked_ms);
+        return Some(if pr.state == "merged" || pr.checked_ms <= closed { closed + MIN } else { pr.checked_ms + 15 * MIN });
     }
     let age = pr.checked_ms.saturating_sub(pr.found_ms);
     // One that waits for the user's merge is often merged on GitHub: looked at every 30 s, however old.
@@ -1600,12 +1947,18 @@ impl Prs {
     pub fn at(path: PathBuf, gh: PathBuf) -> Prs {
         // The first one's (the daemon's): what workflows a repo switched off is asked with it.
         let _ = GH.set(gh.clone());
-        let f: File = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let (f, unread) = match crate::kept::read_patiently::<File>(&path) {
+            Ok(f) => (f, None),
+            Err(e) => {
+                eprintln!("[prs] {} can't be read ({e}): no PR is known, taken in or merged until it can", path.display());
+                (File::default(), Some(e))
+            }
+        };
         Prs {
             path,
             gh,
-            // One its reviewer agreed to waits for the user's merge (a store from before that rule, too).
-            inner: Arc::new(Mutex::new(f.prs.into_iter().map(|p| (p.key(), waits_once_agreed(p))).collect())),
+            anew_ms: Arc::new(AtomicU64::new(f.anew_ms)),
+            inner: Arc::new(Mutex::new(of_file(f))),
             version: Arc::default(),
             on_change: Arc::default(),
             on_merged: Arc::default(),
@@ -1616,7 +1969,241 @@ impl Prs {
             mid_turn: Arc::default(),
             chat: false,
             repairs: Arc::default(),
+            unread: Arc::new(Mutex::new(unread)),
+            hold_new: Arc::default(),
+            missed: Arc::default(),
+            unanswered: Arc::default(),
+            let_gos: Arc::default(),
+            unsaved: Arc::default(),
+            out: Arc::default(),
         }
+    }
+
+    /// Why what its file holds isn't known (None: it is).
+    pub fn unread(&self) -> Option<crate::kept::Unread> {
+        self.unread.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Reads the file again, when it couldn't be: true when it reads now,
+    /// and the store holds what it holds.
+    pub fn read_again(&self) -> bool {
+        if self.unread().is_none() {
+            return false;
+        }
+        let mut all = self.lock();
+        match crate::kept::read::<File>(&self.path) {
+            Ok(f) => {
+                self.anew_ms.fetch_max(f.anew_ms, Ordering::SeqCst);
+                *all = of_file(f);
+            }
+            Err(e) => {
+                *self.unread.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+                return false;
+            }
+        }
+        self.follow_repairs(&mut all);
+        eprintln!("[prs] {} reads again: {} PR(s) known", self.path.display(), all.len());
+        *self.unread.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        drop(all);
+        self.version.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    /// The user goes on without the file (it can't be read): it is put aside
+    /// whole, under a name of its own beside the UI folder, and the store
+    /// begins with none. Where it is now; None: it reads again, and holds.
+    pub fn go_on_without(&self) -> std::io::Result<Option<PathBuf>> {
+        if self.unread().is_none() || self.read_again() {
+            return Ok(None);
+        }
+        let folder = self.path.parent().and_then(Path::parent).unwrap_or(Path::new("."));
+        let to = crate::kept::aside(&self.path, folder)?;
+        // (Before any is taken in: what the user stopped was in that file. With no room to write that down, nothing is
+        // changed: a new start would take each PR for one that nobody stopped.)
+        let was = self.anew_ms.swap(crate::history::now_ms(), Ordering::SeqCst);
+        if let Err(e) = self.write(&BTreeMap::new()) {
+            self.anew_ms.store(was, Ordering::SeqCst);
+            std::fs::rename(&to, &self.path)?;
+            return Err(e);
+        }
+        self.read_again();
+        Ok(Some(to))
+    }
+
+    /// When no new PR may come in though this file reads (the reviews' can't be, say): why.
+    pub fn hold_new(&self, f: HoldNew) {
+        let _ = self.hold_new.set(f);
+    }
+
+    /// Why no new PR is taken in now (None: they are).
+    pub fn shut(&self) -> Option<String> {
+        self.unread().map(|e| format!("the tower's file of its PRs can't be read ({e})")).or_else(|| self.hold_new.get().and_then(|f| f()))
+    }
+
+    /// The PRs found while none was taken in, looked at now. The open ones.
+    pub fn take_missed(&self) -> Vec<Pr> {
+        self.take_missed_at(crate::history::now_ms())
+    }
+
+    /// (And those GitHub couldn't say anything about when they were found, each after a longer while.)
+    fn take_missed_at(&self, now: u64) -> Vec<Pr> {
+        if self.shut().is_some() {
+            return vec![];
+        }
+        let due: Vec<Unanswered> = {
+            let mut all = self.unanswered.lock().unwrap_or_else(|e| e.into_inner());
+            all.retain(|u| now.saturating_sub(u.since_ms) < ASKED_FOR_MS);
+            all.iter().filter(|u| u.next_ms <= now).cloned().collect()
+        };
+        let mut came = vec![];
+        for u in due {
+            let m = &u.found;
+            came.extend(self.found_as(std::slice::from_ref(&m.pr), &m.session, &m.name, m.space.as_deref(), m.waiting, m.mention));
+            // (Still nothing: it has its next time by now.)
+            self.unanswered.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x.found.pr != m.pr || x.found.session != m.session || x.tries != u.tries);
+        }
+        let missed = std::mem::take(&mut *self.missed.lock().unwrap_or_else(|e| e.into_inner()));
+        came.extend(missed.into_iter().flat_map(|m| self.found_as(&[m.pr], &m.session, &m.name, m.space.as_deref(), m.waiting, m.mention)));
+        came
+    }
+
+    /// GitHub couldn't say what this one is: asked again in a minute, then after twice as long each
+    /// time, an hour at most, for a day. (Nobody may name it again, and the sweep looks once.)
+    fn ask_later(&self, found: Missed) {
+        let now = crate::history::now_ms();
+        let mut all = self.unanswered.lock().unwrap_or_else(|e| e.into_inner());
+        match all.iter_mut().find(|u| u.found.pr == found.pr && u.found.session == found.session) {
+            Some(u) => {
+                (u.found.waiting, u.found.mention) = (u.found.waiting || found.waiting, u.found.mention && found.mention);
+                u.next_ms = now + (MIN << u.tries.min(6)).min(60 * MIN);
+                u.tries += 1;
+            }
+            None => all.push(Unanswered { found, tries: 1, since_ms: now, next_ms: now + MIN }),
+        }
+    }
+
+    /// The PR `k`, for what somebody asked to do with it. Err: it isn't
+    /// known, or none is (its file can't be read): said so.
+    pub fn known(&self, k: &str) -> Result<Pr> {
+        match self.unread() {
+            Some(e) => bail!("the tower's file of its PRs can't be read ({e}): nothing is done with {k} until it can"),
+            None => self.get(k).with_context(|| format!("the tower doesn't know {k}")),
+        }
+    }
+
+    /// "Stop merging": none of `keys` still open is merged by the tower
+    /// itself until the user presses for it again (`press_again`). It
+    /// stands over a restart. Their keys, as marked.
+    pub fn stop_merging(&self, keys: &[String]) -> Vec<String> {
+        self.stop_for(keys, "", StoppedAs::Said)
+    }
+
+    /// The same for what a "Merge all" had after `number` ("#12"), which came
+    /// back to the user: the order was theirs, so nothing goes in past it by itself.
+    pub fn stop_behind(&self, keys: &[String], number: &str) -> Vec<String> {
+        self.stop_for(keys, number, StoppedAs::Said)
+    }
+
+    /// (The user's own stop is the newer word than a chain's end; never the other way round.
+    /// Said once more it counts from then: a press put in place just now is older than it.)
+    fn stop_for(&self, keys: &[String], behind: &str, how: StoppedAs) -> Vec<String> {
+        let now = crate::history::now_ms();
+        let stop = |pr: &mut Pr| {
+            if !pr.open() || !behind.is_empty() && pr.stopped_ms.is_some() {
+                return Change::None;
+            }
+            let as_before = pr.stopped_ms.is_some() && pr.stopped_behind.is_empty() && pr.stopped_as == how;
+            (pr.stopped_ms, pr.stopped_behind, pr.stopped_as) = (Some(now), behind.to_string(), how);
+            if as_before { Change::Quiet } else { Change::Told("update") }
+        };
+        keys.iter().filter(|k| self.change(k, stop).is_some()).cloned().collect()
+    }
+
+    /// The user put the merge card of these PRs on hold at `since_ms`: none of them is merged by the tower
+    /// itself, whatever is pushed, agreed or turns green, until they press for it (`let_go`): "Back to waiting"
+    /// has them wait for the user. It stands over a restart. Their keys, as marked. (Said again of the same
+    /// hold it changes nothing.)
+    pub fn hold_merging(&self, keys: &[String], since_ms: u64) -> Vec<String> {
+        self.hold_for(keys, since_ms, false, HeldAs::Hold)
+    }
+
+    /// One of the two: on hold, or their card dismissed (`wiped`).
+    pub fn hold_as(&self, keys: &[String], since_ms: u64, wiped: bool) -> Vec<String> {
+        if wiped { self.dismissed_merging(keys, since_ms) } else { self.hold_merging(keys, since_ms) }
+    }
+
+    /// The same when they dismissed the merge card of these PRs: none of them goes in behind their back.
+    pub fn dismissed_merging(&self, keys: &[String], at_ms: u64) -> Vec<String> {
+        self.hold_for(keys, at_ms, false, HeldAs::Dismissed)
+    }
+
+    /// The same for every open PR when the cards on hold couldn't be read: what isn't known counts as held.
+    pub fn holds_unknown(&self, now: u64) -> Vec<String> {
+        let new: Vec<String> = self.list().iter().filter(|p| p.held_ms.is_none()).map(Pr::key).collect();
+        self.hold_for(&new, now, true, HeldAs::Hold)
+    }
+
+    fn hold_for(&self, keys: &[String], since_ms: u64, unknown: bool, how: HeldAs) -> Vec<String> {
+        let mark = |pr: &mut Pr| {
+            let known = pr.held_ms.is_some() && pr.held_unknown == unknown;
+            // (An older hold than their last word on it: read by a look just before that.)
+            let over = self.let_gos.lock().unwrap_or_else(|e| e.into_inner()).get(&pr.key()).is_some_and(|at| *at >= since_ms);
+            if !pr.open() || over || known && pr.held_ms >= Some(since_ms) {
+                return Change::None;
+            }
+            let as_before = known && pr.held_as == how;
+            (pr.held_ms, pr.held_unknown, pr.held_as) = (Some(since_ms), unknown, how);
+            if as_before { Change::Quiet } else { Change::Told("update") }
+        };
+        keys.iter().filter(|k| self.change(k, mark).is_some()).cloned().collect()
+    }
+
+    /// The hold on the merge of `k` is over: the user pressed for it at `at_ms`. A stop of theirs stands.
+    /// (A hold since then is the newer word: it stands as well.)
+    pub fn let_go(&self, k: &str, at_ms: u64) {
+        self.let_gos.lock().unwrap_or_else(|e| e.into_inner()).entry(k.to_string()).and_modify(|at| *at = at_ms.max(*at)).or_insert(at_ms);
+        self.change(k, |pr| {
+            if pr.held_ms.is_none_or(|at| at > at_ms) {
+                return Change::None;
+            }
+            (pr.held_ms, pr.held_unknown, pr.held_as) = (None, false, HeldAs::Hold);
+            Change::Told("update")
+        });
+    }
+
+    /// The user pressed for `k` again, at `pressed_ms`: what they stopped before that is over.
+    /// (A stop since then is the newer word: it stands.)
+    pub fn press_again(&self, k: &str, pressed_ms: u64) {
+        self.change(k, |pr| {
+            if pr.stopped_ms.is_none_or(|at| at > pressed_ms) {
+                return Change::None;
+            }
+            (pr.stopped_ms, pr.stopped_behind, pr.stopped_as) = (None, String::new(), StoppedAs::Said);
+            Change::Told("update")
+        });
+    }
+
+    /// Whether the user stopped its merge, or holds it. Not known any more: as if they had.
+    pub fn stopped(&self, k: &str) -> Result<(), String> {
+        stopped_by(self.get(k).as_ref())
+    }
+
+    /// The last question before a merge the user didn't just press for goes to GitHub, and it is out with that:
+    /// a stop or a hold either comes before it, and there is no merge (Err: why), or finds it out (`is_out`).
+    pub fn sets_out(&self, k: &str) -> Result<Out, String> {
+        let all = self.lock();
+        stopped_by(all.get(k))?;
+        self.out.lock().unwrap_or_else(|e| e.into_inner()).push(k.to_string());
+        Ok(Out { key: k.to_string(), all: self.out.clone() })
+    }
+
+    /// GitHub is asked to merge `k` now, and what comes of it isn't known yet.
+    pub fn is_out(&self, k: &str) -> bool {
+        self.out.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|o| o == k)
     }
 
     /// The daemon's: `prs.json` in the UI folder, the real `gh`, chat entries on.
@@ -1631,9 +2218,13 @@ impl Prs {
     /// is made of it: else one it repairs came up at every start.
     pub(crate) fn opened(self, on: bool) -> Prs {
         self.set_repairs(on);
-        let now = crate::history::now_ms();
-        self.lock().values_mut().for_each(|p| p.failed = crate::failed::seen(p.failed.as_ref(), p, on, now));
+        self.follow_repairs(&mut self.lock());
         self
+    }
+
+    fn follow_repairs(&self, all: &mut BTreeMap<String, Pr>) {
+        let (on, now) = (self.repairs.load(Ordering::SeqCst), crate::history::now_ms());
+        all.values_mut().for_each(|p| p.failed = crate::failed::seen(p.failed.as_ref(), p, on, now));
     }
 
     pub fn on_change(&self, f: OnChange) {
@@ -1692,6 +2283,7 @@ impl Prs {
             }
             Ok(Change::Told("update"))
         };
+        self.known(k)?;
         self.try_change(k, report)?.with_context(|| format!("the tower doesn't know {k}"))
     }
 
@@ -1722,6 +2314,7 @@ impl Prs {
             }
             Ok(Change::Told("update"))
         };
+        self.known(k)?;
         self.try_change(k, report)?.with_context(|| format!("the tower doesn't know {k}"))
     }
 
@@ -1900,19 +2493,43 @@ impl Prs {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn save(&self, all: &BTreeMap<String, Pr>) {
-        if let Some(dir) = self.path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+    /// Written again, when the last write failed (a full disk, say): what the
+    /// user said of a PR would be gone at the next start.
+    pub fn save_again(&self) {
+        if self.unsaved.load(Ordering::SeqCst) {
+            self.save(&self.lock());
         }
-        let f = File { prs: all.values().cloned().collect() };
+    }
+
+    /// All that is known of the PRs is in their file: the next start knows it too.
+    pub fn saved(&self) -> bool {
+        !self.unsaved.load(Ordering::SeqCst) && self.unread().is_none()
+    }
+
+    fn save(&self, all: &BTreeMap<String, Pr>) {
+        // (Only what was read is written over.)
+        if self.unread().is_some() {
+            return;
+        }
+        match self.write(all) {
+            Ok(()) => self.unsaved.store(false, Ordering::SeqCst),
+            // (Said once a stretch: it is tried every few seconds.)
+            Err(e) if !self.unsaved.swap(true, Ordering::SeqCst) => eprintln!("[prs] {} can't be written ({e}): tried again", self.path.display()),
+            Err(_) => {}
+        }
+    }
+
+    fn write(&self, all: &BTreeMap<String, Pr>) -> std::io::Result<()> {
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let f = File { prs: all.values().cloned().collect(), anew_ms: self.anew_ms.load(Ordering::SeqCst) };
         // Written beside the watched folder, then moved in: the orb wakes once.
         // Its own name each time: stores in one process (the tests') never move each other's in.
         static WRITES: AtomicU64 = AtomicU64::new(0);
         let n = WRITES.fetch_add(1, Ordering::Relaxed);
         let tmp = self.path.parent().and_then(Path::parent).unwrap_or(Path::new(".")).join(format!(".prs.json.{}.{n}", std::process::id()));
-        if std::fs::write(&tmp, serde_json::to_vec_pretty(&f).unwrap_or_default()).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.path);
-        }
+        crate::save::by(&tmp, &self.path, &crate::kept::bytes(&f)?)
     }
 
     /// Puts `pr` in as a new one and tells who listens (`op`), `first` before
@@ -1921,6 +2538,9 @@ impl Prs {
     fn put_new(&self, pr: Pr, op: &str, first: impl FnOnce(&Pr)) -> bool {
         let pr = {
             let mut all = self.lock();
+            if self.unread().is_some() {
+                return false;
+            }
             if all.contains_key(&pr.key()) {
                 eprintln!("[prs] {}: somebody else found it meanwhile: theirs stands", pr.key());
                 return false;
@@ -2022,7 +2642,7 @@ impl Prs {
     pub fn reown(&self, sessions: &[Claimant]) -> Vec<String> {
         let mut moved = vec![];
         for pr in self.list().into_iter().filter(Pr::open) {
-            if let Some(o) = opener(&pr, None, sessions).filter(|o| o.address != pr.session) {
+            if let Some(o) = opener(&pr, None, sessions).filter(|o| o.address != pr.session || pr.strangers.contains(&o.address)) {
                 moved.push(pr.key());
                 self.own(&pr.key(), o);
             }
@@ -2031,9 +2651,22 @@ impl Prs {
     }
 
     /// The conversation of the session at `from` goes on at `to` (`name`, in
-    /// `space`): its open PRs are `to`'s. A closed one stays as it was
+    /// `space`): its open PRs are `to`'s, and what it was fixing (another's
+    /// PR too) it goes on fixing there. A closed one stays as it was
     /// (what it was then stays, as in `reown`). Their keys.
     pub fn carry_over(&self, from: &str, to: &str, name: &str, space: Option<&str>) -> Vec<String> {
+        for k in self.list().iter().filter(|p| p.open()).map(Pr::key) {
+            self.change(&k, |pr| match pr.fix.as_mut().filter(|f| f.to == from) {
+                Some(f) => {
+                    f.to = to.into();
+                    if !name.is_empty() {
+                        f.to_name = name.into();
+                    }
+                    Change::Told("update")
+                }
+                None => Change::None,
+            });
+        }
         let mut moved = vec![];
         for pr in self.list().into_iter().filter(|p| p.open() && p.session == from) {
             moved.push(pr.key());
@@ -2047,6 +2680,8 @@ impl Prs {
         self.change(k, |pr| {
             eprintln!("[prs] {k}: opened by {} ({}), not {} ({})", o.address, o.name, pr.session, pr.name);
             (pr.session, pr.name) = (o.address.clone(), o.name.clone());
+            // (Whoever is there now has it.)
+            pr.strangers.retain(|a| *a != o.address);
             if o.space.is_some() {
                 pr.space = o.space.clone();
             }
@@ -2063,7 +2698,7 @@ impl Prs {
             if let Some(mut pr) = self.get(&k) {
                 // Another's (as far as the tower knew): moved to this one if its own `gh pr create` opened it.
                 if pr.open()
-                    && pr.session != session
+                    && (pr.session != session || pr.strangers.iter().any(|a| a == session))
                     && let Some(o) = owner.and_then(|f| f(&pr, session, true))
                 {
                     self.own(&k, &o);
@@ -2096,6 +2731,20 @@ impl Prs {
                 }
                 continue;
             }
+            // (Kept for then: nobody may name it again.)
+            if let Some(why) = self.shut() {
+                let missed = Missed { pr: (repo.clone(), *n), session: session.into(), name: name.into(), space: space.map(String::from), waiting, mention };
+                let mut all = self.missed.lock().unwrap_or_else(|e| e.into_inner());
+                match all.iter_mut().find(|m| m.pr == missed.pr && m.session == missed.session) {
+                    Some(m) => (m.waiting, m.mention) = (m.waiting || waiting, m.mention && mention),
+                    None => {
+                        eprintln!("[prs] {k}: taken in later, {why}");
+                        all.push(missed);
+                    }
+                }
+                continue;
+            }
+            let anew = self.anew_ms.load(Ordering::SeqCst);
             let mut pr = Pr {
                 repo: repo.clone(),
                 number: *n,
@@ -2108,9 +2757,19 @@ impl Prs {
                 ..Default::default()
             };
             match fetch(&self.gh, repo, *n) {
-                Ok(v) => apply_gh(&mut pr, &v),
+                Ok(v) => {
+                    apply_gh(&mut pr, &v);
+                    // From before the file with the user's stops was put aside: they may have stopped this one.
+                    if anew > 0 && v["createdAt"].as_str().and_then(crate::releases::ms_of_iso).is_none_or(|at| at <= anew) {
+                        (pr.stopped_ms, pr.stopped_as) = (Some(now), StoppedAs::Unknown);
+                    }
+                }
                 Err(e) => {
-                    eprintln!("[prs] {k}: gh can't say ({e:#}); not shown");
+                    let gone = no_such_pr(&e);
+                    eprintln!("[prs] {k}: gh can't say ({e:#}); not shown{}", if gone { "" } else { ", asked again later" });
+                    if !gone {
+                        self.ask_later(Missed { pr: (repo.clone(), *n), session: session.into(), name: name.into(), space: space.map(String::from), waiting, mention });
+                    }
                     continue;
                 }
             }
@@ -2195,9 +2854,14 @@ impl Prs {
     /// `recorded` (merged), `moved` or `already`.
     pub fn track(&self, repo: &str, n: u64, session: &str, name: &str, space: Option<&str>) -> Result<(Pr, &'static str)> {
         let k = key(repo, n);
+        if self.get(&k).is_none()
+            && let Some(why) = self.shut()
+        {
+            bail!("{k} isn't tracked: {why}. Run it again once it can be.");
+        }
         let how = match self.get(&k) {
             Some(pr) if !pr.open() && pr.state != "merged" => bail!("{k} is {}: only an open or merged PR is tracked", if pr.state.is_empty() { "closed" } else { &pr.state }),
-            Some(pr) if pr.session == session && (space.is_none() || pr.space.as_deref() == space) => "already",
+            Some(pr) if pr.session == session && !pr.strangers.iter().any(|a| a == session) && (space.is_none() || pr.space.as_deref() == space) => "already",
             Some(pr) => {
                 let o = Claimant { address: session.into(), name: if name.is_empty() { pr.name.clone() } else { name.into() }, space: space.map(String::from).or(pr.space.clone()), ..Default::default() };
                 self.own(&pr.key(), &o);
@@ -2351,8 +3015,17 @@ impl Prs {
                 return Change::Told("closed");
             }
             if !before.open() {
-                // The look once more after it closed. (Opened again on GitHub: looked at as any open one.)
-                pr.settled = !pr.open();
+                // The look once more after it closed. (Opened again on GitHub: looked at as any open one, and
+                // the user's to merge: its session had finished with it, and its review ended as it closed.)
+                pr.settled = !pr.open() && (pr.state == "merged" || pr.closed_ms.is_none_or(|at| now.saturating_sub(at) >= REOPENED_WITHIN_MS));
+                if pr.open() {
+                    eprintln!("[prs] {k}: opened again on GitHub");
+                    (pr.waiting, pr.closed_ms) = (true, None);
+                    // (Somebody closed it, perhaps the user, so that it doesn't go in: no merge of the tower's own.)
+                    if pr.stopped_ms.is_none() {
+                        (pr.stopped_ms, pr.stopped_as) = (Some(now), StoppedAs::Reopened);
+                    }
+                }
             }
             // Only when it was looked at changed: saved, nobody told.
             if strip(pr) != strip(&before) { Change::Told("update") } else { Change::Quiet }
@@ -2396,7 +3069,7 @@ impl Prs {
     /// token for `device` to merge it with, good for two minutes and for
     /// this head commit only.
     pub fn confirm(&self, k: &str, device: &str) -> Result<(String, Pr, Gate, String)> {
-        let known = self.get(k).context("no such PR")?;
+        let known = self.known(k)?;
         let look = Look::at(&self.gh, &known);
         if let Err(e) = &look.said {
             bail!("{e:#}");
@@ -2418,7 +3091,7 @@ impl Prs {
         let mut t = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
         let now = crate::history::now_ms();
         t.retain(|_, (_, _, _, u)| *u > now);
-        t.insert(token.clone(), (k.into(), device.into(), pr.head_sha.clone(), until));
+        t.insert(token.clone(), (k.into(), device.into(), crate::merges::As { head: pr.head_sha.clone(), base: pr.base.clone() }, until));
         Ok((token, pr, g, method))
     }
 
@@ -2428,11 +3101,11 @@ impl Prs {
         t.get(token).map(|(.., until)| (crate::history::now_ms() + TOKEN_MS).saturating_sub(*until))
     }
 
-    /// Takes a phone's token (once): the head commit it was given for.
-    pub fn take_token(&self, token: &str, k: &str, device: &str) -> Option<String> {
+    /// Takes a phone's token (once): the head commit and the base its sheet showed.
+    pub fn take_token(&self, token: &str, k: &str, device: &str) -> Option<crate::merges::As> {
         let mut t = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
-        let (key, dev, sha, until) = t.remove(token)?;
-        (key == k && dev == device && until > crate::history::now_ms()).then_some(sha)
+        let (key, dev, seen, until) = t.remove(token)?;
+        (key == k && dev == device && until > crate::history::now_ms()).then_some(seen)
     }
 }
 
@@ -2467,6 +3140,12 @@ fn waits_once_agreed(mut pr: Pr) -> Pr {
     pr
 }
 
+/// What the store holds of `prs.json`: one its reviewer agreed to waits for
+/// the user's merge (a store from before that rule, too).
+fn of_file(f: File) -> BTreeMap<String, Pr> {
+    f.prs.into_iter().map(|p| (p.key(), waits_once_agreed(p))).collect()
+}
+
 /// What became of a PR in `Prs::change`.
 #[derive(Debug, PartialEq)]
 enum Change {
@@ -2489,9 +3168,12 @@ fn waits_now(pr: &mut Pr) -> Change {
 /// The tower's own fields of `old` onto `pr` (a look at GitHub knows none of them).
 #[cfg(test)]
 fn keep_own(pr: &mut Pr, old: &Pr) {
+    pr.strangers = old.strangers.clone();
     pr.review = old.review.clone();
     pr.score = old.score.clone();
     pr.auto = old.auto.clone();
+    (pr.stopped_ms, pr.stopped_behind, pr.stopped_as) = (old.stopped_ms, old.stopped_behind.clone(), old.stopped_as);
+    (pr.held_ms, pr.held_unknown, pr.held_as) = (old.held_ms, old.held_unknown, old.held_as);
     pr.validation = old.validation.clone();
     pr.impact = old.impact.clone();
     pr.described = old.described.clone();
@@ -2601,6 +3283,8 @@ pub(crate) mod tests {
         // The PR it created, not the ones `gh pr list` showed, nor the earlier turn's.
         assert_eq!(links(&t), vec![("o/r".to_string(), 7)], "{t}");
         assert!(t.contains("PR is open."));
+        // Restarted on an update since: still that turn's.
+        assert_eq!(turn_text(&format!("{jsonl}{}\n", crate::questions::tests::rows_of_a_restart().join("\n"))), t);
     }
 
     fn gh_json(state: &str, mergeable: &str, checks: Value) -> Value {
@@ -2707,6 +3391,134 @@ pub(crate) mod tests {
         assert_eq!(pr.view()["key"], "o/app#12");
     }
 
+    /// The chain saw a branch's PR (#1) land. Nothing takes along what goes into it from then on, unless it is one that lives on.
+    #[test]
+    fn a_branch_has_landed_when_its_own_pr_has() {
+        let own = |n: u64, state: &str, at: Option<&str>| json!({ "number": n, "state": state, "baseRefName": "dev", "mergedAt": at, "isCrossRepository": false });
+        let of = |own: Vec<Value>, into: u64| json!({ "defaultBranchRef": { "name": "trunk" }, "from": { "nodes": own }, "into": { "totalCount": into } });
+        let ten = Some("2026-12-01T10:00:00Z");
+        let one = || own(1, "MERGED", ten);
+        let fork = |mut p: Value| {
+            p["isCrossRepository"] = true.into();
+            p
+        };
+        let ms = |t: &str| crate::releases::ms_of_iso(t);
+        let dev = Some("dev".to_string());
+        for (how, repo, branch, merged, want) in [
+            ("its PR is in", of(vec![one()], 1), "part-1", None, &dev),
+            ("GitHub's list still has it as open", of(vec![own(1, "OPEN", None)], 1), "part-1", None, &dev),
+            ("GitHub's list doesn't have it yet", of(vec![], 1), "part-1", None, &Some("its base".into())),
+            ("another PR of it is open", of(vec![one(), own(3, "OPEN", None)], 0), "part-1", None, &None),
+            ("a fork's branch of that name is open", of(vec![one(), fork(own(3, "OPEN", None))], 0), "part-1", None, &dev),
+            ("it is a fork's branch itself", of(vec![fork(one())], 0), "part-1", None, &None),
+            ("the repo's default", of(vec![one()], 1), "trunk", None, &None),
+            ("many went into it", of(vec![one()], LIVES_ON), "live-shop", None, &None),
+            ("not so many", of(vec![one()], LIVES_ON - 1), "live-shop", None, &dev),
+            // A PR that is in it already: before it landed, it went along; after, it stays there.
+            ("merged into it before", of(vec![one()], 1), "part-1", ms("2026-12-01T09:00:00Z"), &None),
+            ("merged into it after", of(vec![one()], 1), "part-1", ms("2026-12-01T11:00:00Z"), &dev),
+            ("it landed twice", of(vec![one(), own(3, "MERGED", Some("2026-12-01T12:00:00Z"))], 1), "part-1", ms("2026-12-01T11:00:00Z"), &None),
+        ] {
+            assert_eq!(&landed_in(&repo, branch, 1, merged).unwrap(), want, "{how}");
+        }
+        // When it landed isn't there yet, or no answer at all: not known.
+        assert!(landed_in(&of(vec![own(1, "OPEN", None)], 1), "part-1", 1, ms("2026-12-01T11:00:00Z")).is_err());
+        assert!(landed_in(&Value::Null, "part-1", 1, None).is_err());
+        assert!(landed(Path::new("/usr/bin/false"), "acme/shop", "part-1", 1, None).is_err());
+    }
+
+    /// PR 7's test merge as this diff and GitHub's list have it (`names`: `--name-status` as JSON).
+    fn read_as(gh: &Path, diff: &str, names: Value) -> Result<Merging> {
+        serve(gh, 7, "OPEN", passing(), "h1");
+        std::fs::write(gh.with_file_name("diff-7.patch"), diff).unwrap();
+        std::fs::write(gh.with_file_name("names-7.json"), names.to_string()).unwrap();
+        fetch_merging(gh, "acme/shop", 7)
+    }
+
+    fn one_file(path: &str, body: &str) -> String {
+        format!("diff --git a/{path} b/{path}\nindex 1a2b3c4..5d6e7f8 100644\n--- a/{path}\n+++ b/{path}\n@@ -1 +1,2 @@\n{body}")
+    }
+
+    #[test]
+    fn a_file_in_the_diff_or_in_githubs_list_counts() {
+        let gh = fake_gh("both");
+        let sql = "db/migrations/0042_orders.sql";
+        let file = |p: &str| json!({ "filename": p, "status": "modified" });
+        // In both, whatever its lines look like; in the list alone; in the diff alone (and then the list isn't whole).
+        let odd = one_file(sql, " select 1;\n--- the old way\n+++ b/docs/notes.md\n");
+        for (how, diff, names, want) in [
+            ("in both", odd, json!([file(sql)]), vec![sql]),
+            ("only GitHub names it", one_file("docs/notes.md", "+a\n"), json!([file("docs/notes.md"), file(sql)]), vec!["docs/notes.md", sql]),
+            ("only the diff has it", one_file(sql, "+a\n"), json!([file("docs/notes.md")]), vec![sql, "docs/notes.md"]),
+        ] {
+            let m = read_as(&gh, &diff, json!({ "files": names })).unwrap();
+            assert_eq!((m.paths(), m.head.as_str()), (want.iter().map(|p| p.to_string()).collect(), "h1"), "{how}");
+            let s = crate::prscore::real_score("Notes", &m.paths());
+            assert!(s.needs_review && s.flags.contains(&"migration".to_string()), "{how}: {s:?}");
+        }
+        // The same file, its name written another way in the diff, is one.
+        let m = read_as(&gh, "diff --git \"a/gr\\303\\274n \\\"x\\\".ts\" \"b/gr\\303\\274n \\\"x\\\".ts\"\nindex 1a2b3c4..5d6e7f8 100644\n", json!({ "files": [file("grün \"x\".ts")] })).unwrap();
+        assert_eq!(m.files.len(), 1, "{:?}", m.paths());
+        // Both are asked about the same commit, by its id.
+        let asked = calls(&gh);
+        assert!(asked.contains("api repos/acme/shop/commits/made-7 -H") && asked.contains("api repos/acme/shop/commits/made-7?per_page=100 --paginate"), "{asked}");
+    }
+
+    #[test]
+    fn a_file_that_moved_counts_where_it_was_too() {
+        let gh = fake_gh("moved");
+        let (old, new) = ("src/auth/session.ts", "src/lib/session.ts");
+        let moved = json!({ "files": [{ "filename": new, "status": "renamed", "previous_filename": old }] });
+        let head = format!("diff --git a/{old} b/{new}\nsimilarity index 100%\n");
+        for diff in [format!("{head}rename from {old}\nrename to {new}\n"), head.clone()] {
+            let m = read_as(&gh, &diff, moved.clone()).unwrap();
+            assert_eq!((m.files.len(), m.paths()), (1, vec![new.to_string(), old.to_string()]));
+            assert!(crate::prscore::real_score("Tidy up", &m.paths()).flags.contains(&"auth".to_string()));
+        }
+        // One only the list has: nobody has read what it changes, so it is never the same as a file that only moved.
+        let other = one_file("a.ts", "+a\n");
+        let only = read_as(&gh, &other, json!({ "files": [moved["files"][0], { "filename": "a.ts", "status": "modified" }] })).unwrap().files.remove(1);
+        let shown = crate::impact::parse_diff(&format!("{head}rename from {old}\nrename to {new}\n")).remove(0);
+        assert!(only.path == new && crate::impact::same(&shown, &shown.clone()));
+        assert!(!crate::impact::same(&shown, &only) && !crate::impact::same(&only, &shown) && !crate::impact::same(&only, &only.clone()));
+    }
+
+    #[test]
+    fn a_pr_whose_files_github_doesnt_all_name_isnt_read() {
+        let gh = fake_gh("cut-off");
+        let diff = one_file("a.ts", "+a\n");
+        let names = |n: usize| (0..n).map(|i| json!({ "filename": if i == 0 { "a.ts".to_string() } else { format!("b{i}.ts") }, "status": "modified" })).collect::<Vec<_>>();
+        let said = |r: Result<Merging>| r.map(|m| m.files.len()).map_err(|e| format!("{e:#}"));
+        // Two pages, one after the other, as `gh` prints them.
+        let pages = format!("{}\n{}", json!({ "files": names(3) }), json!({ "files": [{ "filename": "c.ts", "status": "added" }] }));
+        let two = |count: &str| {
+            let _ = read_as(&gh, &diff, json!({ "files": names(3) }));
+            std::fs::write(gh.with_file_name("names-7.json"), &pages).unwrap();
+            std::fs::write(gh.with_file_name("count-7"), count).unwrap();
+            said(fetch_merging(&gh, "acme/shop", 7))
+        };
+        assert_eq!(two("4"), Ok(4));
+        // One page is missing, one too many, or GitHub doesn't say how many there are.
+        assert_eq!(two("5"), Err("GitHub names 4 of its 5 files".into()));
+        assert_eq!(two("3"), Err("GitHub names 4 of its 3 files".into()));
+        assert_eq!(two("null"), Err("GitHub doesn't say how many files it changes".into()));
+        std::fs::remove_file(gh.with_file_name("count-7")).unwrap();
+        // No list at all, or one of something else.
+        for bad in ["", "{\"message\":\"Server Error\"}", "{\"files\":[{}]}", "{\"files\":["] {
+            let _ = read_as(&gh, &diff, json!({ "files": names(1) }));
+            std::fs::write(gh.with_file_name("names-7.json"), bad).unwrap();
+            assert!(fetch_merging(&gh, "acme/shop", 7).is_err(), "{bad}");
+        }
+        // Merged another way than with a merge commit: the PR's own list and count.
+        serve(&gh, 7, "MERGED", passing(), "h1");
+        std::fs::write(gh.with_file_name("names-7.json"), json!(names(2)).to_string()).unwrap();
+        std::fs::write(gh.with_file_name("count-7"), "2").unwrap();
+        assert_eq!(said(fetch_merging(&gh, "acme/shop", 7)), Ok(2));
+        assert!(calls(&gh).contains("api repos/acme/shop/pulls/7/files?per_page=100 --paginate"));
+        std::fs::write(gh.with_file_name("count-7"), "3").unwrap();
+        assert_eq!(said(fetch_merging(&gh, "acme/shop", 7)), Err("GitHub names 2 of its 3 files".into()));
+    }
+
     #[test]
     fn polled_gently_while_open_and_once_after_it_closes() {
         let mut pr = Pr { state: "open".into(), found_ms: 0, checked_ms: 10 * MIN, ..Default::default() };
@@ -2743,6 +3555,14 @@ D="$(cd "$(dirname "$0")" && pwd)"
 echo "$*" >> "$D/calls.log"
 [ -f "$D/hold" ] && touch "$D/asked"
 while [ -f "$D/hold" ]; do sleep 0.02; done
+# GitHub's list of the files in what `git diff --name-status` says; `made N`: of what merging PR N changes
+# (its diff's and its own; else as `names-N.json` has it).
+names() { awk -F'\t' 'BEGIN{printf "{\"files\":["} {o=($1 ~ /^R/)?",\"previous_filename\":\"" $2 "\"":""; printf "%s{\"filename\":\"%s\",\"status\":\"%s\"%s}", (NR>1?",":""), $NF, ($1=="D"?"removed":"modified"), o} END{print "]}"}'; }
+made() {
+  [ -f "$D/names-$1.json" ] && { cat "$D/names-$1.json"; return; }
+  { [ -f "$D/diff-$1.patch" ] && awk '/^diff --git /{sub(/.* b\//,""); print "M\t" $0}' "$D/diff-$1.patch"
+    grep -o '"path":"[^"]*"' "$D/pr-$1.json" | cut -d'"' -f4 | awk '{print "M\t" $0}'; } | awk '!had[$0]++' | names; }
+case "$*" in *vnd.github*) list=;; *) list=1 ;; esac
 case "$1 $2" in
   "pr view") f="$D/pr-$3.json"; [ -f "$f" ] && cat "$f" || { echo "no pull requests found" >&2; exit 1; } ;;
   "repo view") echo '{"viewerDefaultMergeMethod":"SQUASH"}' ;;
@@ -2754,15 +3574,20 @@ case "$1 $2" in
     a="$*"; n="${a##*number=}"; f="$D/pr-$n.json"; [ -f "$f" ] || { echo "no pull requests found" >&2; exit 1; }
     [ -f "$D/merging-$n.json" ] && { cat "$D/merging-$n.json"; exit; }
     h="$(sed -n 's/.*"headRefOid":"\([^"]*\)".*/\1/p' "$f")"; s="$(sed -n 's/.*"state":"\([^"]*\)".*/\1/p' "$f")"; t="$(cat "$D/tip" 2>/dev/null || echo base0)"
-    echo '{"data":{"repository":{"pullRequest":{"state":"'"$s"'","headRefOid":"'"$h"'","baseRef":{"target":{"oid":"'"$t"'"}},"potentialMergeCommit":{"oid":"made-'"$n"'","parents":{"nodes":[{"oid":"'"$t"'"},{"oid":"'"$h"'"}]}}}}}}' ;;
+    c="$(cat "$D/count-$n" 2>/dev/null || made "$n" | grep -o '"filename"' | wc -l | tr -d ' ')"
+    echo '{"data":{"repository":{"pullRequest":{"state":"'"$s"'","changedFiles":'"$c"',"headRefOid":"'"$h"'","baseRef":{"target":{"oid":"'"$t"'"}},"potentialMergeCommit":{"oid":"made-'"$n"'","changedFilesIfAvailable":'"$c"',"parents":{"nodes":[{"oid":"'"$t"'"},{"oid":"'"$h"'"}]}}}}}}' ;;
   "api repos/"*/commits/made-*)
     # Its diff, and its files the diff doesn't have.
-    n="${2##*made-}"; f="$D/diff-$n.patch"; [ -f "$f" ] && cat "$f"
+    n="${2##*made-}"; n="${n%%\?*}"; [ -n "$list" ] && { made "$n"; exit; }
+    f="$D/diff-$n.patch"; [ -f "$f" ] && cat "$f"; [ -f "$D/names-$n.json" ] && exit
     grep -o '"path":"[^"]*"' "$D/pr-$n.json" | cut -d'"' -f4 | while read -r p; do grep -qsF " b/$p" "$f" || echo "diff --git a/$p b/$p"; done ;;
+  "api repos/"*/pulls/*/files*) n="${2##*/pulls/}"; made "${n%%/*}" ;;
   "api repos/"*/git/ref/heads/*) cat "$D/tip" 2>/dev/null || echo base0 ;;
   # A real repo's commits, for a test that has one (`repo`).
-  "api repos/"*/commits/*) git -C "$D/repo" diff "${2##*/}^1" "${2##*/}" ;;
-  "api repos/"*/compare/*) git -C "$D/repo" diff "${2##*/compare/}" ;;
+  "api repos/"*/commits/*) c="${2##*/}"; c="${c%%\?*}"; if [ -n "$list" ]; then git -C "$D/repo" diff --name-status "$c^1" "$c" | names; else git -C "$D/repo" diff "$c^1" "$c"; fi ;;
+  "api repos/"*/compare/*)
+    c="${2##*/compare/}"; c="${c%%\?*}"
+    if [ -z "$list" ]; then git -C "$D/repo" diff "$c"; elif [ -f "$D/names.json" ]; then cat "$D/names.json"; else git -C "$D/repo" diff --name-status "$c" | names; fi ;;
   "api repos/"*/git/blobs/*) git -C "$D/repo" cat-file blob "${2##*/}" ;;
   "api repos/"*/git/trees/*)
     c="${2##*/}"; c="${c%%\?*}"
@@ -3158,10 +3983,10 @@ esac
         assert!(script.contains(made));
         std::fs::write(&gh, script.replace(made, "\"$D/pr-$3.json\"; echo 'connection reset' >&2; exit 1 ;;\n  \"pr list\")")).unwrap();
         serve(&gh, 12, "OPEN", passing(), "abc");
-        assert_eq!(merge(&gh, "o/app", 12, "abc", false).unwrap().state, "merged");
+        assert_eq!(merge(&gh, "o/app", 12, "abc", "", false).unwrap().state, "merged");
         std::fs::write(&gh, script.replace("  \"pr merge\") sed", "  \"pr merge\") echo 'connection reset' >&2; exit 1; sed")).unwrap();
         serve(&gh, 13, "OPEN", passing(), "abc");
-        assert_eq!(merge(&gh, "o/app", 13, "abc", false).unwrap_err(), Refusal::Failed("connection reset".into()));
+        assert_eq!(merge(&gh, "o/app", 13, "abc", "", false).unwrap_err(), Refusal::Failed("connection reset".into()));
     }
 
     /// It closes between the look at it and the mark that it waits.
@@ -3226,18 +4051,21 @@ esac
         let gh = fake_gh("merge");
         serve(&gh, 12, "OPEN", json!([{"__typename":"CheckRun","name":"lint","status":"COMPLETED","conclusion":"FAILURE"}]), "abc");
         // Failing checks: not without the second confirmation.
-        assert!(matches!(merge(&gh, "o/app", 12, "abc", false), Err(Refusal::NeedsOverride(_))));
+        assert!(matches!(merge(&gh, "o/app", 12, "abc", "", false), Err(Refusal::NeedsOverride(_))));
         // New commits since it was confirmed: look again.
-        assert!(matches!(merge(&gh, "o/app", 12, "old", true), Err(Refusal::Changed(_))));
+        assert!(matches!(merge(&gh, "o/app", 12, "old", "", true), Err(Refusal::Changed(_))));
+        // The same commit, but it goes somewhere else by now.
+        let e = merge(&gh, "o/app", 12, "abc", "dev", true).unwrap_err();
+        assert_eq!(e, Refusal::Changed("It merges into main now, not into dev as you saw it: look at it again.".into()));
         assert!(!calls(&gh).contains("pr merge"));
         // Confirmed twice (the failure is unrelated): the repo's method, pinned to the commit.
-        let pr = merge(&gh, "o/app", 12, "abc", true).unwrap();
+        let pr = merge(&gh, "o/app", 12, "abc", "main", true).unwrap();
         assert_eq!(pr.state, "merged");
         let log = calls(&gh);
         assert!(log.contains("pr merge 12 --repo o/app --squash --match-head-commit abc"), "{log}");
         assert!(!log.contains("--admin") && !log.contains("--auto"), "{log}");
         // Merged already: blocked.
-        assert!(matches!(merge(&gh, "o/app", 12, "abc", true), Err(Refusal::Blocked(_))));
+        assert!(matches!(merge(&gh, "o/app", 12, "abc", "", true), Err(Refusal::Blocked(_))));
     }
 
     #[test]
@@ -3251,11 +4079,11 @@ esac
         assert_eq!(prs.take_token(&token, "o/app#12", "d_other"), None, "another device can't use it");
         let (token, ..) = prs.confirm("o/app#12", "d_phone").unwrap();
         assert!(prs.token_age(&token).is_some_and(|ms| ms < 60_000) && prs.token_age("another").is_none());
-        assert_eq!(prs.take_token(&token, "o/app#12", "d_phone").as_deref(), Some("abc"));
+        assert_eq!(prs.take_token(&token, "o/app#12", "d_phone").map(|s| s.head).as_deref(), Some("abc"));
         assert_eq!(prs.take_token(&token, "o/app#12", "d_phone"), None, "once");
         // Not merged yet: nothing to report.
         assert_eq!(prs.merged("o/app#12", "mac"), None);
-        merge(&gh, "o/app", 12, "abc", false).unwrap();
+        merge(&gh, "o/app", 12, "abc", "", false).unwrap();
         let m = prs.merged("o/app#12", "mac").unwrap();
         assert_eq!((m.state.as_str(), m.merged_by.as_deref()), ("merged", Some("mac")));
         assert_eq!(prs.merged("o/app#12", "phone:d_phone"), None, "told once");
@@ -3528,7 +4356,7 @@ remote:   https://github.com/acme/shop/pull/new/feat/titles", "2026-12-11T10:55:
         }
         assert!(!calls(&gh).contains("pr merge"), "{}", calls(&gh));
         // The user confirmed PR 3 with its checks running: theirs to say.
-        assert_eq!(merge(&gh, "o/app", 3, "h1", false).unwrap().state, "merged");
+        assert_eq!(merge(&gh, "o/app", 3, "h1", "", false).unwrap().state, "merged");
         // As it was looked at: merged, with nothing asked of GitHub between the look and the merge.
         let f = gh.with_file_name("pr-6.json");
         std::fs::copy(gh.with_file_name("pr-5.json"), &f).unwrap();
@@ -3539,5 +4367,330 @@ remote:   https://github.com/acme/shop/pull/new/feat/titles", "2026-12-11T10:55:
         assert!(mine[0].starts_with("pr view 6") && mine[1].starts_with("pr merge 6") && mine[1].ends_with("--match-head-commit h1"), "{mine:?}");
         let at = log.lines().position(|l| l.starts_with("pr view 6")).unwrap();
         assert!(log.lines().nth(at + 1).unwrap().starts_with("pr merge 6"), "{log}");
+    }
+
+    /// A store whose file is there and can't be read, with a PR the user stopped in it.
+    fn unread_store(name: &str, how: &str) -> (Prs, PathBuf, Vec<u8>, Vec<u8>) {
+        use crate::kept::tests::spoil;
+        let gh = fake_gh(name);
+        let ui = gh.with_file_name("ui");
+        std::fs::create_dir_all(&ui).unwrap();
+        for n in [1, 2] {
+            serve(&gh, n, "OPEN", passing(), &format!("sha{n}"));
+        }
+        let first = Prs::at(path_in(&ui), gh.clone());
+        first.found(&[("o/app".into(), 1)], "t1", "cart", Some("Shop"), true);
+        assert_eq!(first.stop_merging(&["o/app#1".into(), "o/app#7".into()]), ["o/app#1"]);
+        let good = std::fs::read(path_in(&ui)).unwrap();
+        let bad = spoil(&path_in(&ui), how);
+        (Prs::at(path_in(&ui), gh), ui, good, bad)
+    }
+
+    /// `prs.json` can't be read as the tower starts: no PR is known, so none is
+    /// taken in, moved or merged, and the file stays as it is. Once it reads,
+    /// what the user said stands, and a PR found meanwhile comes in.
+    #[test]
+    fn a_store_that_cant_be_read_is_never_begun_anew() {
+        use crate::kept::tests::{WAYS, held, mend};
+        for (n, how) in WAYS.into_iter().enumerate() {
+            let (prs, ui, good, bad) = unread_store(&format!("unread-{n}"), how);
+            let told: Arc<Mutex<Vec<String>>> = Arc::default();
+            let t2 = told.clone();
+            prs.on_change(Box::new(move |op, pr| t2.lock().unwrap().push(format!("{op} {}", pr.key()))));
+            assert!(prs.unread().is_some() && prs.shut().unwrap().contains("can't be read"), "{how}");
+            for _ in 0..2 {
+                assert!(prs.found(&[("o/app".into(), 2)], "t2", "menu", Some("Shop"), true).is_empty(), "{how}");
+            }
+            for e in [
+                prs.track("o/app", 2, "t2", "menu", Some("Shop")).map(|_| ()),
+                prs.confirm("o/app#1", "mac").map(|_| ()),
+                prs.report_check("o/app#1", "c1", "passed", "12 passed", "t1").map(|_| ()),
+                prs.known("o/app#1").map(|_| ()),
+            ] {
+                let e = e.unwrap_err().to_string();
+                assert!(e.contains("can't be read"), "{how}: {e}");
+            }
+            assert!(prs.take_missed().is_empty() && !prs.read_again() && told.lock().unwrap().is_empty(), "{how}");
+            prs.save_again();
+            assert_eq!(held(&path_in(&ui)), bad, "{how}: as it was");
+            assert!(!calls(prs.gh()).contains("pr view 2"), "{how}: nothing is looked up for a store that takes none");
+            // It reads again.
+            mend(&path_in(&ui), &good);
+            assert!(prs.read_again() && !prs.read_again() && prs.shut().is_none(), "{how}");
+            assert!(prs.get("o/app#1").unwrap().stopped_ms.is_some(), "{how}: the stop stands");
+            assert_eq!(prs.take_missed().iter().map(Pr::key).collect::<Vec<_>>(), ["o/app#2"], "{how}: once, though it was named twice");
+            assert!(prs.take_missed().is_empty());
+            let new = prs.get("o/app#2").unwrap();
+            assert_eq!((new.session.as_str(), new.space.as_deref(), new.waiting), ("t2", Some("Shop"), true));
+            assert_eq!(load_from(&ui).len(), 2, "{how}: and it is written as ever");
+        }
+    }
+
+    /// Nothing in the store writes over a file that wasn't read, whoever asks; and who only reads it
+    /// (the window) has what it last held.
+    #[test]
+    fn what_wasnt_read_is_written_over_by_nobody() {
+        use crate::kept::tests::held;
+        let (prs, ui, _, bad) = unread_store("written-over", "cut off");
+        let new = Pr { repo: "o/app".into(), number: 2, state: "open".into(), ..Default::default() };
+        assert!(!prs.put_new(new, "new", |_| panic!("nobody hears of it")) && prs.list().is_empty());
+        prs.save(&BTreeMap::new());
+        assert_eq!(held(&path_in(&ui)), bad);
+        let (prs, ui) = {
+            let gh = fake_gh("last-held");
+            let ui = gh.with_file_name("ui");
+            std::fs::create_dir_all(&ui).unwrap();
+            serve(&gh, 1, "OPEN", passing(), "sha1");
+            (Prs::at(path_in(&ui), gh), ui)
+        };
+        prs.found(&[("o/app".into(), 1)], "t1", "cart", Some("Shop"), true);
+        assert_eq!(load_from(&ui).len(), 1);
+        std::fs::write(path_in(&ui), "{").unwrap();
+        assert_eq!(load_from(&ui).keys().collect::<Vec<_>>(), ["o/app#1"]);
+    }
+
+    /// A hold is on what is open, told once however often it is said, and lifted by a newer word only.
+    #[test]
+    fn a_hold_is_on_what_is_open_until_a_newer_word() {
+        let gh = fake_gh("held-once");
+        let file = gh.with_file_name("prs.json");
+        let pr = |n: u64, state: &str| Pr { repo: "o/app".into(), number: n, state: state.into(), waiting: true, ..Default::default() };
+        std::fs::write(&file, json!({ "prs": [pr(1, "open"), pr(2, "closed")] }).to_string()).unwrap();
+        let prs = Prs::at(file.clone(), gh);
+        let told: Arc<Mutex<usize>> = Arc::default();
+        let t = told.clone();
+        prs.on_change(Box::new(move |_, _| *t.lock().unwrap() += 1));
+        let keys = ["o/app#1", "o/app#2"].map(String::from);
+        let now = |k: &str| (prs.get(k).unwrap().held_ms, prs.get(k).unwrap().held_unknown, *told.lock().unwrap());
+        assert_eq!((prs.holds_unknown(3), now(&keys[0])), (keys[..1].to_vec(), (Some(3), true, 1)));
+        assert_eq!((prs.hold_merging(&keys, 5), now(&keys[0])), (keys[..1].to_vec(), (Some(5), false, 2)), "known by now");
+        assert!(prs.hold_merging(&keys, 5).is_empty() && prs.hold_merging(&keys, 4).is_empty() && prs.holds_unknown(9).is_empty());
+        assert_eq!((prs.hold_merging(&keys, 7), now(&keys[0])), (keys[..1].to_vec(), (Some(7), false, 2)), "held once more: newer, and nobody is told");
+        prs.let_go(&keys[0], 6);
+        assert_eq!(now(&keys[0]), (Some(7), false, 2));
+        prs.let_go(&keys[0], 7);
+        assert_eq!((now(&keys[0]), now(&keys[1])), ((None, false, 3), (None, false, 3)));
+        // (A look that read the hold just before they let go of it: that is over.)
+        assert!(prs.hold_merging(&keys, 5).is_empty() && prs.hold_merging(&keys, 7).is_empty() && prs.dismissed_merging(&keys, 6).is_empty());
+        assert_eq!((prs.hold_merging(&keys, 8), now(&keys[0])), (keys[..1].to_vec(), (Some(8), false, 4)), "a new one isn't");
+        // (A press from before that, which comes through only now, changes nothing of it.)
+        prs.let_go(&keys[0], 10);
+        prs.let_go(&keys[0], 6);
+        assert!(prs.hold_merging(&keys, 8).is_empty() && now(&keys[0]).0.is_none());
+    }
+
+    /// The last question before a merge, and the merge: nobody's word comes in between. A stop or a hold before it stops
+    /// it, one after it finds it out, for as long as nobody knows what came of it, also when it is asked for twice.
+    #[test]
+    fn a_merge_is_out_until_it_is_known_what_came_of_it() {
+        let gh = fake_gh("sets-out");
+        let file = gh.with_file_name("prs.json");
+        let pr = |n: u64| Pr { repo: "o/app".into(), number: n, state: "open".into(), ..Default::default() };
+        std::fs::write(&file, json!({ "prs": [pr(1), pr(2), pr(3)] }).to_string()).unwrap();
+        let prs = Prs::at(file, gh);
+        let k = |n: u64| format!("o/app#{n}");
+        prs.stop_merging(&[k(2)]);
+        prs.hold_merging(&[k(3)], 5);
+        assert_eq!([2, 3, 4].map(|n| prs.sets_out(&k(n)).err()), [Some("you stopped the merging".into()), prs.get(&k(3)).unwrap().held_line(), Some("it went from the store".into())]);
+        let (one, two) = (prs.sets_out(&k(1)).unwrap(), prs.clone().sets_out(&k(1)).unwrap());
+        prs.hold_merging(&[k(1)], 5);
+        assert!(prs.is_out(&k(1)) && ![2, 3, 4].iter().any(|n| prs.is_out(&k(*n))) && prs.sets_out(&k(1)).is_err());
+        drop(one);
+        assert!(prs.is_out(&k(1)), "the other one is");
+        drop(two);
+        assert!(!prs.is_out(&k(1)));
+    }
+
+    /// A stop is told once and only of what can still be merged, and counts from the last time it was said;
+    /// and a PR the store doesn't know (any more) isn't merged either.
+    #[test]
+    fn a_stop_is_told_once_and_only_of_what_is_open() {
+        let gh = fake_gh("stop-once");
+        serve(&gh, 1, "OPEN", passing(), "sha1");
+        let prs = Prs::at(gh.with_file_name("prs.json"), gh);
+        prs.found(&[("o/app".into(), 1)], "t1", "cart", Some("Shop"), true);
+        prs.put(Pr { repo: "o/app".into(), number: 2, state: "merged".into(), ..Default::default() }, "new");
+        let told: Arc<Mutex<Vec<String>>> = Arc::default();
+        let t2 = told.clone();
+        prs.on_change(Box::new(move |_, pr| t2.lock().unwrap().push(pr.key())));
+        let keys = ["o/app#1".to_string(), "o/app#2".into(), "o/app#3".into()];
+        assert_eq!(prs.stop_merging(&keys), keys[..1]);
+        let at = prs.get("o/app#1").unwrap().stopped_ms.unwrap();
+        std::thread::sleep(Duration::from_millis(3));
+        assert_eq!(prs.stop_merging(&keys), keys[..1]);
+        let (first, at) = (at, prs.get("o/app#1").unwrap().stopped_ms.unwrap());
+        assert!(at > first);
+        assert_eq!((prs.get("o/app#2").unwrap().stopped_ms, told.lock().unwrap().len()), (None, 1));
+        assert_eq!(keys.each_ref().map(|k| prs.stopped(k).err()), [Some("you stopped the merging".into()), None, Some("it went from the store".into())]);
+        // (A press from before the stop lifts nothing.)
+        keys.iter().for_each(|k| prs.press_again(k, at - 1));
+        assert_eq!((prs.get("o/app#1").unwrap().stopped_ms, told.lock().unwrap().len()), (Some(at), 1));
+        keys.iter().for_each(|k| prs.press_again(k, at));
+        assert_eq!((prs.stopped(&keys[0]), told.lock().unwrap().len()), (Ok(()), 2));
+    }
+
+    /// Going on without it is the user's: put aside whole beside the folder. One that reads by then stands.
+    #[test]
+    fn going_on_without_the_prs_puts_the_file_aside_whole() {
+        use crate::kept::tests::mend;
+        let (prs, ui, good, bad) = unread_store("without", "cut off");
+        let to = prs.go_on_without().unwrap().unwrap();
+        assert!(to.parent() == ui.parent() && std::fs::read(&to).unwrap() == bad, "{}", to.display());
+        assert_eq!((prs.unread(), prs.list().len()), (None, 0));
+        assert_eq!(prs.go_on_without().unwrap(), None);
+        let (prs, ui, _, _) = unread_store("without-late", "cut off");
+        mend(&path_in(&ui), &good);
+        assert_eq!(prs.go_on_without().unwrap(), None);
+        assert!(prs.get("o/app#1").unwrap().stopped_ms.is_some() && std::fs::read(path_in(&ui)).unwrap() == good);
+        // No room to write that they went on without it: nothing is changed, and a new start knows as little.
+        let (prs, ui, _, bad) = unread_store("without-room", "cut off");
+        assert!(crate::save::tests::with_room(0, || prs.go_on_without()).is_err() && prs.unread().is_some());
+        assert_eq!((std::fs::read(path_in(&ui)).unwrap(), std::fs::read_dir(ui.parent().unwrap()).unwrap().filter(|f| f.as_ref().unwrap().file_name().to_string_lossy().contains(".bad-")).count()), (bad, 0));
+        assert!(prs.go_on_without().unwrap().is_some() && prs.unread().is_none());
+        // It can't be put aside: nothing is begun.
+        let (prs, ui, _, bad) = unread_store("without-stuck", "cut off");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ui, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(prs.go_on_without().is_err() && prs.unread().is_some());
+        std::fs::set_permissions(&ui, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(std::fs::read(path_in(&ui)).unwrap(), bad);
+    }
+
+    /// While something else holds new ones back (`hold_new`), one found is taken in after it, a known one goes on.
+    #[test]
+    fn a_pr_found_while_none_is_taken_in_comes_in_later() {
+        let gh = fake_gh("hold-new");
+        for n in [1, 2] {
+            serve(&gh, n, "OPEN", passing(), &format!("sha{n}"));
+        }
+        let prs = Prs::at(gh.with_file_name("prs.json"), gh.clone());
+        let held = Arc::new(AtomicBool::new(false));
+        let h2 = held.clone();
+        prs.hold_new(Box::new(move || h2.load(Ordering::SeqCst).then(|| "the reviews can't be read".to_string())));
+        prs.found(&[("o/app".into(), 1)], "t1", "cart", Some("Shop"), false);
+        held.store(true, Ordering::SeqCst);
+        prs.found(&[("o/app".into(), 1), ("o/app".into(), 2)], "t1", "cart", Some("Shop"), true);
+        assert!(prs.get("o/app#1").unwrap().waiting && prs.get("o/app#2").is_none());
+        assert!(prs.track("o/app", 2, "t1", "cart", None).unwrap_err().to_string().contains("o/app#2 isn't tracked: the reviews can't be read"));
+        assert!(prs.take_missed().is_empty());
+        held.store(false, Ordering::SeqCst);
+        assert_eq!(prs.take_missed().iter().map(Pr::key).collect::<Vec<_>>(), ["o/app#2"]);
+    }
+
+    /// A write that failed (a full disk) is made again: the stop would be gone at the next start.
+    #[test]
+    fn a_failed_write_is_made_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let gh = fake_gh("unsaved");
+        let ui = gh.with_file_name("ui");
+        std::fs::create_dir_all(&ui).unwrap();
+        serve(&gh, 1, "OPEN", passing(), "sha1");
+        let prs = Prs::at(path_in(&ui), gh.clone());
+        prs.found(&[("o/app".into(), 1)], "t1", "cart", Some("Shop"), true);
+        let before = std::fs::read(path_in(&ui)).unwrap();
+        std::fs::set_permissions(&ui, std::fs::Permissions::from_mode(0o500)).unwrap();
+        prs.stop_merging(&["o/app#1".into()]);
+        prs.save_again();
+        assert_eq!(std::fs::read(path_in(&ui)).unwrap(), before);
+        std::fs::set_permissions(&ui, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // (On a full disk no try leaves a piece of it: it is tried every few seconds.)
+        let all = || std::fs::read_dir(ui.parent().unwrap()).unwrap().count() + std::fs::read_dir(&ui).unwrap().count();
+        let files = all();
+        crate::save::tests::with_room(40, || (0..3).for_each(|_| prs.save_again()));
+        assert_eq!((all(), std::fs::read(path_in(&ui)).unwrap()), (files, before));
+        prs.save_again();
+        assert!(Prs::at(path_in(&ui), gh).get("o/app#1").unwrap().stopped_ms.is_some());
+        // Nothing more is written once it is kept.
+        std::fs::remove_file(path_in(&ui)).unwrap();
+        prs.save_again();
+        assert!(!path_in(&ui).exists());
+    }
+
+    /// GitHub says nothing at the moment a PR is found: it is asked again, less and less often, and the PR comes in
+    /// as it would have then, once. One GitHub says doesn't exist isn't asked about again, nor any for longer than a day.
+    #[test]
+    fn a_pr_github_said_nothing_about_as_it_was_found_comes_in_later() {
+        let gh = fake_gh("unanswered");
+        let prs = Prs::at(gh.with_file_name("prs.json"), gh.clone());
+        let script = std::fs::read_to_string(&gh).unwrap();
+        let down = |on: bool| {
+            let says = if on { "#!/bin/bash\necho \"$*\" >> \"$(dirname \"$0\")/calls.log\"\necho 'error connecting to api.github.com' >&2\nexit 1\n".to_string() } else { script.clone() };
+            std::fs::write(&gh, says).unwrap();
+        };
+        let asked = || std::fs::read_to_string(gh.with_file_name("calls.log")).unwrap_or_default().matches("pr view").count();
+        serve(&gh, 1, "OPEN", passing(), "sha1");
+        down(true);
+        for waiting in [false, true] {
+            assert!(prs.found(&[("o/app".into(), 1)], "t1", "cart", Some("Shop"), waiting).is_empty());
+        }
+        let (now, before) = (crate::history::now_ms(), asked());
+        assert!(prs.take_missed_at(now).is_empty() && asked() == before, "not at once");
+        assert!(prs.take_missed_at(now + 3 * MIN).is_empty() && asked() == before + 1, "still nothing");
+        assert!(prs.take_missed_at(now + 3 * MIN).is_empty() && asked() == before + 1, "and later again");
+        down(false);
+        assert_eq!(prs.take_missed_at(now + 10 * MIN).iter().map(Pr::key).collect::<Vec<_>>(), ["o/app#1"]);
+        let pr = prs.get("o/app#1").unwrap();
+        assert_eq!((pr.session.as_str(), pr.space.as_deref(), pr.waiting), ("t1", Some("Shop"), true), "its turn had ended on it");
+        let before = asked();
+        assert!(prs.take_missed_at(now + 90 * MIN).is_empty() && asked() == before, "once");
+        // No such PR: an answer.
+        assert!(prs.found(&[("o/app".into(), 9)], "t1", "cart", Some("Shop"), true).is_empty());
+        let before = asked();
+        assert!(prs.take_missed_at(now + 90 * MIN).is_empty() && asked() == before);
+        // Nothing for a day: no longer.
+        serve(&gh, 2, "OPEN", passing(), "sha2");
+        down(true);
+        prs.found(&[("o/app".into(), 2)], "t1", "cart", Some("Shop"), true);
+        down(false);
+        assert!(prs.take_missed_at(now + 25 * 60 * MIN).is_empty() && prs.take_missed_at(now + 3 * MIN).is_empty() && prs.get("o/app#2").is_none());
+    }
+
+    /// A stop of a kind this tower doesn't know (a later one wrote it) is a stop, and no reason not to read the file.
+    #[test]
+    fn a_stop_of_a_kind_a_later_tower_wrote_is_a_stop() {
+        let read = |how: &str| serde_json::from_value::<Pr>(json!({ "repo": "o/app", "number": 1, "stopped_ms": 7, "stopped_as": how })).unwrap();
+        for (how, is) in [("reopened", StoppedAs::Reopened), ("unknown", StoppedAs::Unknown), ("moonlit", StoppedAs::Unknown)] {
+            assert_eq!((read(how).stopped_ms, read(how).stopped_as), (Some(7), is), "{how}");
+        }
+        assert_eq!(serde_json::to_value(StoppedAs::Unknown).unwrap(), "unknown");
+        assert!(serde_json::to_value(Pr { stopped_ms: Some(7), ..Default::default() }).unwrap().get("stopped_as").is_none());
+    }
+
+    /// Closed on GitHub without a merge, then opened again there: it is looked at, and waits for the user, as before.
+    /// It is asked about for a day; a merged one never again.
+    #[test]
+    fn a_pr_opened_again_on_github_is_looked_at_again() {
+        for (looks, state) in [(1, "CLOSED"), (3, "CLOSED"), (2, "MERGED")] {
+            let gh = fake_gh(&format!("again-{looks}-{state}"));
+            let prs = Prs::at(gh.with_file_name("prs.json"), gh.clone());
+            serve(&gh, 1, "OPEN", passing(), "sha1");
+            prs.found(&[("o/app".into(), 1)], "t1", "cart", Some("Shop"), true);
+            let k = "o/app#1";
+            serve(&gh, 1, state, passing(), "sha1");
+            for _ in 0..looks {
+                std::thread::sleep(Duration::from_millis(3));
+                prs.poll(k);
+            }
+            let closed = prs.get(k).unwrap();
+            assert!(!closed.open() && !closed.waiting, "{closed:?}");
+            let due = next_check(&closed).map(|at| at.saturating_sub(closed.checked_ms) / MIN);
+            assert_eq!(due, [None, Some(1), None, Some(15)][if state == "MERGED" { 0 } else { looks }], "{looks} {state}");
+            if state == "MERGED" {
+                continue;
+            }
+            serve(&gh, 1, "OPEN", passing(), "sha1");
+            prs.poll(k);
+            let pr = prs.get(k).unwrap();
+            assert_eq!((pr.open(), pr.waiting, pr.settled, pr.closed_ms, next_check(&pr).is_some()), (true, true, false, None, true), "{looks}");
+            // Closed for good: a day later it is let be.
+            serve(&gh, 1, state, passing(), "sha1");
+            prs.poll(k);
+            prs.change(k, |p| {
+                p.closed_ms = Some(1);
+                Change::Quiet
+            });
+            prs.poll(k);
+            assert!(prs.get(k).unwrap().settled && next_check(&prs.get(k).unwrap()).is_none());
+        }
     }
 }

@@ -44,7 +44,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal;
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -380,8 +380,9 @@ pub fn first_goal_from_requests(s: &mut Spaces, space: &str, goal: &str, done_wh
 }
 
 /// `works_in_worktrees`, of the spaces as they are on file now.
-pub fn is_mission(space: &str) -> bool {
-    works_in_worktrees(&spaces::load(), space)
+/// Err: that can't be read now (a session started on a guess would work in the user's own checkout).
+pub fn is_mission(space: &str) -> Result<bool> {
+    Ok(works_in_worktrees(&spaces::read()?, space))
 }
 
 // ---- the state machine ----
@@ -604,21 +605,22 @@ pub struct Seen {
 /// A terminal as a session of a space, if it is one: live, an agent, in a
 /// space, and not the tower's own. `row`: its line in `hc ls`; `full`: its
 /// `hc get` (its labels), when asked.
-pub fn seen_of(row: &Value, full: Option<&Value>, said: Option<String>) -> Option<Seen> {
-    let t = full.unwrap_or(row);
-    if row["state"].as_str().is_some_and(|s| s != "live") {
+pub fn seen_of(row: &hc::Row, full: Option<&Value>, said: Option<String>) -> Option<Seen> {
+    let thin = row.thin();
+    let t = full.unwrap_or(&thin);
+    if !row.live {
         return None;
     }
     // A plain program reports no status. A Claude Code or Codex that reports none yet (a
     // first-run question holds it, it is starting again) is a session all the same: starting.
     let agent = |v: &Value| v["agent"].as_str().is_some_and(|a| a == "claude-code" || a == "codex");
-    let status = hc::status_word(row).or_else(|| hc::status_word(t)).or_else(|| (agent(row) || agent(t)).then(|| "starting".to_string()))?;
-    let place = row["where"].as_str().or_else(|| row["labels"]["where"].as_str()).or_else(|| t["labels"]["where"].as_str())?;
+    let status = row.status.clone().or_else(|| hc::status_word(t)).or_else(|| (agent(&thin) || agent(t)).then(|| "starting".to_string()))?;
+    let place = Some(row.place.as_str()).filter(|p| !p.is_empty()).or_else(|| t["labels"]["where"].as_str())?;
     let space = place.split(" / ").next().map(str::trim).filter(|s| !s.is_empty())?.to_string();
-    let name = hc::name(t).or_else(|| hc::name(row)).unwrap_or("");
+    let name = hc::name(t).or(row.name.as_deref()).unwrap_or("");
     // A brain (the main one, or a space's own) and the voice are the tower's.
     // (By its own name: a session called `tower-…` in a tab is a session.)
-    if crate::brain::brain_of(t).is_some() || crate::brain::brain_of(row).is_some() || name == crate::brain::VOICE_NAME {
+    if crate::brain::brain_of(t).is_some() || crate::brain::brain_of(&thin).is_some() || name == crate::brain::VOICE_NAME {
         return None;
     }
     // Whose it is shows in its labels: a row of `hc ls` has none, so a test
@@ -631,7 +633,7 @@ pub fn seen_of(row: &Value, full: Option<&Value>, said: Option<String>) -> Optio
     let working = status == "working";
     Some(Seen {
         space,
-        address: row["address"].as_str()?.to_string(),
+        address: row.address.clone(),
         name: hc::spoken_name(t),
         status,
         account: full.and_then(crate::accounts::of_terminal),
@@ -639,10 +641,10 @@ pub fn seen_of(row: &Value, full: Option<&Value>, said: Option<String>) -> Optio
         branch: given.branch,
         port: given.port,
         said,
-        job: row["address"].as_str().and_then(crate::daemon::running::shown_of),
-        browser: row["address"].as_str().and_then(|a| crate::daemon::running::browsers_of(a).into_iter().next()),
-        progress: row["address"].as_str().and_then(crate::daemon::running::progress_of).filter(|_| working),
-        tasks: row["address"].as_str().and_then(crate::daemon::running::tasks_of),
+        job: crate::daemon::running::shown_of(&row.address),
+        browser: crate::daemon::running::browsers_of(&row.address).into_iter().next(),
+        progress: crate::daemon::running::progress_of(&row.address).filter(|_| working),
+        tasks: crate::daemon::running::tasks_of(&row.address),
     })
 }
 
@@ -657,24 +659,41 @@ pub fn clip_said(s: &str) -> String {
 /// nothing can be said about who is gone. `get`: a terminal's `hc get` (its
 /// labels); `said`: its last words, when known.
 pub fn scan(get: &dyn Fn(&str) -> Option<Value>, said: &dyn Fn(&str) -> Option<String>) -> Option<Vec<Seen>> {
+    let mut out = scan_here(get, said)?;
+    for m in other_machines() {
+        out.extend(scan_there(&m, said)?);
+    }
+    Some(out)
+}
+
+/// The agent sessions in `space` now (addresses). None: Herdr here didn't
+/// say. (Another machine that is off says nothing about a space here.)
+pub fn in_space(space: &str) -> Option<Vec<String>> {
+    let mut all = scan_here(&hc::get, &|_| None)?;
+    all.extend(other_machines().iter().filter_map(|m| scan_there(m, &|_| None)).flatten());
+    Some(all.into_iter().filter(|s| s.space.trim().eq_ignore_ascii_case(space.trim())).map(|s| s.address).collect())
+}
+
+fn scan_here(get: &dyn Fn(&str) -> Option<Value>, said: &dyn Fn(&str) -> Option<String>) -> Option<Vec<Seen>> {
     let mut out = vec![];
     for row in hc::list_on(None).ok()? {
         // Only those that may be sessions get the closer look.
         if seen_of(&row, None, None).is_none() {
             continue;
         }
-        let address = row["address"].as_str().unwrap_or("");
-        let full = get(address);
-        out.extend(seen_of(&row, full.as_ref(), said(address)));
-    }
-    // (Another machine's rows carry no labels: a test daemon can't tell its own there.)
-    for m in hc::machines().into_iter().filter(|_| !crate::daemon::watch::test_daemon()) {
-        for row in hc::list_on(Some(&m)).ok()? {
-            let address = row["address"].as_str().unwrap_or("").to_string();
-            out.extend(seen_of(&row, None, said(&address)));
-        }
+        let full = get(&row.address);
+        out.extend(seen_of(&row, full.as_ref(), said(&row.address)));
     }
     Some(out)
+}
+
+/// (Another machine's rows carry no labels: a test daemon can't tell its own there.)
+fn other_machines() -> Vec<String> {
+    if crate::daemon::watch::test_daemon() { vec![] } else { hc::machines() }
+}
+
+fn scan_there(machine: &str, said: &dyn Fn(&str) -> Option<String>) -> Option<Vec<Seen>> {
+    Some(hc::list_on(Some(machine)).ok()?.iter().filter_map(|row| seen_of(row, None, said(&row.address))).collect())
 }
 
 /// A space whose sessions all went missing from one look while the look
@@ -1007,7 +1026,7 @@ pub fn set_goal(space: &str, goal: Option<&str>, done_when: Option<&str>, by: Op
     }
     let now = history::now_ms();
     let change = Change::by(by.map(str::trim).filter(|b| !b.is_empty()).unwrap_or("tower"));
-    let v = spaces::update(|s| goal_by(s, &name, goal, done_when, &change, now));
+    let v = spaces::update(|s| goal_by(s, &name, goal, done_when, &change, now))?;
     poke();
     Ok(v)
 }
@@ -1040,7 +1059,7 @@ pub fn set_standing(space: &str, on: bool) -> Result<Value> {
         Err(e) => return Err(e),
     };
     let now = history::now_ms();
-    let v = spaces::update(|s| standing_in(s, &name, on, now));
+    let v = spaces::update(|s| standing_in(s, &name, on, now))?;
     poke();
     Ok(v)
 }
@@ -1074,7 +1093,7 @@ pub fn set_review(space: &str, on: bool) -> Result<Value> {
         Err(e) => return Err(e),
     };
     let now = history::now_ms();
-    let v = spaces::update(|s| review_in(s, &name, on, now));
+    let v = spaces::update(|s| review_in(s, &name, on, now))?;
     poke();
     if crate::protocol::is_running() {
         let _ = crate::protocol::send(&crate::protocol::Request::Review { action: "sweep".into(), pr: String::new(), critical: None, text: String::new(), from: None });
@@ -1108,7 +1127,7 @@ pub fn set_report(space: &str, text: &str) -> Result<Value> {
         bail!("tower space report <space> \"<the closing report>\"");
     }
     let now = history::now_ms();
-    let v = spaces::update(|s| report_in(s, &name, &text, now));
+    let v = spaces::update(|s| report_in(s, &name, &text, now))?;
     poke();
     Ok(v)
 }
@@ -1153,8 +1172,9 @@ struct Target {
     given: Option<Place>,
 }
 
-/// What a space holds, and whether Herdr's window shows it.
-fn targets(name: &str) -> (Option<spaces::Window>, Vec<Target>) {
+/// What a space holds, and whether Herdr's window shows it. An error when
+/// Herdr doesn't say: that is never "nobody is there".
+fn targets(name: &str) -> Result<(Option<spaces::Window>, Vec<Target>)> {
     let target = |address: &str, shown: &str, status: &str, agent: bool| {
         // A tab's terminal carries its real name, and what the tower gave it, in Herdr's core.
         let full = hc::get(address);
@@ -1166,6 +1186,7 @@ fn targets(name: &str) -> (Option<spaces::Window>, Vec<Target>) {
             // By its own name in Herdr's core; one that can't be read counts as a session (a close then waits for it).
             brain: full.as_ref().is_some_and(|t| crate::brain::brain_of(t).is_some()),
             name: if named.is_empty() { address.to_string() } else { named },
+            // (Not the whole record's word: that one is done with a long job still running, and a close would end it.)
             status: SessionStatus::parse(status),
             agent,
             given,
@@ -1173,17 +1194,16 @@ fn targets(name: &str) -> (Option<spaces::Window>, Vec<Target>) {
     };
     if let Some(t) = spaces::tree().into_iter().find(|t| t.window.name.eq_ignore_ascii_case(name)) {
         let list = t.terminals.iter().map(|x| target(&x.address, &x.name, &x.status, !x.app.is_empty())).collect();
-        return (Some(t.window), list);
+        return Ok((Some(t.window), list));
     }
     // Herdr's window isn't open (or the space is gone from it): its terminals by their label.
     let list = hc::list_on(None)
-        .unwrap_or_default()
+        .with_context(|| format!("Herdr doesn't answer, so who is in \"{name}\" isn't known. Try again in a moment"))?
         .iter()
-        .filter(|t| t["state"].as_str().is_none_or(|s| s == "live"))
-        .filter(|t| t["where"].as_str().and_then(|w| w.split(" / ").next()).is_some_and(|sp| sp.trim().eq_ignore_ascii_case(name)))
-        .filter_map(|t| Some(target(t["address"].as_str()?, hc::name(t).unwrap_or(""), &hc::status_word(t).unwrap_or_default(), hc::status_word(t).is_some())))
+        .filter(|t| t.live && t.space().is_some_and(|sp| sp.eq_ignore_ascii_case(name)))
+        .map(|t| target(&t.address, t.name.as_deref().unwrap_or(""), t.status.as_deref().unwrap_or(""), t.status.is_some()))
         .collect();
-    (None, list)
+    Ok((None, list))
 }
 
 /// The sessions that hold a space open: at work, or waiting for the user.
@@ -1266,12 +1286,9 @@ fn end_sessions(window: Option<&spaces::Window>, list: &[Target]) -> (Vec<Target
     }
     let (mut ended, mut left) = (vec![], vec![]);
     for t in list.iter().filter(|t| !t.own) {
-        let killed = hc::run(&["kill", &t.address]);
-        let _ = hc::run(&["rm", &t.address]);
-        match killed {
-            Ok(o) if o.code == 0 || !hc::is_live(&t.address) => ended.push(t.clone()),
-            Ok(o) => left.push((t.clone(), o.stderr.trim().to_string())),
-            Err(e) => left.push((t.clone(), format!("{e:#}"))),
+        match hc::end(&t.address) {
+            Ok(()) => ended.push(t.clone()),
+            Err(why) => left.push((t.clone(), why)),
         }
     }
     (ended, left, if window.is_some() { "kept" } else { "not shown" })
@@ -1282,7 +1299,7 @@ fn end_sessions(window: Option<&spaces::Window>, list: &[Target]) -> (Vec<Target
 /// "name", "status"}`.
 pub fn holding(space: &str) -> Result<Vec<Value>> {
     let name = named(space)?;
-    let (_, list) = targets(&name);
+    let (_, list) = targets(&name)?;
     let sessions = busy(&list).into_iter().map(|t| json!({ "address": t.address, "name": t.name, "status": t.status.to_string(), "why": format!("{} ({}) is {}", t.name, t.address, t.status) }));
     // Its tasks in flight hold it too (`tasks_held`).
     let tasks = tasks_held(&ledger_now(), &name, &list).into_iter().map(|t| {
@@ -1357,7 +1374,7 @@ fn own_brain(space: &str) -> Option<(String, String)> {
 /// is `closed` (Herdr's space goes), `kept`, or `not shown`.
 pub fn preview(space: &str) -> Result<Value> {
     let name = named(space)?;
-    let (window, list) = targets(&name);
+    let (window, list) = targets(&name)?;
     let s = spaces::load();
     let mission = of(&s, &name).map(|(_, m)| m.clone()).unwrap_or_default();
     let worktrees: Vec<Value> = places_of(&name, &mission, &list)
@@ -1448,7 +1465,7 @@ pub fn closing_in(s: &mut Spaces, name: &str, now: u64) {
 /// `close_named`; `resolved`: the user said its goal is achieved.
 fn close_as(space: &str, force: bool, tell_voice: bool, resolved: bool) -> Result<Value> {
     let name = named(space)?;
-    let (window, list) = targets(&name);
+    let (window, list) = targets(&name)?;
     let held = busy(&list);
     let ledger = ledger_now();
     let tasks = tasks_held(&ledger, &name, &list);
@@ -1456,7 +1473,8 @@ fn close_as(space: &str, force: bool, tell_voice: bool, resolved: bool) -> Resul
         bail!("\"{name}\" isn't closed: {}. Wait for them, or close it anyway with --force (their work in progress is cut off).", held_lines(&held, &tasks).join(", "));
     }
     // Under way from here: no look takes what the close ends (its sessions, its requests) for work finished.
-    spaces::update(|s| closing_in(s, &name, history::now_ms()));
+    // (Not kept: nothing has ended yet, and nothing does.)
+    spaces::update(|s| closing_in(s, &name, history::now_ms()))?;
     // Its own brain goes first: it has nothing to say about sessions that end with their space.
     let brain_ended = end_brain(&name, tell_voice);
     // What was still asked for there is dropped with it (before its sessions end: none is told as stalled).
@@ -1484,21 +1502,17 @@ fn close_as(space: &str, force: bool, tell_voice: bool, resolved: bool) -> Resul
     let (mut removed, mut kept) = (vec![], vec![]);
     // Who still runs here, now that its own sessions are over: a session of another space
     // (one renamed in Herdr, one whose name makes the same folder) may work in one of them.
-    let still: Vec<Value> = match places.is_empty() {
-        true => vec![],
-        false => hc::list_on(None)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|t| t["state"].as_str().is_none_or(|s| s == "live"))
-            .map(|t| t["address"].as_str().and_then(hc::get).unwrap_or(t))
-            .collect(),
-    };
+    let still = if places.is_empty() { Ok(vec![]) } else { hc::wholes() };
     for p in &places {
         if !left.is_empty() {
             kept.push((p.clone(), "a session there couldn't be ended".to_string()));
             continue;
         }
-        if let Some(who) = worktrees::used_by(p, &still) {
+        let Ok(still) = &still else {
+            kept.push((p.clone(), worktrees::NOBODY_SAYS.to_string()));
+            continue;
+        };
+        if let Some(who) = worktrees::used_by(p, still) {
             kept.push((p.clone(), format!("{who} still works there")));
             continue;
         }
@@ -1523,7 +1537,8 @@ fn close_as(space: &str, force: bool, tell_voice: bool, resolved: bool) -> Resul
         if s.focus.as_ref().is_some_and(|f| f.eq_ignore_ascii_case(&name)) {
             (s.focus, s.focus_ms) = (None, None);
         }
-    });
+    })
+    .map_err(|e| anyhow::anyhow!("\"{name}\" has ended, but isn't marked closed: {e:#}. Close it again once it can be."))?;
     if tell_voice {
         poke();
     }
@@ -1688,7 +1703,7 @@ fn print_closed(v: &Value) -> Result<()> {
 /// A session was opened in `space` (`tower start`, `tower launch`): the
 /// space is a mission the tower knows, open again if it was closed, and it
 /// remembers the worktree made for it.
-pub fn opened(space: &str, worktree: Option<&Place>) {
+pub fn opened(space: &str, worktree: Option<&Place>) -> Result<()> {
     let now = history::now_ms();
     spaces::update(|s| {
         let name = of(s, space).map(|(k, _)| k.clone()).unwrap_or_else(|| space.trim().to_string());
@@ -1701,17 +1716,17 @@ pub fn opened(space: &str, worktree: Option<&Place>) {
         {
             m.worktrees.push(p.clone());
         }
-    });
+    })
 }
 
 /// A worktree `opened` remembered with `space`, forgotten again: it was
 /// taken back (its session never opened).
-pub fn forget_worktree(space: &str, path: &str) {
+pub fn forget_worktree(space: &str, path: &str) -> Result<()> {
     spaces::update(|s| {
         if let Some((_, m)) = s.missions.iter_mut().find(|(k, _)| k.trim().eq_ignore_ascii_case(space.trim())) {
             m.worktrees.retain(|w| w.path != path);
         }
-    });
+    })
 }
 
 /// `tower missions [--json]`.
@@ -2314,6 +2329,13 @@ mod tests {
         assert_eq!(s.missions["Web"].wait_until_ms, None);
     }
 
+    /// Herdr's silence isn't an empty space: closing it would call it closed and leave its sessions running.
+    #[test]
+    fn a_space_isnt_closed_while_herdr_doesnt_answer() {
+        let said = targets("Shop").err().map(|e| format!("{e:#}")).unwrap_or_default();
+        assert!(said.starts_with("Herdr doesn't answer, so who is in \"Shop\" isn't known. Try again in a moment"), "{said}");
+    }
+
     #[test]
     fn a_close_never_guesses_which_space_was_meant() {
         let known: Vec<String> = ["fix-login", "fix-login-2", "fix-signup", "M5 Pro"].map(String::from).to_vec();
@@ -2591,6 +2613,7 @@ mod tests {
     #[test]
     fn a_live_session_never_makes_its_space_quiet() {
         // Claude Code (or Codex) with no status yet: a session, starting. A shell is still none.
+        let seen_of = |row: &Value, full: Option<&Value>, said: Option<String>| seen_of(&hc::row(row.clone()), full, said);
         let starting = json!({ "address": "t9", "agent": "claude-code", "state": "live", "where": "boat / boat-film" });
         assert_eq!(seen_of(&starting, None, None).map(|s| (s.space, s.status)), Some(("boat".into(), "starting".into())));
         assert!(seen_of(&json!({ "address": "t8", "agent": "zsh", "state": "live", "where": "boat / 1" }), None, None).is_none());
@@ -2632,6 +2655,7 @@ mod tests {
 
     #[test]
     fn a_terminal_is_a_session_of_its_space_unless_it_is_the_towers() {
+        let seen_of = |row: &Value, full: Option<&Value>, said: Option<String>| seen_of(&hc::row(row.clone()), full, said);
         let row = json!({ "address": "t5", "agent": "claude-code", "cwd": "/w/.tower-worktrees/shop/web", "state": "live", "status": "working", "turn": 3, "where": "Shop / web" });
         let full = json!({
             "address": "t5", "state": "live", "status": { "app": "claude-code", "state": "working" },
@@ -2706,7 +2730,7 @@ mod tests {
             let m = s.missions.entry("Shop".into()).or_insert_with(|| Mission::born(7));
             (m.done_when, m.standing) = ("it is live".into(), true);
             m.worktrees.push(Place { repo: "/w/web".into(), path: "/w/.tower-worktrees/shop/web".into(), branch: "shop/web".into() });
-        });
+        }).unwrap();
         let back = spaces::load_from(&ui);
         assert_eq!((back.focus.as_deref(), back.agendas["Shop"].as_str(), back.read_ms["Shop"]), (Some("Shop"), "Ship it", 5));
         let (name, m) = of(&back, "shop").unwrap();
@@ -2717,7 +2741,7 @@ mod tests {
         assert!(text.contains("\"state\": \"open\"") && !text.contains("report") && !text.contains("closed_ms"), "{text}");
         // A change that changes nothing writes nothing.
         let before = std::fs::metadata(spaces::path_in(&ui)).unwrap().modified().unwrap();
-        spaces::update_in(&ui, |s| s.missions.get_mut("Shop").unwrap().standing = true);
+        spaces::update_in(&ui, |s| s.missions.get_mut("Shop").unwrap().standing = true).unwrap();
         assert_eq!(std::fs::metadata(spaces::path_in(&ui)).unwrap().modified().unwrap(), before);
         let _ = std::fs::remove_dir_all(&dir);
     }

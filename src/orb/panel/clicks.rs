@@ -140,10 +140,15 @@ impl Win<'_> {
     /// Number key 1, with nothing in the message field: with words in it a
     /// number is typed, not an answer.
     pub(super) fn key_1(&mut self) {
+        self.number(1);
+    }
+
+    /// Number key `n`, with nothing typed in the field at the bottom.
+    pub(super) fn number(&mut self, n: usize) {
         let text = self.panel.read_with(self.cx, |p, _| p.text.clone());
         self.cx.update(|window, cx| text.update(cx, |t, cx| t.set_value("", window, cx)));
         self.draw();
-        self.cx.simulate_keystrokes("1");
+        self.cx.simulate_keystrokes(&n.to_string());
         self.draw();
     }
 
@@ -151,7 +156,7 @@ impl Win<'_> {
         self.cx.debug_bounds(Box::leak(id.to_string().into_boxed_str()))
     }
 
-    fn place(&mut self, id: &str) -> Point<Pixels> {
+    pub(super) fn place(&mut self, id: &str) -> Point<Pixels> {
         self.at(id).unwrap_or_else(|| panic!("{id} isn't drawn")).center()
     }
 
@@ -171,7 +176,7 @@ impl Win<'_> {
         self.draw();
     }
 
-    fn step(&mut self, n: u64) -> Step {
+    pub(super) fn step(&mut self, n: u64) -> Step {
         let k = format!("acme/shop#{n}");
         self.panel.read_with(self.cx, |p, cx| p.tower.read(cx).acts.steps.get(&k).cloned().unwrap_or_default())
     }
@@ -184,6 +189,28 @@ impl Win<'_> {
             cx.notify();
         });
         self.draw();
+    }
+
+    /// The PRs that the first button of the open merge card merges (as before: once it is confirmed), by number.
+    pub(super) fn about(&mut self) -> Vec<u64> {
+        use super::prchip::MergeAct::*;
+        let before = self.look == Choice::Before;
+        let keys = self.panel.update(self.cx, |p, cx| {
+            let Some(d) = p.drawn_card(cx).filter(|d| d.kind == crate::orb::model::Kind::Merge) else { return vec![] };
+            let act = if before {
+                p.merge_acts(&d, cx).into_iter().next().map(|a| a.2)
+            } else {
+                p.card_answers(&d, cx).into_iter().next().and_then(|a| if let super::card::Press::Merge(act) = a.press { Some(act) } else { None })
+            };
+            match act {
+                Some(GoAll(keys)) => keys,
+                // (It asks about all of them next.)
+                Some(Start(_)) => p.merge_lines(&d, cx).into_iter().filter(|l| l.clean()).map(|l| l.key).collect(),
+                Some(Ask(k) | Go(k, _)) => vec![k],
+                _ => vec![],
+            }
+        });
+        keys.iter().filter_map(|k| k.rsplit('#').next()?.parse().ok()).collect()
     }
 
     /// A merge was sent off: in the new card on its way (Undo takes it back),
@@ -253,7 +280,25 @@ fn write(dir: &std::path::Path, cards: Vec<Value>, prs: Vec<Value>) {
     write_sets(dir, cards, sets, prs);
 }
 
+/// Merge card `d` as the tower writes it for `prs`: its title, and an answer for each PR with what it says of it.
+fn as_written(mut d: Value, prs: &[Value]) -> Value {
+    if d["kind"] != "merge" || d["title"] != "Merge" {
+        return d;
+    }
+    let of = |r: &Value| match prs.iter().find(|p| p["number"] == r["number"]) {
+        Some(p) => crate::decisions::PrRef { session: r["session"].as_str().unwrap_or("").into(), ..crate::decisions::PrRef::of(&serde_json::from_value(p.clone()).unwrap()) },
+        None => serde_json::from_value(r.clone()).unwrap(),
+    };
+    let mut refs: Vec<_> = d["prs"].as_array().unwrap().iter().map(of).collect();
+    refs.sort_by_key(|r| (crate::prs::is_prod(&r.base), r.number));
+    let (title, options) = crate::decisions::merge_card(&refs);
+    (d["title"], d["title_full"], d["prs"]) = (json!(title), json!(title), json!(refs));
+    d["options"] = options.iter().map(|o| json!({ "label": o.label, "why": o.why, "pick": o.pick })).collect();
+    d
+}
+
 fn write_sets(dir: &std::path::Path, cards: Vec<Value>, sets: Vec<Value>, prs: Vec<Value>) {
+    let cards: Vec<Value> = cards.into_iter().map(|c| as_written(c, &prs)).collect();
     std::fs::write(dir.join("state.json"), json!({ "running": true, "decisions": cards, "questions": sets }).to_string()).unwrap();
     std::fs::write(dir.join("prs.json"), json!({ "prs": prs }).to_string()).unwrap();
 }
@@ -401,28 +446,21 @@ fn a_double_click_merges_nothing_when_the_window_hangs_as_before(cx: &mut TestAp
     hung(cx, Choice::Before, Some(Step::Confirm));
 }
 
-/// "Confirm: merge #57" became "… #57 and #58" as #58's checks passed: a
-/// click right then was meant for #57 alone.
+/// #58's checks pass while "Confirm: merge #57" stands there: the button goes
+/// on saying that, and a click right then is for #57 alone.
 #[gpui::test]
-fn a_question_that_grew_takes_no_yes_at_once_as_before(cx: &mut TestAppContext) {
+fn a_yes_to_one_never_merges_another_as_before(cx: &mut TestAppContext) {
     let mut w = Win::open(cx, "grew", Choice::Before, false, vec![merge(&[57, 58])], vec![pr(57, "dev", "passing"), pr(58, "main", "failing")]);
     wait(READ);
     let b = w.button();
     w.click(b, 1, 0);
     assert_eq!(w.step(57), Step::Confirm);
     wait(READ);
-    let at = Instant::now();
     w.now_has(vec![merge(&[57, 58])], vec![pr(57, "dev", "passing"), pr(58, "main", "passing")]);
     let b = w.button();
     w.click(b, 1, 0);
-    if stalled(at) {
-        return;
-    }
-    assert!(!w.merges(), "it merges #58 too, which nobody had read");
-    wait(READ);
-    let b = w.button();
-    w.click(b, 1, 0);
-    assert!(w.merges(), "its button is dead");
+    assert!(!matches!(w.step(58), Step::Merging | Step::Failed(_)), "it merges #58 too, which nobody had read");
+    assert!(matches!(w.step(57), Step::Merging | Step::Failed(_)), "its button is dead");
 }
 
 /// Every card is as careful as a merge's: a question, a permission, a
@@ -716,9 +754,12 @@ fn rules_page<'a>(cx: &'a mut TestAppContext, title: &str) -> Win<'a> {
     w
 }
 
-/// (One test: both change the run's one list of rules.)
+/// Whoever changes the run's one list of rules.
+static RULES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[gpui::test]
 fn a_double_click_on_a_rules_delete_only_asks_and_on_undo_undoes_one(cx: &mut TestAppContext) {
+    let _alone = RULES.lock().unwrap_or_else(|e| e.into_inner());
     add_rule("Click rule");
     {
         let mut w = rules_page(cx, "Click rule");
@@ -1034,7 +1075,7 @@ fn a_card_whose_detail_ticks_on_takes_its_clicks(cx: &mut TestAppContext) {
         }
         for left in (30..34).rev() {
             let mut s = set("d1", "claude-permission", 1, false);
-            s["detail"] = json!(format!("Claude Code will automatically block this request in 1:{left}"));
+            s["detail"] = json!(format!("⚠ Claude Code will automatically block this request in 1:{left}"));
             let mut d = asked("d1", "permission");
             d["detail"] = s["detail"].clone();
             d["last_ms"] = json!(crate::history::now_ms());
@@ -1554,6 +1595,22 @@ fn an_answer_that_goes_in_leaves_the_next_ones_undo_unpressed(cx: &mut TestAppCo
     });
 }
 
+/// "Merge both" says what the card showed of each of its PRs, in the old look too.
+#[gpui::test]
+fn a_chain_is_started_with_what_its_card_showed(cx: &mut TestAppContext) {
+    let w = Win::open(cx, "shown", Choice::Night, false, vec![merge(&[1, 2, 3])], vec![pr(1, "dev", "passing"), pr(2, "main", "passing"), pr(3, "main", "failing")]);
+    crate::protocol::SENT.set(Some(vec![]));
+    w.panel.update(w.cx, |p, cx| {
+        let d = p.decisions(cx).into_iter().find(|d| d.id == "m1").unwrap();
+        p.merge_act(&d, super::prchip::MergeAct::GoAll(vec!["acme/shop#1".into(), "acme/shop#2".into()]), cx);
+    });
+    w.cx.run_until_parked();
+    let sent = crate::protocol::SENT.take().unwrap();
+    let start = sent.iter().find(|r| r["cmd"] == "merge_chain").expect("nothing was sent");
+    assert_eq!((&start["action"], &start["prs"]), (&json!("start"), &json!(["acme/shop#1", "acme/shop#2"])));
+    assert_eq!(start["shown"], json!({ "acme/shop#1": { "head": "sha1", "base": "dev" }, "acme/shop#2": { "head": "sha2", "base": "main" }, "acme/shop#3": { "head": "sha3", "base": "main" } }));
+}
+
 /// It went in before the tower could take it back: its line stays while the
 /// state has it, and Undo can be pressed again.
 #[gpui::test]
@@ -1721,6 +1778,16 @@ fn key(w: &mut Win, key: &'static str) {
     w.draw();
 }
 
+/// Twice, one right behind the other, in a window that hangs for `hang` ms as it draws after the first. False: the
+/// machine stalled beside that, so the second may count as a calm one.
+fn twice(w: &mut Win, k: &'static str, hang: u64) -> bool {
+    let at = Instant::now() + Duration::from_millis(hang);
+    HANG.set(hang);
+    key(w, k);
+    key(w, k);
+    !stalled(at)
+}
+
 fn tab_to(w: &mut Win, id: &str) {
     for _ in 0..90 {
         let to = w.at(id).unwrap_or_else(|| panic!("{id} isn't drawn"));
@@ -1776,8 +1843,9 @@ fn enter_twice_on_resolve_doesnt_close_it_anyway(cx: &mut TestAppContext) {
     tab_to(&mut w, "resolve-go");
     // (It came up only just now, as for a click.)
     wait(READ);
-    key(&mut w, "enter");
-    key(&mut w, "enter");
+    if !twice(&mut w, "enter", 0) {
+        return;
+    }
     assert_eq!(told(), ["space resolve shop"]);
     // One that comes before it could be read isn't meant either, a calm one is.
     wait(KEYS);
@@ -1891,7 +1959,7 @@ fn enter_twice_doesnt_merge(cx: &mut TestAppContext) {
     }
 }
 
-/// Enter twice on "Remove" of a paired phone only asks.
+/// Enter twice on "Remove" of a paired phone only asks, also in a window that hangs in between.
 #[gpui::test]
 fn enter_twice_on_a_phones_remove_only_asks(cx: &mut TestAppContext) {
     use crate::daemon::lan::auth::Devices;
@@ -1903,27 +1971,35 @@ fn enter_twice_on_a_phones_remove_only_asks(cx: &mut TestAppContext) {
     d.add("A phone", 1);
     d.save_to(&path).unwrap();
     let there = || Devices::load_from(&path).unwrap().devices.len();
-    let mut w = Win::open(cx, "k-phone", Choice::Night, true, vec![], vec![]);
-    go(&mut w, crate::orb::nav::Scope::Phone);
-    tab_to(&mut w, &format!("revoke-{}", d.devices[0].id));
-    key(&mut w, "enter");
-    key(&mut w, "enter");
-    assert_eq!(there(), 1, "it was removed, unasked");
-    wait(READ);
-    key(&mut w, "enter");
-    assert_eq!(there(), 0, "a calm Enter on \"Remove it?\" is dead");
+    for hang in [0, 900] {
+        d.save_to(&path).unwrap();
+        let mut w = Win::open(cx, "k-phone", Choice::Night, true, vec![], vec![]);
+        go(&mut w, crate::orb::nav::Scope::Phone);
+        tab_to(&mut w, &format!("revoke-{}", d.devices[0].id));
+        if !twice(&mut w, "enter", hang) {
+            continue;
+        }
+        assert_eq!(there(), 1, "hangs {hang}: it was removed, unasked");
+        wait(READ);
+        key(&mut w, "enter");
+        assert_eq!(there(), 0, "hangs {hang}: a calm Enter on \"Remove it?\" is dead");
+    }
 }
 
-/// Enter twice on "Delete" of a rule only asks.
+/// Enter twice on "Delete" of a rule only asks, also in a window that hangs in between.
 #[gpui::test]
 fn enter_twice_on_a_rules_delete_only_asks(cx: &mut TestAppContext) {
-    add_rule("Key rule");
-    let mut w = rules_page(cx, "Key rule");
-    tab_to(&mut w, "behavior-delete");
-    key(&mut w, "enter");
-    key(&mut w, "enter");
-    assert_eq!(rules_named("Key rule"), 1, "it was deleted, unasked");
-    wait(READ);
-    key(&mut w, "enter");
-    assert_eq!(rules_named("Key rule"), 0, "a calm Enter on \"Delete it?\" is dead");
+    let _alone = RULES.lock().unwrap_or_else(|e| e.into_inner());
+    for (hang, rule) in [(0, "Key rule"), (900, "Slow key rule")] {
+        add_rule(rule);
+        let mut w = rules_page(cx, rule);
+        tab_to(&mut w, "behavior-delete");
+        if !twice(&mut w, "enter", hang) {
+            continue;
+        }
+        assert_eq!(rules_named(rule), 1, "{rule}: it was deleted, unasked");
+        wait(READ);
+        key(&mut w, "enter");
+        assert_eq!(rules_named(rule), 0, "{rule}: a calm Enter on \"Delete it?\" is dead");
+    }
 }

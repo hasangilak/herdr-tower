@@ -1,0 +1,13 @@
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  Paint   Tools   When   Submit
+
+  Which colour should the garden gate get?
+    1. Dark green (Recommended)
+       It matches the fence and hides the moss.
+    2. Sea blue
+       Brighter, but it needs two more coats and the primer has to dry overnight before anyone can go on with it.
+    3. Leave it
+       Nothing is painted this year.
+  ❯ 4. Type something else
+
+  ↑/↓ to navigate · enter to submit · ctrl+g to edit in Vim · esc to cancel

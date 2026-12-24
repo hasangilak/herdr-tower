@@ -529,6 +529,19 @@ mod tests {
         assert_eq!(got.iter().map(|(l, t)| (l.as_str(), t.as_str())).collect::<Vec<_>>(), want);
     }
 
+    /// What the user is told of an answer that didn't go in is an alert, which a card of the same
+    /// session beside it folds away. Its line under what wasn't sent stays.
+    #[test]
+    fn an_answer_that_was_not_sent_keeps_its_row_beside_a_card() {
+        let entries = vec![
+            json!({ "at": 1_000, "kind": "raised", "id": "d0123456789ab", "session": "t9", "name": "film", "space": "boat", "why": "design", "text": "Shall both go on?" }),
+            json!({ "at": 31_000, "kind": "queue", "status": "not-sent", "session": "t9", "name": "film", "space": "boat", "text": "Not sent: your answer to \"Shall both go on?\" reached docs, but not film (no such session): \"Go on.\"", "record": true }),
+            json!({ "at": 31_000, "kind": "alert", "status": "blocked", "session": "t9", "name": "film", "space": "boat", "text": "Your answer to \"Shall both go on?\" reached docs, but not film (no such session)." }),
+        ];
+        let got: Vec<(What, bool)> = rows(&entries).iter().rev().map(|r| (r.what, r.text.contains("Go on."))).collect();
+        assert_eq!(got, [(What::Raised, false), (What::NotSent, true)]);
+    }
+
     #[test]
     fn the_record_narrows_to_a_space() {
         let rows = rows(&history());

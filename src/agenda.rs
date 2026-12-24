@@ -1043,7 +1043,7 @@ impl Ledger {
             f.write_all(&serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)?;
             f.sync_all()
         })();
-        if let Err(e) = written.and_then(|_| std::fs::rename(&tmp, path)) {
+        if let Err(e) = written.and_then(|_| crate::kept::make_way(path)).and_then(|_| std::fs::rename(&tmp, path)) {
             let _ = std::fs::remove_file(&tmp);
             bail!("saving {}: {e}", path.display());
         }
@@ -2186,6 +2186,10 @@ pub struct Cmd {
     /// tower wrote), not the user's: no request of theirs, whatever they just said.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub ticket: bool,
+    /// requeue: the card the user asked for it on (`sendq::Item::card`), and when that asked last.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub card: String,
+    pub asked_ms: u64,
 }
 
 /// What a command did: its answer, the queue ids to cancel, whether the ledger changed.
@@ -2559,6 +2563,7 @@ fn parked_why(why: &str, session: &str) -> String {
         "replaced" => format!("{session} is another terminal now; the instruction is parked in the queue"),
         "after-cancelled" => "what it waited for was cancelled; it's parked in the queue".into(),
         "start-failed" => "its session couldn't be started; it's parked in the queue".into(),
+        "not-taken" => format!("it was typed into {session} and never reached it; it's parked in the queue"),
         other => format!("parked in the queue ({other})"),
     }
 }

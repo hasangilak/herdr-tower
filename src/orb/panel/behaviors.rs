@@ -17,6 +17,7 @@ use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 
 use super::home::Once as _;
 use super::keys::Reach as _;
+use super::still::Takes;
 use super::{NAVY, PALE, Panel, ROSE, ago, glass};
 use crate::behaviors::{Behavior, Change, Op, Patch};
 
@@ -572,14 +573,16 @@ impl Panel {
                         .when(asking, |el| el.bg(fill(ROSE)).text_color(rgb(NAVY)).font_weight(FontWeight::MEDIUM))
                         .when(!asking, |el| el.text_color(rgb(ROSE)).hover(|s| s.bg(rgba(0xffffff1f))))
                         .child(if asking { "Delete it?" } else { "Delete" })
-                        .on_press(cx.listener(move |this, _, _, cx| {
-                            if this.behaviors.confirm_delete.as_deref() == Some(id2.as_str()) {
+                        .map(|el| match asking {
+                            // (It deletes the rule, and comes up where another button stood: it has to have stood.)
+                            true => self.stands_for(Takes::Beside, el, "behavior-delete", None, "Delete it?", cx, move |this, cx| {
                                 this.behaviors_apply(Op::Remove { id: id2.clone() }, "Deleted.", cx);
-                            } else {
+                            }),
+                            false => el.on_press(cx.listener(move |this, _, _, cx| {
                                 this.behaviors.confirm_delete = Some(id2.clone());
                                 cx.notify();
-                            }
-                        })),
+                            })),
+                        }),
                 )
                 .into_any_element(),
         );

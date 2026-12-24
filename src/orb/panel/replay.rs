@@ -1,6 +1,7 @@
 //! Somebody goes through their cards while the queue changes under them:
-//! they read a card, aim at an answer, and press there 300 ms later. In
-//! between new cards come in, others are settled, and texts come late. It
+//! they read a card, aim at an answer, and press there 300 ms later, by a
+//! click or by its number. In between new cards come in, others are settled,
+//! texts come late, and the open card gets other answers or another PR. It
 //! says how often an answer moved, and what each press did.
 //!
 //! It goes by the clock (a machine that stalls between two steps gives a
@@ -63,11 +64,13 @@ enum Comes {
     Late,
     /// Its answers were read again: another one is the pick.
     Pick,
+    /// The open one asks for something else: other answers, or one more PR to merge.
+    Swap,
     /// Not the queue: what the window says around it (a space's brief and its PRs, a notice).
     Around,
 }
 
-const ALL: [Comes; 9] = [Comes::Urgent, Comes::Late, Comes::Quiet, Comes::Gone, Comes::Around, Comes::Order, Comes::Pick, Comes::Settled, Comes::Around];
+const ALL: [Comes; 11] = [Comes::Urgent, Comes::Late, Comes::Swap, Comes::Quiet, Comes::Gone, Comes::Around, Comes::Order, Comes::Swap, Comes::Pick, Comes::Settled, Comes::Around];
 
 /// Where the cards are gone through.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -163,6 +166,21 @@ impl World {
                     }
                 }
             }
+            Comes::Swap => {
+                self.extra += 1;
+                let n = self.extra as u64;
+                let Some(c) = at.map(|i| &mut self.cards[i]) else { return };
+                if c["kind"] == "merge" {
+                    let mut one = merge("", &[60 + n], 0)["prs"][0].take();
+                    one["note"] = json!("");
+                    c["prs"].as_array_mut().unwrap().push(one);
+                    self.prs.push(pr(60 + n, "dev", "passing"));
+                } else {
+                    for (i, o) in c["options"].as_array_mut().unwrap().iter_mut().enumerate() {
+                        o["label"] = json!(format!("Way {} of plan {n}", i + 1));
+                    }
+                }
+            }
             Comes::Pick => {
                 let Some(c) = at.map(|i| &mut self.cards[i]) else { return };
                 let n = c["options"].as_array().map_or(0, Vec::len);
@@ -215,7 +233,8 @@ fn carried(w: &mut Win) -> Vec<(String, String)> {
                 out.push((r["target"].as_str().unwrap_or("").into(), r["answers"]["label"].as_str().unwrap_or("?").into()));
             }
             if r["cmd"] == "merge_chain" {
-                out.push((r["card"].as_str().unwrap_or("").into(), "Merge".into()));
+                let prs: Vec<&str> = r["prs"].as_array().into_iter().flatten().filter_map(|k| k.as_str()?.rsplit('#').next()).collect();
+                out.push((r["card"].as_str().unwrap_or("").into(), format!("Merging #{}", prs.join(", #"))));
             }
         }
     });
@@ -356,6 +375,7 @@ pub(super) fn round(cx: &mut TestAppContext, look: Choice, at: Where, seed: usiz
         let pick = (k + seed) % n;
         let (place, words) = (list_of[pick].place.clone(), list_of[pick].words.clone());
         let Some(read) = bring(&mut w, &place, list, floor) else { continue };
+        let read_prs = w.about();
         // Reading, the pointer over the card: something may come in.
         w.cx.simulate_mouse_move(list, None, gpui::Modifiers::default());
         wait(500);
@@ -375,10 +395,10 @@ pub(super) fn round(cx: &mut TestAppContext, look: Choice, at: Where, seed: usiz
             told.lines.push(format!("{look:?} seed {seed}: {id} was replaced while it was read"));
             continue;
         }
-        let Some(i) = offers(&mut w).iter().position(|o| o.words == words) else { continue };
-        let place = offers(&mut w)[i].place.clone();
-        let moved_read = w.at(&place).is_none_or(|b| far(&b, &read));
-        let Some(aim) = bring(&mut w, &place, list, floor) else { continue };
+        let there = offers(&mut w).iter().find(|o| o.words == words).map(|o| o.place.clone());
+        let moved_read = there.as_ref().is_some_and(|p| w.at(p).is_none_or(|b| far(&b, &read)));
+        // (Another answer stands there by now: they press where they read theirs, without looking again.)
+        let Some(aim) = there.map_or(Some(read), |p| bring(&mut w, &p, list, floor)) else { continue };
         let spot = aim.center();
         let all = std::env::var_os("REPLAY_ALL").is_some();
         if moved_read {
@@ -413,7 +433,8 @@ pub(super) fn round(cx: &mut TestAppContext, look: Choice, at: Where, seed: usiz
             }
             *told.by.entry(format!("{late:?}")).or_default() += 1;
         }
-        w.click(spot, 1, 0);
+        let key = (k + seed) % 4 == 3;
+        if key { w.number(pick + 1) } else { w.click(spot, 1, 0) }
         let mut did = since(&mut w, &done);
         // Every third time a second press comes right behind it, where the first was.
         if k % 3 == 1 {
@@ -423,7 +444,9 @@ pub(super) fn round(cx: &mut TestAppContext, look: Choice, at: Where, seed: usiz
             w.click(spot, 1, 0);
             did = since(&mut w, &done);
         }
-        let meant = |(card, said): &(String, String)| if id == "d3" || id == "d6" { card == &id || card.contains('#') } else { card == &id && said == &words };
+        // (A merge: of the PRs the card named when it was read, and no other.)
+        let read_all = |list: &str| list.split('#').skip(1).all(|n| n.trim_matches([',', ' ']).parse().is_ok_and(|n| read_prs.contains(&n)));
+        let meant = |(card, said): &(String, String)| if id == "d3" || id == "d6" { (card == &id || card.contains('#')) && read_all(card) && read_all(said) } else { card == &id && said == &words };
         match did.as_slice() {
             [] => {
                 told.nothing += 1;
@@ -432,7 +455,7 @@ pub(super) fn round(cx: &mut TestAppContext, look: Choice, at: Where, seed: usiz
             list if list.iter().all(meant) => told.right += 1,
             list => {
                 told.wrong += 1;
-                told.lines.push(format!("{look:?} seed {seed}, {late:?} 150 ms before the press: meant {id} “{words}”, did {list:?}"));
+                told.lines.push(format!("{look:?} seed {seed}, {late:?} 150 ms before the press: meant {id} “{words}” {read_prs:?} (key {key}), did {list:?}"));
             }
         }
         if all {
