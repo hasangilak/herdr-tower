@@ -916,7 +916,9 @@ card, means the card is still the user's but not now. Holding it
   - `decisions.json` can't be read: every PR open then may be on hold, so they
     are all the user's to merge, and say why (`Book::holds_lost`,
     `Pr::held_unknown`). That stays so, over a restart too, until `prs.json` has
-    it: on a full disk that can be a while.
+    it: on a full disk that can be a while. A hold and a dismissed card count as
+    long in the same way: `decisions.json` keeps which PRs it was
+    (`Book::marks_owed`), also once the card is back to waiting. A press ends it.
 - **One PR alone** ("don't merge #12 yet", said in the chat): `tower pr hold
   <pr> --reason "<their words>"` (`Book::hold_pr`), wherever it stands: with no
   card (a draft, a review at work, one the tower is on its way to merge), on a

@@ -459,10 +459,35 @@ impl Decisions {
         }
     }
 
+    /// The holds that the PRs' own file may not have yet (`Book::marks_owed`).
+    pub fn marks_owed(&self) -> std::collections::BTreeMap<String, crate::decisions::Mark> {
+        lock(&self.book).marks_owed.clone()
+    }
+
+    /// The merges of `keys` are on hold since `since_ms`, or their card was dismissed then (`wiped`), and the PRs' file
+    /// couldn't be written with it: kept here meanwhile.
+    pub fn owe_marks(&self, keys: &[String], since_ms: u64, wiped: bool) {
+        let new = |b: &crate::decisions::Book| keys.iter().filter(|k| b.marks_owed.get(*k).is_none_or(|m| m.since_ms < since_ms)).cloned().collect::<Vec<_>>();
+        if !new(&lock(&self.book)).is_empty() {
+            self.change(|b, _| {
+                for k in new(b) {
+                    b.marks_owed.insert(k, crate::decisions::Mark { since_ms, wiped });
+                }
+            });
+        }
+    }
+
+    /// The PRs' file has these by now.
+    pub fn marks_kept(&self, kept: &std::collections::BTreeMap<String, crate::decisions::Mark>) {
+        if !kept.is_empty() {
+            self.change(|b, _| b.marks_owed.retain(|k, m| kept.get(k) != Some(m)));
+        }
+    }
+
     /// The user pressed at `at_ms` to merge these PRs: their card is on hold no longer.
     pub(super) fn pressed(&self, keys: &[String], at_ms: u64) {
-        let any = lock(&self.book).open.iter().any(Decision::held);
-        if any {
+        let any = |b: &crate::decisions::Book| !b.marks_owed.is_empty() || b.open.iter().any(Decision::held);
+        if any(&lock(&self.book)) {
             for d in self.change(|b, _| b.pressed(keys, at_ms)) {
                 eprintln!("[decisions] {} is on hold no longer: they pressed to merge it: {}", d.id, d.title);
                 record_hold(&d, "you pressed to merge it");

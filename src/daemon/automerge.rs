@@ -2338,6 +2338,71 @@ mod tests {
         }
     }
 
+    /// The user holds a merge, or dismisses its card, while the PRs' file can't be written, and lets the card go again: the
+    /// merge waits for their press all the same, also after a new start. That press ends it, also when it comes first.
+    #[test]
+    fn a_hold_is_kept_until_the_prs_file_has_it() {
+        for (n, (how, writes_again, pressed)) in [("held", false, false), ("dismissed", false, false), ("known late", false, false), ("held", true, false), ("dismissed", true, false), ("held", false, true)].into_iter().enumerate() {
+            let what = format!("{how}, writes again {writes_again}, pressed {pressed}");
+            let gh = fake_gh(&format!("hold-owed-{n}"));
+            serve(&gh, 61, "dev", &["src/Cart.tsx"], "s1");
+            let k = "o/app#61".to_string();
+            let prs = found(&gh, 61, &ui(), true);
+            pass_all(&prs, &k);
+            let file = prs.path().to_path_buf();
+            let was = std::fs::read(&file).unwrap();
+            if how == "known late" {
+                // (On hold by a tower that put that on no PR.)
+                let shared = super::super::Shared::new(crate::daemon::state::State::new("off", "test", "test"));
+                let cards = super::super::decisions::Decisions::at(shared, gh.with_file_name("decisions.json"));
+                cards.sync_prs(&prs.list());
+                cards.hold(&cards.merge_card(), "not now", "mac").unwrap();
+            }
+            std::fs::remove_file(&file).unwrap();
+            std::fs::create_dir(&file).unwrap();
+            let (cards, _, _) = with_cards(&gh, &prs);
+            if how != "known late" {
+                // Every open one is a card here: it is about whether it is merged, not about who is asked.
+                cards.sync_prs(&prs.list());
+            }
+            let id = cards.merge_card();
+            match how {
+                "held" => drop(cards.hold(&id, "not now", "mac").unwrap()),
+                "dismissed" => {
+                    let asks = super::super::asks::Asks::new(super::super::Shared::new(crate::daemon::state::State::new("off", "test", "test")), Default::default(), "normal");
+                    cards.dismiss_with(&id, &asks).unwrap();
+                }
+                _ => {}
+            }
+            if how != "dismissed" {
+                cards.unhold(&id, "you let it go from hold").unwrap();
+            }
+            // (Looked at again meanwhile: it isn't there yet.)
+            super::super::sync_merges_as(&cards, &prs, true);
+            assert!(!prs.saved() && prs.get(&k).unwrap().held_ms.is_some() && cards.marks_owed().get(&k).is_some_and(|m| m.wiped == (how == "dismissed")), "{what}");
+            if pressed {
+                let now = crate::history::now_ms();
+                cards.pressed(std::slice::from_ref(&k), now);
+                prs.let_go(&k, now);
+                assert!(cards.marks_owed().is_empty(), "{what}");
+            }
+            std::fs::remove_dir(&file).unwrap();
+            if writes_again {
+                prs.save_again();
+                super::super::sync_merges_as(&cards, &prs, true);
+                assert!(prs.saved() && cards.marks_owed().is_empty(), "{what}");
+            } else {
+                std::fs::write(&file, &was).unwrap();
+            }
+            // A new start.
+            let prs = Prs::at(file, gh.clone());
+            let (cards, _, m) = with_cards(&gh, &prs);
+            assert!(cards.marks_owed().is_empty(), "{what}: their file has it");
+            assert_eq!((prs.get(&k).unwrap().held_ms.is_some(), m.tick().is_empty()), (!pressed, !pressed), "{what}");
+            assert_eq!(calls(&gh).contains("pr merge"), pressed, "{what}: {}", calls(&gh));
+        }
+    }
+
     /// The cards can't be read at the start: every open PR may be on hold, so none is merged by itself, before that is on
     /// them and after. One found later isn't touched by it.
     #[test]

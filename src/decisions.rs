@@ -519,6 +519,16 @@ impl Stood {
     }
 }
 
+/// A hold that a PR's own file doesn't have yet (`Book::marks_owed`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Mark {
+    pub since_ms: u64,
+    /// The user dismissed its merge card.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub wiped: bool,
+}
+
 /// What a card says of an answer of the user's that stopped on its way in (`Book::answer_stopped`).
 const STOPPED: &str = "didn't go in";
 
@@ -2643,6 +2653,11 @@ pub struct Book {
     /// held until that is on the PRs (`Prs::holds_unknown`) and in their file.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub holds_lost: bool,
+    /// PRs whose merge the user held, and their own file couldn't be written with it: it goes on them from here once
+    /// more, also after a new start, until that file has it or the user presses for them. Their card may have let go
+    /// of it long since.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub marks_owed: BTreeMap<String, Mark>,
     /// With `holds_lost`: it is on the PRs, and their file may not have it yet. (Not again on one the user pressed for
     /// since. After a new start it is.)
     #[serde(skip)]
@@ -3651,6 +3666,7 @@ impl Book {
 
     /// What asks for the merge of `keys` and was on hold by `at_ms` holds them no longer.
     fn asks_let_go(&mut self, keys: &[String], at_ms: u64) {
+        self.marks_owed.retain(|k, m| m.since_ms > at_ms || !keys.contains(k));
         for d in self.open.iter_mut().filter(|d| d.asks_on_hold()) {
             let Some(h) = d.hold.as_mut().filter(|h| h.since_ms <= at_ms) else { continue };
             h.merges = h.merges.take().map(|m| m.into_iter().filter(|k| !keys.contains(k)).collect::<Vec<_>>()).filter(|m| !m.is_empty());
@@ -7974,6 +7990,17 @@ mod tests {
             b.hold_over(&id, &[own(7), own(8)], "not yet", "mac", at + 2 * MIN).unwrap();
             assert_eq!(b.open.len(), 2, "{dismissed}");
         }
+    }
+
+    /// A hold that the PRs' file still lacks ends with a press for that PR, and only with one that came after it.
+    #[test]
+    fn a_press_ends_only_the_kept_holds_before_it() {
+        let mark = |since_ms| Mark { since_ms, wiped: false };
+        let mut b = Book { marks_owed: [("o/r#7".to_string(), mark(5)), ("o/r#8".to_string(), mark(5)), ("o/r#9".to_string(), mark(7))].into(), ..Default::default() };
+        b.pressed(&["o/r#7".into(), "o/r#9".into()], 6);
+        assert_eq!(b.marks_owed.keys().map(String::as_str).collect::<Vec<_>>(), ["o/r#8", "o/r#9"]);
+        b.unhold_pr("o/r#9", 8);
+        assert_eq!(b.marks_owed.keys().map(String::as_str).collect::<Vec<_>>(), ["o/r#8"]);
     }
 
     /// That an answer didn't go in is on its card until one does. What else the card says stays.

@@ -209,7 +209,7 @@ impl Files {
         }
         self.prs.save_again();
         // (Their file has all of it by now, and with it what only the cards' file kept until then.)
-        if self.decisions.holds_lost() && self.prs.saved() {
+        if (self.decisions.holds_lost() || !self.decisions.marks_owed().is_empty()) && self.prs.saved() {
             (self.known)();
         }
         self.reviews.save_again();
@@ -334,6 +334,32 @@ mod tests {
         files.look(&mut w, 10_000);
         assert_eq!((files.decisions.holds_lost(), known.load(Ordering::SeqCst)), (false, 1));
         assert!(Prs::at(file, "/usr/bin/false".into()).get("acme/shop#7").unwrap().held_unknown);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same of a hold that only the cards' file has, long after its card let go of it.
+    #[test]
+    fn a_hold_the_prs_file_lacks_is_written_there_as_soon_as_it_can_be() {
+        let dir = std::env::temp_dir().join(format!("tower-unread-owed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ui")).unwrap();
+        let file = dir.join("ui/prs.json");
+        std::fs::write(&file, br#"{"prs": [{"repo": "acme/shop", "number": 7, "state": "open"}]}"#).unwrap();
+        let decisions = Decisions::at(Shared::new(State::new("off", "test", "test")), dir.join("decisions.json"));
+        let (files, known) = files(&dir, decisions, |d, p| crate::daemon::sync_merges_as(d, p, true));
+        let (mut w, k): ([Watch; 3], _) = (Default::default(), ["acme/shop#7".to_string()]);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        files.prs.hold_merging(&k, 5);
+        files.decisions.owe_marks(&k, 5, false);
+        files.decisions.owe_marks(&k, 4, true);
+        files.look(&mut w, 0);
+        assert_eq!((files.decisions.marks_owed()[&k[0]].since_ms, known.load(Ordering::SeqCst)), (5, 0));
+        std::fs::remove_dir(&file).unwrap();
+        files.look(&mut w, 5_000);
+        files.look(&mut w, 10_000);
+        assert_eq!((files.decisions.marks_owed().len(), known.load(Ordering::SeqCst)), (0, 1));
+        assert_eq!(Prs::at(file, "/usr/bin/false".into()).get("acme/shop#7").unwrap().held_ms, Some(5));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

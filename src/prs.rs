@@ -2126,6 +2126,11 @@ impl Prs {
         self.hold_for(keys, since_ms, false, HeldAs::Hold)
     }
 
+    /// One of the two: on hold, or their card dismissed (`wiped`).
+    pub fn hold_as(&self, keys: &[String], since_ms: u64, wiped: bool) -> Vec<String> {
+        if wiped { self.dismissed_merging(keys, since_ms) } else { self.hold_merging(keys, since_ms) }
+    }
+
     /// The same when they dismissed the merge card of these PRs: none of them goes in behind their back.
     pub fn dismissed_merging(&self, keys: &[String], at_ms: u64) -> Vec<String> {
         self.hold_for(keys, at_ms, false, HeldAs::Dismissed)

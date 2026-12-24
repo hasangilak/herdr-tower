@@ -103,7 +103,10 @@ impl Merges {
             return;
         }
         // (On the PRs first, as `stop` does.)
-        if h.wiped { self.prs.dismissed_merging(&keys, h.since_ms) } else { self.prs.hold_merging(&keys, h.since_ms) };
+        self.prs.hold_as(&keys, h.since_ms, h.wiped);
+        if !self.prs.saved() {
+            self.decisions.owe_marks(&keys, h.since_ms, h.wiped);
+        }
         let running = {
             let mut l = lock(&self.chains);
             let has = |c: &Chain| c.card == d.id || c.links.iter().any(|x| !x.step.done() && keys.contains(&x.key));

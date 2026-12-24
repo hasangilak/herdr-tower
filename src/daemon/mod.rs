@@ -998,6 +998,13 @@ fn sync_merges_as(decisions: &decisions::Decisions, prs: &crate::prs::Prs, on: b
         }
         decisions.mark_holds(prs.saved());
     }
+    let owed = decisions.marks_owed();
+    for (k, m) in &owed {
+        prs.hold_as(std::slice::from_ref(k), m.since_ms, m.wiped);
+    }
+    if prs.saved() {
+        decisions.marks_kept(&owed);
+    }
     // (Before what is asked there goes into the merge card its PR gets now.)
     for (keys, since) in decisions.held_among(&prs.list()) {
         prs.hold_merging(&keys, since);
@@ -1006,6 +1013,9 @@ fn sync_merges_as(decisions: &decisions::Decisions, prs: &crate::prs::Prs, on: b
     // What a card on hold has is held, those too that weren't known when it was put there, or that an older tower's card has.
     for (keys, since) in decisions.held_merges() {
         prs.hold_merging(&keys, since);
+        if !prs.saved() {
+            decisions.owe_marks(&keys, since, false);
+        }
     }
 }
 
