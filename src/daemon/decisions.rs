@@ -199,7 +199,10 @@ impl Decisions {
     /// `says`, the answer to a hold or a dismissal of a merge; and that no file has that yet, where this one couldn't be
     /// written nor the PRs' (`owe_marks`): a tower that stops before it can be wouldn't know it at its next start.
     fn and_kept(&self, says: String) -> String {
-        let nowhere = self.unkept.load(std::sync::atomic::Ordering::SeqCst) && !lock(&self.book).marks_owed.is_empty();
+        let nowhere = self.unkept.load(std::sync::atomic::Ordering::SeqCst) && {
+            let b = lock(&self.book);
+            !b.marks_owed.is_empty() || !b.holds_ahead.is_empty()
+        };
         [says.as_str(), if nowhere { NOWHERE } else { "" }].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
     }
 
@@ -435,7 +438,39 @@ impl Decisions {
     /// The merge of `pr` is on hold, on its card or on what a session asks. (Asked right before a merge
     /// goes out: it is here a moment before it is on the PR itself.)
     pub fn holds_merge(&self, pr: &Pr) -> bool {
-        lock(&self.book).open.iter().any(|d| d.holds(pr))
+        let b = lock(&self.book);
+        b.open.iter().any(|d| d.holds(pr)) || b.ahead(&pr.key()).is_some()
+    }
+
+    /// The hold on `k` from before the tower knew that PR (`Book::holds_ahead`).
+    pub fn ahead(&self, k: &str) -> Option<decisions::Ahead> {
+        lock(&self.book).ahead(k).cloned()
+    }
+
+    /// `tower pr hold` of a PR that the tower doesn't know yet: their `words` are kept, and count from the moment it is
+    /// there, for whoever is about to merge it (`holds_merge`), before a card has them (`turned_up`).
+    pub fn hold_ahead(&self, k: &str, words: &str, by: &str) -> Value {
+        let reason = words.split_whitespace().collect::<Vec<_>>().join(" ");
+        self.change(|b, now| b.holds_ahead.insert(k.to_lowercase(), decisions::Ahead { pr: k.into(), reason: reason.clone(), by: by.into(), since_ms: now }));
+        eprintln!("[decisions] {k} is on hold as soon as it is known ({by}): \"{reason}\"");
+        json!({ "pr": k, "ahead": true, "reason": reason, "says": self.and_kept(String::new()) })
+    }
+
+    /// Those of `prs` that they held before the tower knew them are on hold on a card from now on, as if said now. One
+    /// that is over by then needs none.
+    pub(super) fn turned_up(&self, prs: &[Pr]) {
+        if lock(&self.book).holds_ahead.is_empty() {
+            return;
+        }
+        for pr in prs {
+            let Some(a) = self.ahead(&pr.key()) else { continue };
+            if !pr.open() {
+                eprintln!("[decisions] {} is {} already: nothing is left of it to hold", pr.key(), pr.state);
+                self.change(|b, _| b.holds_ahead.remove(&pr.key().to_lowercase()));
+            } else if let Err(e) = self.hold_pr(pr, &a.reason, &a.by) {
+                eprintln!("[decisions] {} is held by what they said before it was known, and has no card yet: {e}", pr.key());
+            }
+        }
     }
 
     /// `held_merges`, with what is asked there looked up among `prs` first.
@@ -1211,6 +1246,14 @@ impl Decisions {
         // Answers that wait for their session's turn to end: each can be taken back.
         let waiting: Vec<Value> = self.shared.with(|s| s.answers_waiting.clone()).into_iter().filter(|v| space.is_none() || v["space"].as_str().is_some_and(|s| space.as_deref().is_some_and(|w| w.eq_ignore_ascii_case(s)))).collect();
         let mut v = json!({ "space": space, "count": list.len(), "decisions": list, "on_hold": held, "answers_waiting": waiting });
+        // (Of no space yet, so listed in each.)
+        if !b.holds_ahead.is_empty() {
+            v["holds_ahead"] = json!(b.holds_ahead.values().collect::<Vec<_>>());
+        }
+        let unkept = self.unkept.load(std::sync::atomic::Ordering::SeqCst);
+        if unkept && !(b.marks_owed.is_empty() && b.holds_ahead.is_empty()) {
+            v["unkept"] = NOWHERE.into();
+        }
         if all {
             // Those that are over go without all there was to read (each may be pages long): one of them by its id has it.
             let over = |d: &Decision| {
@@ -2007,7 +2050,7 @@ impl Decisions {
 }
 
 /// What the user hears of a hold or a dismissal that no file could take yet.
-pub(super) const NOWHERE: &str = "It couldn't be written down yet (is the disk full?): it counts while this tower runs, and is written once there is room. If the tower stops before that, say it again.";
+pub(super) const NOWHERE: &str = "It couldn't be written down yet (is the disk full?): it counts while this tower runs, and is written once there is room. If the tower stops before that, it is lost: say it again then.";
 
 /// What dismissing the decision `id` answers.
 fn dismissed(id: &str, state: State, says: &str) -> Value {

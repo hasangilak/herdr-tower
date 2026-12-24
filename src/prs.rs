@@ -1768,6 +1768,10 @@ struct File {
     /// When the user went on without the file before this one (`Prs::go_on_without`; 0: they never did).
     #[serde(skip_serializing_if = "is_zero")]
     anew_ms: u64,
+    /// When it last wasn't known which merges are on hold (`Prs::holds_unknown`; 0: always known). A PR from before then
+    /// that is found later may be one of them: they can hold one that isn't known here.
+    #[serde(skip_serializing_if = "is_zero")]
+    holds_lost_ms: u64,
 }
 
 /// What changed, for whoever listens (the phones' `pr` event, the chat).
@@ -1873,6 +1877,8 @@ pub struct Prs {
     out: Arc<Mutex<Vec<String>>>,
     /// `File::anew_ms`.
     anew_ms: Arc<AtomicU64>,
+    /// `File::holds_lost_ms`.
+    holds_lost_ms: Arc<AtomicU64>,
     /// When the user last let go of a PR's hold (`let_go`). Only for a look that began before (`hold_for`).
     let_gos: Arc<Mutex<BTreeMap<String, u64>>>,
 }
@@ -1958,6 +1964,7 @@ impl Prs {
             path,
             gh,
             anew_ms: Arc::new(AtomicU64::new(f.anew_ms)),
+            holds_lost_ms: Arc::new(AtomicU64::new(f.holds_lost_ms)),
             inner: Arc::new(Mutex::new(of_file(f))),
             version: Arc::default(),
             on_change: Arc::default(),
@@ -1998,6 +2005,7 @@ impl Prs {
         match crate::kept::read::<File>(&self.path) {
             Ok(f) => {
                 self.anew_ms.fetch_max(f.anew_ms, Ordering::SeqCst);
+                self.holds_lost_ms.fetch_max(f.holds_lost_ms, Ordering::SeqCst);
                 *all = of_file(f);
             }
             Err(e) => {
@@ -2141,8 +2149,14 @@ impl Prs {
         self.hold_for(keys, at_ms, false, HeldAs::Dismissed)
     }
 
-    /// The same for every open PR when the cards on hold couldn't be read: what isn't known counts as held.
+    /// The same for every open PR when the cards on hold couldn't be read: what isn't known counts as held. One from
+    /// before then that is found later as well (`found_as`).
     pub fn holds_unknown(&self, now: u64) -> Vec<String> {
+        {
+            let all = self.lock();
+            self.holds_lost_ms.fetch_max(now, Ordering::SeqCst);
+            self.save(&all);
+        }
         let new: Vec<String> = self.list().iter().filter(|p| p.held_ms.is_none()).map(Pr::key).collect();
         self.hold_for(&new, now, true, HeldAs::Hold)
     }
@@ -2501,6 +2515,21 @@ impl Prs {
         }
     }
 
+    /// `repo` as the PRs here have it (the one with number `n` first): GitHub takes it in any case, and a PR that is here
+    /// twice would be merged under the one name while they hold it under the other.
+    fn spelled(&self, repo: &str, n: u64) -> String {
+        let all = self.lock();
+        let same = |p: &&Pr| p.repo.eq_ignore_ascii_case(repo);
+        let as_said = all.values().any(|p| p.repo == repo && p.number == n);
+        let here = || all.values().filter(same).find(|p| p.number == n).or_else(|| all.values().find(same));
+        if as_said { repo.into() } else { here().map_or(repo.into(), |p| p.repo.clone()) }
+    }
+
+    /// The key that PR `n` of `repo` has here, or gets.
+    pub fn key_of(&self, repo: &str, n: u64) -> String {
+        key(&self.spelled(repo, n), n)
+    }
+
     /// All that is known of the PRs is in their file: the next start knows it too.
     pub fn saved(&self) -> bool {
         !self.unsaved.load(Ordering::SeqCst) && self.unread().is_none()
@@ -2523,7 +2552,7 @@ impl Prs {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let f = File { prs: all.values().cloned().collect(), anew_ms: self.anew_ms.load(Ordering::SeqCst) };
+        let f = File { prs: all.values().cloned().collect(), anew_ms: self.anew_ms.load(Ordering::SeqCst), holds_lost_ms: self.holds_lost_ms.load(Ordering::SeqCst) };
         // Written beside the watched folder, then moved in: the orb wakes once.
         // Its own name each time: stores in one process (the tests') never move each other's in.
         static WRITES: AtomicU64 = AtomicU64::new(0);
@@ -2694,7 +2723,7 @@ impl Prs {
         let owner = self.on_owner.get().filter(|_| mention);
         let mut open = vec![];
         for (repo, n) in found {
-            let k = key(repo, *n);
+            let (repo, k) = (&self.spelled(repo, *n), self.key_of(repo, *n));
             if let Some(mut pr) = self.get(&k) {
                 // Another's (as far as the tower knew): moved to this one if its own `gh pr create` opened it.
                 if pr.open()
@@ -2760,8 +2789,12 @@ impl Prs {
                 Ok(v) => {
                     apply_gh(&mut pr, &v);
                     // From before the file with the user's stops was put aside: they may have stopped this one.
-                    if anew > 0 && v["createdAt"].as_str().and_then(crate::releases::ms_of_iso).is_none_or(|at| at <= anew) {
+                    let from_before = |then: u64| then > 0 && v["createdAt"].as_str().and_then(crate::releases::ms_of_iso).is_none_or(|at| at <= then);
+                    if from_before(anew) {
                         (pr.stopped_ms, pr.stopped_as) = (Some(now), StoppedAs::Unknown);
+                    }
+                    if from_before(self.holds_lost_ms.load(Ordering::SeqCst)) {
+                        (pr.held_ms, pr.held_unknown) = (Some(now), true);
                     }
                 }
                 Err(e) => {
@@ -2853,7 +2886,7 @@ impl Prs {
     /// nobody told it merged. The PR, and what was done: `tracked`,
     /// `recorded` (merged), `moved` or `already`.
     pub fn track(&self, repo: &str, n: u64, session: &str, name: &str, space: Option<&str>) -> Result<(Pr, &'static str)> {
-        let k = key(repo, n);
+        let (repo, k) = (&*self.spelled(repo, n), self.key_of(repo, n));
         if self.get(&k).is_none()
             && let Some(why) = self.shut()
         {
@@ -4389,6 +4422,17 @@ remote:   https://github.com/acme/shop/pull/new/feat/titles", "2026-12-11T10:55:
     /// `prs.json` can't be read as the tower starts: no PR is known, so none is
     /// taken in, moved or merged, and the file stays as it is. Once it reads,
     /// what the user said stands, and a PR found meanwhile comes in.
+    /// That the merges on hold were lost once is known again as soon as the file reads.
+    #[test]
+    fn a_file_that_reads_again_says_when_the_holds_were_lost() {
+        let (prs, ui, good, _) = unread_store("unread-lost", crate::kept::tests::WAYS[0]);
+        let mut v: Value = serde_json::from_slice(good.as_ref()).unwrap();
+        v["holds_lost_ms"] = 7.into();
+        crate::kept::tests::mend(&path_in(&ui), v.to_string().as_ref());
+        assert!(prs.read_again());
+        assert_eq!(prs.holds_lost_ms.load(Ordering::SeqCst), 7);
+    }
+
     #[test]
     fn a_store_that_cant_be_read_is_never_begun_anew() {
         use crate::kept::tests::{WAYS, held, mend};

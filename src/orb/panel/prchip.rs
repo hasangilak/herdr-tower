@@ -423,7 +423,17 @@ impl Panel {
             }
             MergeAct::Stop(id) => {
                 let req = crate::protocol::Request::MergeChain { action: "stop".into(), id, card: card.clone(), prs: vec![], shown: Default::default(), by: String::new() };
-                cx.background_executor().spawn(async move { drop(crate::protocol::send(&req)) }).detach();
+                let task = cx.background_executor().spawn(async move { crate::protocol::send(&req) });
+                cx.spawn(async move |this, cx| {
+                    let says = task.await.map(|r| r.says()).unwrap_or_default();
+                    if !says.is_empty() {
+                        let _ = this.update(cx, |this, cx| {
+                            this.tower.update(cx, |t, _| t.deck.note(&card, says, crate::history::now_ms()));
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
             MergeAct::Go(k, anyway) => match self.tower.read(cx).prs.get(&k).cloned() {
                 // (By its line: at the commit and into the base that the card shows, whatever came since.)

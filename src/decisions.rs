@@ -529,6 +529,18 @@ pub struct Mark {
     pub wiped: bool,
 }
 
+/// A hold on a PR that the tower doesn't know yet (`Book::holds_ahead`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Ahead {
+    /// `owner/repo#n`, as they named it.
+    pub pr: String,
+    /// The user's words.
+    pub reason: String,
+    pub by: String,
+    pub since_ms: u64,
+}
+
 /// What a card says of an answer of the user's that stopped on its way in (`Book::answer_stopped`).
 const STOPPED: &str = "didn't go in";
 
@@ -2664,6 +2676,10 @@ pub struct Book {
     /// of it long since.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub marks_owed: BTreeMap<String, Mark>,
+    /// What the user doesn't want merged yet of PRs that the tower didn't know when they said it, by their key in small
+    /// letters. It counts from the moment such a PR is there (`ahead`), and goes onto a card of its own (`hold_pr`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub holds_ahead: BTreeMap<String, Ahead>,
     /// With `holds_lost`: it is on the PRs, and their file may not have it yet. (Not again on one the user pressed for
     /// since. After a new start it is.)
     #[serde(skip)]
@@ -3674,6 +3690,7 @@ impl Book {
     /// What asks for the merge of `keys` and was on hold by `at_ms` holds them no longer.
     fn asks_let_go(&mut self, keys: &[String], at_ms: u64) {
         self.marks_owed.retain(|k, m| m.since_ms > at_ms || !keys.contains(k));
+        self.holds_ahead.retain(|k, a| a.since_ms > at_ms || !keys.iter().any(|p| p.to_lowercase() == *k));
         for d in self.open.iter_mut().filter(|d| d.asks_on_hold()) {
             let Some(h) = d.hold.as_mut().filter(|h| h.since_ms <= at_ms) else { continue };
             h.merges = h.merges.take().map(|m| m.into_iter().filter(|k| !keys.contains(k)).collect::<Vec<_>>()).filter(|m| !m.is_empty());
@@ -4498,7 +4515,15 @@ impl Book {
         let d = self.open.iter_mut().find(|d| d.id == id).expect("open");
         // (Under its own key: another PR of its space that waits by then is no part of what they said.)
         (d.key, d.again) = (key, None);
-        self.hold(&id, reason, by, now)
+        let d = self.hold(&id, reason, by, now)?;
+        // (Said before the PR was there: this card has it now.)
+        self.holds_ahead.remove(&k.to_lowercase());
+        Ok(d)
+    }
+
+    /// What they said of `pr` before the tower knew it, and no card has yet.
+    pub fn ahead(&self, k: &str) -> Option<&Ahead> {
+        self.holds_ahead.get(&k.to_lowercase())
     }
 
     /// `tower pr unhold`: the user said that `k` may go in after all, so nothing here holds it any more. Its card waits for
@@ -5098,6 +5123,21 @@ pub fn takers<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What they said of a PR before it was known is found in any letters. Their press lets go of what was said before
+    /// it, and not of what came after.
+    #[test]
+    fn what_was_said_of_a_pr_not_known_yet_is_found_and_let_go() {
+        let mut b = Book::default();
+        b.holds_ahead.insert("o/app#62".into(), Ahead { pr: "o/app#62".into(), reason: "not yet".into(), since_ms: 100, ..Default::default() });
+        assert!(b.ahead("O/App#62").is_some() && b.ahead("o/app#6").is_none());
+        b.asks_let_go(&["O/App#62".into()], 99);
+        assert!(b.ahead("o/app#62").is_some(), "said after that press");
+        b.asks_let_go(&["o/app#61".into()], 100);
+        assert!(b.ahead("o/app#62").is_some(), "another one");
+        b.asks_let_go(&["O/App#62".into()], 100);
+        assert!(b.holds_ahead.is_empty());
+    }
 
     /// A merge ask is the user's merge and nothing before it: not one the
     /// session does itself once the user said yes to something else.

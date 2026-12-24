@@ -854,7 +854,8 @@ is asked for, and `state.json` carries them marked `muted: true`.
   before: only words from then on answer the card.
   `unhold`: the same since it was put on hold; a tower also when what it
   waited for is done (`--why`). `tower pr hold` goes by the rule of `hold`,
-  since the tower knows the PR. `tower pr unhold` only by what they said since
+  since the tower knows the PR (one it doesn't know yet: any time before).
+  `tower pr unhold` only by what they said since
   it was held (`--reason "<their words>"` gives it), also for a tower: the PR
   may be merged by itself then. Anything else is refused in one sentence
   (`ok: false`), and the card stays. The tower's own answers
@@ -928,9 +929,20 @@ card, means the card is still the user's but not now. Holding it
     its own (`merge:<space>:<repo> #12`): what it was on a card with stays there
     as it is, and a PR that comes later is no part of it. A "Merge all" that has
     it stops.
-  - `#12` alone is the caller's own PR, else the one in its space, else the only
-    open one with that number. Several: refused, and they are named. One the
-    tower doesn't know: refused, with how it gets to know it.
+  - Which PR a name means (`daemon::named`): its key, its link, `repo#12`, or
+    `#12`, in any case. `#12` alone is the caller's own open PR, else those in its
+    space, else any, and the one of the repo it runs in. Where more than one fits,
+    each of them is on hold and named, until they say which one they mean; let go
+    is only one that is clear. When it isn't clear which repo is meant, it is
+    refused: name the repo.
+  - One that the tower doesn't know yet: their words are kept with its repo and its
+    number (`Book::holds_ahead`), and count from the moment it is there
+    (`Decisions::holds_merge`), before a card has them (`turned_up`). `tower
+    decisions` lists them apart. When `decisions.json` can't be read, a PR from
+    before then that turns up later counts as held as well.
+  - Several in one command (`tower pr hold #12 #13 --reason "…"`): each is held and
+    named. One that can't be is named with why, and the command fails; the others
+    are held. What looks like a PR is no part of their words.
   - It ends with the user's press, or with `tower pr unhold <pr>`: they said it
     may go in. Then nothing holds it any more, neither the mark on the PR
     (`Prs::let_go`) nor what a session asked (`Book::unhold_pr`): the tower

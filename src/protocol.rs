@@ -447,8 +447,9 @@ pub enum Request {
     },
     /// A decision put on hold (`reason`: the user's words, may be empty),
     /// or let go from hold (`unhold`; `reason`: what brought it back). `id`
-    /// may be a PR's key too (`tower pr hold`): that PR isn't merged yet, card
-    /// or not; let go, it goes its way again (`reason`: the user's words). `by`:
+    /// may name a PR too (`tower pr hold`, `daemon::named`): that PR isn't merged
+    /// yet, card or not, known by now or not; let go, it goes its way again
+    /// (`reason`: the user's words). `by`:
     /// who (`mac`, `phone:<device>`); none: the caller's terminal (`from`)
     /// says (a brain's name), else `cli`.
     Hold {

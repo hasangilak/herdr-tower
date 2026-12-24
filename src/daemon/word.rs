@@ -311,6 +311,13 @@ fn pr_waits(p: &crate::prs::Pr) -> Waits {
     if p.open() { Waits::Decision { since: p.found_ms, held: p.held_ms.unwrap_or(p.found_ms) } } else { Waits::Over }
 }
 
+/// The same for a PR that the tower doesn't know yet: since they held it (`ahead`), or, before that, anything they said
+/// may be meant for it. Whose word it is counts as for any other.
+fn ahead_waits(ahead: Option<crate::decisions::Ahead>) -> Waits {
+    let held = ahead.map_or(0, |a| a.since_ms);
+    Waits::Decision { since: 0, held }
+}
+
 /// `req` counts on a card that is over too (`waits_at`).
 fn late(decisions: &super::decisions::Decisions, req: &Request) -> bool {
     match req {
@@ -357,23 +364,17 @@ impl Daemon {
         if let Some(card) = plan_answer(&req, &|plan, q| self.decisions.plan_card(plan, q)) {
             return self.on_their_word(card).map(|_| req);
         }
-        // A PR held by its number, or its link (`tower pr hold`): which one that is.
-        let req = match req {
-            Request::Hold { id, reason, unhold, by, from } if !crate::decisions::is_id(&id) && crate::reviews::pr_of(&id).is_some() => {
-                let space = from.as_deref().and_then(|f| crate::hc::get(f.trim())).and_then(|t| crate::spaces::space_of(&t));
-                Request::Hold { id: super::one_pr(&self.prs, &id, from.as_deref(), space.as_deref())?, reason, unhold, by, from }
-            }
-            req => req,
-        };
         let (Request::Answer { from, .. } | Request::Dismiss { from, .. } | Request::Hold { from, .. }) = &req else { return Ok(req) };
         let (caller, word) = giver(from.as_deref());
         let late = late(&self.decisions, &req);
+        let of_pr = matches!(&req, Request::Hold { id, .. } if !crate::decisions::is_id(id));
         as_theirs(req, &caller, &word, &|target| {
             if crate::decisions::is_id(target) {
                 return waits_at(&self.decisions, target, late);
             }
-            if let Some(p) = self.prs.get(target) {
-                return pr_waits(&p);
+            // (A PR by its key: `Daemon::hold_prs`.)
+            if of_pr {
+                return self.prs.get(target).map_or_else(|| ahead_waits(self.decisions.ahead(target)), |p| pr_waits(&p));
             }
             match self.asks.asked_since(target) {
                 Some((id, since)) => Waits::Set { id, since },
@@ -463,6 +464,30 @@ mod tests {
         // Dismissed late, it still says that its PR waits: so does that. (Another card that is over is only told so.)
         assert!(late(&d, &dismiss(&id, "")) && !late(&d, &dismiss(CARD, "")) && !late(&d, &answer(&id, Value::Null, "")));
         assert!(as_theirs(dismiss(&id, ""), &tower(false), &word(false, &[]), &|t| waits_at(&d, t, true)).is_err());
+    }
+
+    /// One the tower doesn't know yet goes by the same rule: whoever asks has it from the user. What they said before there
+    /// was any such PR may be meant for it; to let it in again counts only what they said since it was held.
+    #[test]
+    fn a_pr_not_known_yet_is_held_and_let_in_by_their_word() {
+        let ask = |caller: &Caller, word: &Word, unhold: bool, reason: &str, held: Option<u64>| {
+            let req = Request::Hold { id: "o/app#8".into(), reason: reason.into(), unhold, by: String::new(), from: Some("t1".into()) };
+            as_theirs(req, caller, word, &|_| ahead_waits(held.map(|since_ms| crate::decisions::Ahead { since_ms, ..Default::default() }))).map(drop)
+        };
+        let said = &[(UP, "open the PR, but don't merge it yet")][..];
+        for caller in [tower(false), Caller::Session("t5".into())] {
+            assert!(ask(&caller, &word(false, said), false, "don't merge it yet", None).is_ok());
+            assert!(ask(&caller, &word(false, said), false, "wait for Jo", None).is_err() && ask(&caller, &word(false, &[]), false, "don't merge it yet", None).is_err());
+        }
+        assert!(ask(&tower(true), &word(true, said), false, "leave it", None).is_ok());
+        assert!(ask(&Caller::Unknown, &word(false, said), false, "don't merge it yet", None).is_err());
+        assert!(ask(&Caller::User, &Word::default(), false, "", None).is_ok());
+        let go = "It can go in now.";
+        for (at, may) in [(UP + 50, false), (UP + 150, true)] {
+            let r = ask(&tower(false), &word(false, &[(at, go)]), true, go, Some(UP + 100));
+            assert_eq!(r.is_ok(), may, "{r:?}");
+        }
+        assert!(ask(&tower(false), &word(false, &[(UP + 150, go)]), true, "the build is green", Some(UP + 100)).is_err());
     }
 
     /// A PR is put on hold by its name, and may go in again, on the user's word alone: a tower that sees for itself what it
@@ -636,7 +661,13 @@ mod tests {
     fn the_daemon_asks_whose_word_it_is_first() {
         let source = include_str!("mod.rs");
         let handle = &source[source.find("fn handle(&self, req: Request)").unwrap()..];
-        assert!(handle.find("self.on_their_word(req)").unwrap() < handle.find("match req {").unwrap());
+        let asked = handle.find("self.on_their_word(req)").unwrap();
+        assert!(asked < handle.find("\n        match req {").unwrap());
+        // Before that only a hold by a PR's name goes its own way, and it asks for each PR it means.
+        assert_eq!(handle[..asked].matches("return ").count(), 1);
+        assert!(handle[..asked].contains("return self.hold_prs("));
+        let by_name = &source[source.find("fn hold_prs(").unwrap()..];
+        assert!(by_name.find("self.on_their_word(one)").unwrap() < by_name.find("hold_named(").unwrap());
     }
 
     #[test]

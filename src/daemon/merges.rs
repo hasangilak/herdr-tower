@@ -134,8 +134,12 @@ impl Merges {
                 let mut l = lock(&self.chains);
                 let Some(c) = l.iter_mut().find(|c| named(c)) else { bail!("no merge chain {id}") };
                 c.stopped = true;
-                let v = view(c);
+                let mut v = view(c);
                 drop(l);
+                // (In the PRs' file alone: a tower that stops before it can be written wouldn't know it at its next start.)
+                if !left.is_empty() && !self.prs.saved() {
+                    v["says"] = format!("Stopped: the rest waits for your press. {}", super::decisions::NOWHERE).into();
+                }
                 self.publish();
                 eprintln!("[merges] {id}: stopped by the user; {} stay theirs until the next press", if left.is_empty() { "none".into() } else { left.join(", ") });
                 Ok(v)
@@ -1273,6 +1277,25 @@ print("fake gh: " + " ".join(a), file=sys.stderr); sys.exit(1)
         m.request("stop", "m1", "", &Press { prs: &[], shown: &Shown::new(), now: vec![] }, "mac").unwrap();
         assert_eq!((m.holding(), m.world().stopped(&chain)), (vec![], true));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stop that the PRs' file can't take (a full disk) says so: the next start wouldn't know it.
+    #[test]
+    fn a_stop_that_isnt_written_down_says_so() {
+        for full in [false, true] {
+            let (dir, m, keys, _) = card_of_three(&format!("stop-full-{full}"), [("seen1", "dev"), ("seen2", "dev"), ("seen3", "dev")]);
+            let known: Vec<Pr> = keys.iter().filter_map(|k| m.prs.get(k)).collect();
+            lock(&m.chains).push(Chain::new("m1", "d1", None, "mac", &known, 0));
+            if full {
+                std::fs::remove_file(m.prs.path()).unwrap();
+                std::fs::create_dir(m.prs.path()).unwrap();
+            }
+            let v = m.request("stop", "m1", "", &Press { prs: &[], shown: &Shown::new(), now: vec![] }, "mac").unwrap();
+            let says = format!("Stopped: the rest waits for your press. {}", super::super::decisions::NOWHERE);
+            assert_eq!(v["says"].as_str(), Some(says.as_str()).filter(|_| full));
+            assert!(keys.iter().all(|k| m.prs.get(k).unwrap().stopped_ms.is_some()));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// A break is new when what it breaks wasn't broken by the commit the card showed; one checked clean at the new commit is none.

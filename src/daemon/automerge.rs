@@ -410,6 +410,14 @@ mod tests {
     /// checks when `planned` (none reported: they are marked not run), its
     /// reviewer agreed with nothing found.
     fn found(gh: &std::path::Path, n: u64, predicted: &prscore::Evidence, planned: bool) -> Prs {
+        let prs = opened(gh, n, predicted, planned);
+        prs.found(&[("o/app".into(), n)], "t7", "web", Some("shop"), true);
+        prs.set_review(&crate::prs::key("o/app", n), Some(crate::reviews::Brief { status: "agreed".into(), base: base_of(&prs, n), ..Default::default() }));
+        prs
+    }
+
+    /// The store alone, as its file has it, scoring what is found.
+    fn opened(gh: &std::path::Path, n: u64, predicted: &prscore::Evidence, planned: bool) -> Prs {
         let prs = Prs::at(gh.with_file_name(format!("prs-{n}.json")), gh.to_path_buf());
         let pred = prscore::score(predicted);
         let gh2 = gh.to_path_buf();
@@ -422,8 +430,6 @@ mod tests {
             let impact = crate::impact::Impact { sha, ..Default::default() };
             prscore::Scored { score: Some(s), validation: planned.then(planned_checks), impact: Some(impact) }
         }));
-        prs.found(&[("o/app".into(), n)], "t7", "web", Some("shop"), true);
-        prs.set_review(&crate::prs::key("o/app", n), Some(crate::reviews::Brief { status: "agreed".into(), base: base_of(&prs, n), ..Default::default() }));
         prs
     }
 
@@ -2446,13 +2452,274 @@ mod tests {
         }
     }
 
+    /// `tower pr hold` and `tower pr unhold` as they are typed (`line`, its parts by "|"), heard by a tower that takes it
+    /// from whoever asks. What it says; Err: nothing was done. With it those it wasn't done to, and why.
+    fn told(cards: &super::super::decisions::Decisions, prs: &Prs, line: &str, words: &str) -> Result<(Vec<String>, Vec<String>), String> {
+        use clap::Parser;
+        let line: Vec<String> = format!("tower|pr|{line}|--reason|{words}").split('|').map(String::from).collect();
+        let cmd = std::thread::Builder::new().stack_size(8 << 20).spawn(|| crate::Cli::try_parse_from(line).map(|c| c.cmd)).unwrap().join().unwrap().unwrap();
+        let crate::Cmd::Pr { action, pr, why, reason, .. } = cmd else { panic!("another command") };
+        let hears = |req: &crate::protocol::Request| {
+            let crate::protocol::Request::Hold { id, reason, unhold, .. } = req else { panic!("another request") };
+            let typed = super::super::NamedFrom { from: Some("t7"), space: Some("shop"), here: &|| None };
+            Ok(super::super::hold_named(cards, prs, id, &typed, reason, *unhold, "tower-shop", true, &|_| Ok(())))
+        };
+        let args: Vec<String> = std::iter::once(pr).chain(why).collect();
+        crate::hold_prs(&args, &reason, action == "unhold", &hears).map_err(|e| e.to_string())
+    }
+
+    fn held_words(cards: &super::super::decisions::Decisions) -> Vec<(String, String)> {
+        let l = cards.list(None, false);
+        let mut l: Vec<_> = l["on_hold"].as_array().unwrap().iter().map(|d| (d["prs"][0]["key"].as_str().unwrap().to_string(), d["hold"]["reason"].as_str().unwrap().to_string())).collect();
+        l.sort();
+        l
+    }
+
+    /// Another PR of the same store, found at its session's turn end, agreed and with its checks passed: the tower's to merge.
+    fn ready_too(prs: &Prs, repo: &str, n: u64) {
+        prs.found(&[(repo.into(), n)], "t8", "web", Some("shop"), true);
+        let k = prs.key_of(repo, n);
+        prs.set_review(&k, Some(crate::reviews::Brief { status: "agreed".into(), base: "dev".into(), ..Default::default() }));
+        for c in ["c1", "c2"] {
+            prs.report_check(&k, c, "passed", "12 tests passed", "t8").unwrap();
+        }
+    }
+
+    /// GitHub takes a repo in any case, and people leave its owner out: it is the same PR, held and let in by each name.
+    #[test]
+    fn a_pr_is_held_by_any_name_it_has() {
+        let k = "o/app#61";
+        for (n, name) in [k, "O/App#61", "https://github.com/O/App/pull/61", "app#61", "App #61", "PR #61", "#61", "61", "o/app/61"].into_iter().enumerate() {
+            let gh = fake_gh(&format!("held-by-name-{n}"));
+            serve(&gh, 61, "dev", &["src/Cart.tsx"], "s1");
+            let prs = found(&gh, 61, &ui(), true);
+            pass_all(&prs, k);
+            let (cards, _, m) = with_cards(&gh, &prs);
+            let (says, not) = told(&cards, &prs, &format!("hold|{name}"), "not yet").unwrap();
+            assert!(says.len() == 1 && says[0].starts_with("o/app#61 is on hold (\"not yet\"): only the user's press merges it.") && not.is_empty(), "{name}: {says:?} {not:?}");
+            assert_eq!((m.tick(), held_words(&cards)), (vec![], vec![(k.to_string(), "not yet".to_string())]), "{name}");
+            let (says, not) = told(&cards, &prs, &format!("unhold|{name}"), "it can go in").unwrap();
+            assert_eq!((says, not), (vec!["o/app#61 is on hold no longer. The tower is merging it.".to_string()], vec![]), "{name}");
+            assert_eq!(m.tick(), [k], "{name}");
+        }
+    }
+
+    /// Their word comes before the PR is known: its session is still at the turn that opens it. It is kept, and nothing
+    /// merges that PR from the moment it is there: before a look has given it a card, after a new start, under another
+    /// spelling, and with the cards' file lost since. The answer says that it isn't known yet.
+    #[test]
+    fn a_hold_on_a_pr_not_known_yet_counts_once_it_is_there() {
+        for (n, how) in ["at once", "no look between", "in other letters", "started anew", "the cards lost", "let in before", "let in after"].into_iter().enumerate() {
+            let gh = fake_gh(&format!("held-ahead-{n}"));
+            for n in [61, 62] {
+                serve(&gh, n, "dev", &["src/Cart.tsx"], "s1");
+            }
+            let k = "o/app#62".to_string();
+            let mut prs = found(&gh, 61, &ui(), true);
+            let (mut cards, mut m) = if how == "no look between" {
+                let shared = super::super::Shared::new(crate::daemon::state::State::new("off", "test", "test"));
+                let cards = super::super::decisions::Decisions::at(shared, gh.with_file_name("decisions.json"));
+                (cards.clone(), AutoMerger::new(prs.clone(), || true).with_cards(cards))
+            } else {
+                let (cards, _, m) = with_cards(&gh, &prs);
+                (cards, m)
+            };
+            let (says, not) = told(&cards, &prs, if how == "in other letters" { "hold|O/APP#62" } else { "hold|o/app#62" }, "not yet").unwrap();
+            assert!(says.len() == 1 && says[0].starts_with("o/app#62: the tower doesn't know this PR yet. What they said is kept (\"not yet\"): it is on hold from the moment the tower knows it") && not.is_empty(), "{how}: {says:?} {not:?}");
+            assert_eq!((cards.list(None, false)["holds_ahead"][0]["pr"].as_str(), held_words(&cards)), (Some("o/app#62"), vec![]), "{how}");
+            if how == "started anew" || how == "the cards lost" {
+                drop((prs, cards, m));
+                if how == "the cards lost" {
+                    std::fs::write(gh.with_file_name("decisions.json"), "{\"open\": [{").unwrap();
+                }
+                prs = opened(&gh, 61, &ui(), true);
+                (cards, _, m) = with_cards(&gh, &prs);
+            }
+            if how == "let in before" {
+                let (says, _) = told(&cards, &prs, "unhold|app#62", "it can go in").unwrap();
+                assert_eq!(says, ["o/app#62 is on hold no longer. The tower doesn't know it yet: once it does, it goes its way like any other."]);
+            }
+            ready_too(&prs, if how == "in other letters" { "O/App" } else { "o/app" }, 62);
+            if how == "let in before" {
+                assert_eq!(m.tick(), [k], "{how}");
+                continue;
+            }
+            assert_eq!(m.tick(), Vec::<String>::new(), "{how}");
+            assert!(!calls(&gh).contains("pr merge"), "{how}: {}", calls(&gh));
+            if how == "the cards lost" {
+                assert_eq!(prs.get(&k).unwrap().held_line().as_deref(), Some(crate::prs::HOLDS_LOST), "{how}");
+                continue;
+            }
+            super::super::sync_merges_as(&cards, &prs, true);
+            assert_eq!((held_words(&cards), cards.list(None, false).get("holds_ahead")), (vec![(k.clone(), "not yet".to_string())], None), "{how}");
+            assert_eq!((m.tick(), prscore::auto_path(&prs.get(&k).unwrap(), true)), (vec![], Path::Yours(HELD.into())), "{how}");
+            if how == "let in after" {
+                told(&cards, &prs, "unhold|#62", "it can go in").unwrap();
+                assert_eq!(m.tick(), [k], "{how}");
+            }
+        }
+    }
+
+    /// One that is merged or closed when it comes to be known needs no hold: nothing is left of the word.
+    #[test]
+    fn a_word_kept_for_a_pr_that_was_over_by_then_is_done() {
+        let gh = fake_gh("held-ahead-over");
+        for n in [61, 62] {
+            serve(&gh, n, "dev", &["src/Cart.tsx"], "s1");
+        }
+        let prs = found(&gh, 61, &ui(), true);
+        let (cards, _, _) = with_cards(&gh, &prs);
+        told(&cards, &prs, "hold|o/app#62", "not yet").unwrap();
+        prs.insert_for_test(Pr { repo: "o/app".into(), number: 62, state: "merged".into(), ..Default::default() });
+        super::super::sync_merges_as(&cards, &prs, true);
+        assert_eq!((cards.list(None, false).get("holds_ahead"), held_words(&cards)), (None, vec![]));
+        let all = cards.list(None, true).to_string();
+        assert!(!all.contains("o/app#62"), "no card was made of it: {all}");
+    }
+
+    /// `tower pr hold A B C`: each is held with the same words, and named with how it stands; one that can't be is named
+    /// with why, and the others are held all the same. What looks like a PR is no part of the words.
+    #[test]
+    fn each_pr_of_one_command_is_held() {
+        let gh = fake_gh("held-several");
+        for n in [61, 62, 63] {
+            serve(&gh, n, "dev", &["src/Cart.tsx"], "s1");
+        }
+        let prs = found(&gh, 61, &ui(), true);
+        pass_all(&prs, "o/app#61");
+        ready_too(&prs, "o/app", 62);
+        let (cards, _, m) = with_cards(&gh, &prs);
+        let (says, not) = told(&cards, &prs, "hold|o/app#61|o/app#62|beds#4|o/app#63", "not yet").unwrap();
+        let begins = ["o/app#61 is on hold (\"not yet\")", "o/app#62 is on hold (\"not yet\")", "o/app#63: the tower doesn't know this PR yet"];
+        assert!(says.len() == 3 && says.iter().zip(begins).all(|(s, b)| s.starts_with(b)), "{says:?}");
+        assert_eq!(not, ["beds#4: Not put on hold: which repo it is in isn't clear: name the repo (owner/repo#4), or give its link."]);
+        let yet = |k: &str| (k.to_string(), "not yet".to_string());
+        assert_eq!((m.tick(), held_words(&cards)), (vec![], vec![yet("o/app#61"), yet("o/app#62")]));
+        // The tower doesn't answer for one of them: the others are asked for all the same.
+        let hears = |req: &crate::protocol::Request| {
+            let crate::protocol::Request::Hold { id, .. } = req else { panic!("another request") };
+            if id == "o/app#61" { anyhow::bail!("no answer") }
+            Ok(crate::protocol::Response { ok: true, error: None, state: Some(serde_json::json!({ "prs": [{ "pr": id, "ahead": true, "reason": "not yet" }] })) })
+        };
+        let (says, not) = crate::hold_prs(&["o/app#61".into(), "o/app#62".into()], "not yet", false, &hears).unwrap();
+        assert!(says.len() == 1 && says[0].starts_with("o/app#62: ") && not == ["o/app#61: no answer"], "{says:?} {not:?}");
+        // Said again with other words, and one among them: it isn't guessed whether that is meant.
+        let (says, not) = told(&cards, &prs, "hold|o/app#61|until|it|is|in|o/app#62", "").unwrap();
+        assert!(says[0].starts_with("o/app#61 is on hold (\"until it is in\")"), "{says:?}");
+        assert!(not.len() == 1 && not[0].starts_with("Not put on hold: o/app#62 stands among their words"), "{not:?}");
+        // Let go: never one that only stands among the words.
+        let e = told(&cards, &prs, "unhold|o/app#61|done|with|#62", "").unwrap_err();
+        assert!(e.starts_with("Nothing was let go: #62 stands among their words"), "{e}");
+        assert_eq!((m.tick(), held_words(&cards).len()), (vec![], 2));
+        let (says, not) = told(&cards, &prs, "unhold|#61|and|#62", "they can go in").unwrap();
+        assert_eq!((says.len(), not.len()), (2, 0), "{says:?} {not:?}");
+        let mut merged = m.tick();
+        merged.extend(m.tick());
+        merged.sort();
+        assert_eq!(merged, ["o/app#61", "o/app#62"]);
+    }
+
+    /// Two PRs fit the name: both are held, and both are named, until they say which one they mean. Nothing is let go by
+    /// a name that fits two on hold. One PR that is here in two spellings is one.
+    #[test]
+    fn where_two_prs_fit_the_name_both_are_held() {
+        let gh = fake_gh("held-two-fit");
+        serve(&gh, 61, "dev", &["src/Cart.tsx"], "s1");
+        let prs = found(&gh, 61, &ui(), true);
+        pass_all(&prs, "o/app#61");
+        ready_too(&prs, "yard/app", 61);
+        let (cards, _, m) = with_cards(&gh, &prs);
+        let (says, not) = told(&cards, &prs, "hold|app#61", "not yet").unwrap();
+        assert_eq!((says.len(), not.len()), (3, 0), "{says:?} {not:?}");
+        assert_eq!(says[2], "\"app#61\" may be o/app#61 or yard/app#61: each of them is on hold until they say which one they mean.");
+        assert_eq!((m.tick(), held_words(&cards).len()), (vec![], 2));
+        let (says, not) = told(&cards, &prs, "unhold|app#61", "it can go in").unwrap();
+        assert_eq!((says, not), (vec![], vec!["Not let go from hold: \"app#61\" may be o/app#61 or yard/app#61, and each of them is on hold. Say which one they mean, by its key.".to_string()]));
+        assert_eq!((m.tick(), held_words(&cards).len()), (vec![], 2));
+        told(&cards, &prs, "unhold|yard/app#61", "it can go in").unwrap();
+        assert_eq!((m.tick(), held_words(&cards)), (vec!["yard/app#61".to_string()], vec![("o/app#61".to_string(), "not yet".to_string())]));
+        // (By now it fits one that is on hold. The stand-in for GitHub has one PR 61 for both repos, and it went in just now.)
+        serve(&gh, 61, "dev", &["src/Cart.tsx"], "s1");
+        let (says, not) = told(&cards, &prs, "unhold|app#61", "it can go in").unwrap();
+        assert!(says.len() == 1 && says[0].starts_with("o/app#61 ") && not.is_empty(), "{says:?} {not:?}");
+        assert_eq!((m.tick(), held_words(&cards)), (vec!["o/app#61".to_string()], vec![]));
+
+        // Whoever asks may do it to one of the two only: that one is held, and the other is named.
+        let gh = fake_gh("held-two-may");
+        serve(&gh, 61, "dev", &["src/Cart.tsx"], "s1");
+        let prs = found(&gh, 61, &ui(), true);
+        ready_too(&prs, "yard/app", 61);
+        let (cards, _, _) = with_cards(&gh, &prs);
+        // Nobody held any of it yet: nothing to let go, and that is said.
+        let (says, not) = told(&cards, &prs, "unhold|app#61|yard/app#99", "it can go in").unwrap();
+        assert_eq!((says, not), (vec![], vec![
+            "app#61: Not let go from hold: \"app#61\" may be o/app#61 or yard/app#61, and none of them is on hold.".to_string(),
+            "yard/app#99: Not let go from hold: the tower doesn't know yard/app#99 yet, and nobody put it on hold.".to_string(),
+        ]));
+        let typed = super::super::NamedFrom { from: None, space: None, here: &|| None };
+        let r = super::super::hold_named(&cards, &prs, "app#61", &typed, "not yet", false, "tower-shop", true, &|k| if k == "o/app#61" { Err("Not put on hold: no".into()) } else { Ok(()) });
+        assert_eq!((r.ok, r.error.as_deref()), (false, Some("o/app#61: Not put on hold: no")));
+        assert_eq!(held_words(&cards), [("yard/app#61".to_string(), "not yet".to_string())]);
+
+        // One PR in two spellings, from a tower that took it in twice: both are it.
+        let gh = fake_gh("held-two-spelled");
+        serve(&gh, 61, "dev", &["src/Cart.tsx"], "s1");
+        let prs = found(&gh, 61, &ui(), true);
+        assert_eq!(super::super::pr_key(&prs, "O/APP#61", None).unwrap(), "o/app#61", "said by a session, it is the one that is here");
+        prs.insert_for_test(Pr { repo: "O/App".into(), ..prs.get("o/app#61").unwrap() });
+        let (cards, _, _) = with_cards(&gh, &prs);
+        told(&cards, &prs, "hold|o/app#61", "not yet").unwrap();
+        assert!(["o/app#61", "O/App#61"].iter().all(|k| prs.get(k).unwrap().held_ms.is_some()));
+        told(&cards, &prs, "unhold|o/app#61", "it can go in").unwrap();
+        assert!(["o/app#61", "O/App#61"].iter().all(|k| prs.get(k).unwrap().held_ms.is_none()));
+    }
+
+    /// GitHub takes a repo in any case, and a session's link may have another than the tower: it is the PR that is here
+    /// already, never a second one beside the one they hold.
+    #[test]
+    fn a_pr_in_other_letters_is_no_second_one() {
+        let gh = fake_gh("one-spelling");
+        for n in [61, 62] {
+            serve(&gh, n, "dev", &["src/Cart.tsx"], "s1");
+        }
+        let prs = found(&gh, 61, &ui(), true);
+        pass_all(&prs, "o/app#61");
+        let (cards, _, m) = with_cards(&gh, &prs);
+        told(&cards, &prs, "hold|o/app#61", "not yet").unwrap();
+        ready_too(&prs, "O/App", 61);
+        prs.track("O/APP", 61, "t9", "api", None).unwrap();
+        prs.track("O/APP", 62, "t9", "api", None).unwrap();
+        assert_eq!(prs.list().iter().map(Pr::key).collect::<Vec<_>>(), ["o/app#61", "o/app#62"]);
+        assert_eq!(m.tick(), Vec::<String>::new());
+    }
+
+    /// A full disk: the kept word for a PR that isn't known yet is in no file, and the answer says so, as for any hold.
+    #[test]
+    fn a_word_kept_for_later_says_when_no_file_has_it() {
+        for full in [false, true] {
+            let gh = fake_gh(&format!("held-ahead-full-{full}"));
+            serve(&gh, 61, "dev", &["src/Cart.tsx"], "s1");
+            let prs = found(&gh, 61, &ui(), true);
+            let (cards, _, _) = with_cards(&gh, &prs);
+            if full {
+                std::fs::create_dir(gh.with_file_name(format!("decisions.json.{}.tmp", std::process::id()))).unwrap();
+            }
+            let (says, _) = told(&cards, &prs, "hold|o/app#62|o/app#63", "not yet").unwrap();
+            let nowhere = super::super::decisions::NOWHERE;
+            assert_eq!(says.iter().filter(|s| *s == nowhere).count(), usize::from(full), "once for both: {says:?}");
+            assert_eq!(cards.list(None, false)["unkept"].as_str(), Some(nowhere).filter(|_| full));
+        }
+    }
+
     /// The cards can't be read at the start: every open PR may be on hold, so none is merged by itself, before that is on
-    /// them and after. One found later isn't touched by it.
+    /// them and after. One found later may be one of them when it is from before then: they can hold one that isn't known
+    /// here. What was opened since isn't touched by it.
     #[test]
     fn a_book_that_cant_be_read_counts_as_on_hold() {
         let gh = fake_gh("auto-held-unread");
-        for n in [61, 62] {
+        for (n, created) in [(61, ""), (62, "2026-01-05T09:00:00Z"), (63, "2199-01-05T09:00:00Z")] {
             serve(&gh, n, "dev", &["src/Cart.tsx"], "s1");
+            github_says_of(&gh, n, |v| v["createdAt"] = created.into());
         }
         let k = "o/app#61".to_string();
         let prs = found(&gh, 61, &ui(), true);
@@ -2467,8 +2734,12 @@ mod tests {
         assert_eq!((m.tick(), prscore::auto_path(&prs.get(&k).unwrap(), true)), (vec![], Path::Yours(crate::prs::HOLDS_LOST.into())));
         assert!(!calls(&gh).contains("pr merge"), "{}", calls(&gh));
         assert!(!cards.get(&cards.merge_card()).unwrap().held(), "in front of the user");
-        prs.found(&[("o/app".into(), 62)], "t7", "web", Some("shop"), true);
-        assert_eq!(prs.get("o/app#62").unwrap().held_ms, None);
+        // (Started anew since: it is known then too.)
+        for prs in [&prs, &opened(&gh, 61, &ui(), true)] {
+            prs.found(&[("o/app".into(), 62), ("o/app".into(), 63)], "t7", "web", Some("shop"), true);
+            let held = |n: u64| prs.get(&crate::prs::key("o/app", n)).unwrap();
+            assert_eq!((held(62).held_ms.is_some(), held(62).held_unknown, held(63).held_ms), (true, true, None));
+        }
         prs.let_go(&k, crate::history::now_ms());
         assert_eq!(m.tick(), [k]);
     }
