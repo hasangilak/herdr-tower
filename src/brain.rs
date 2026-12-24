@@ -265,12 +265,18 @@ pub fn trust_keys(screen: &str, yes: bool) -> Option<Vec<&'static str>> {
         let l = l.trim_start().trim_start_matches(['❯', '›', '>']).trim_start();
         l.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ')').trim_start().to_lowercase()
     };
+    // Its no leaves Claude Code. Other questions have a yes and speak of trust as well ("Allow external CLAUDE.md
+    // file imports?", "Yes, allow external imports"): those are the user's.
+    let leaves = |l: &str| l.starts_with("no") && (l.contains("exit") || l.contains("trust") || l.contains("quit"));
+    if !lines.iter().any(|l| leaves(&option(l))) {
+        return None;
+    }
     let yes = lines.iter().rposition(|l| {
         let l = option(l);
         if yes {
             l.starts_with("yes") && (l.contains("trust") || l.contains("proceed") || l.contains("allow"))
         } else {
-            l.starts_with("no") && (l.contains("exit") || l.contains("trust") || l.contains("quit"))
+            leaves(&l)
         }
     })?;
     // Its cursor: the dialog's, the last on the screen.
@@ -1080,6 +1086,15 @@ mod tests {
         let screen = " Do you trust the files in this folder?\n ❯ 1. Yes, proceed\n   2. No, exit";
         assert_eq!(trust_answer(screen), Some(vec!["enter"]));
         assert_eq!(trust_answer("Welcome to Claude Code"), None);
+        // As 2.1.358 asks it, under the line that started it.
+        let screen = format!("% cd /w/shop && claude\n{}\n Trust this folder?\n /w/shop\n Files here can run code without asking. Learn more\n ❯ No, exit\n   Yes, I trust this folder\n enter to confirm · esc to cancel\n", "─".repeat(60));
+        assert_eq!(trust_answer(&screen), Some(vec!["down", "enter"]));
+        // Another question of its own, with a yes and a word on trust: the user's.
+        let imports = format!(
+            "{}\n  Allow external CLAUDE.md file imports?\n  This project's CLAUDE.md or .claude/rules imports files outside the current working directory. Never allow this for third-party repositories.\n  External imports:\n    /w/notes/MORE.md\n  Important: Only use Claude Code with files you trust. Accessing untrusted files may pose security risks\n  ❯ No, disable external imports\n    Yes, allow external imports\n  enter to confirm · esc to disable\n",
+            "─".repeat(60)
+        );
+        assert_eq!((trust_keys(&imports, true), trust_keys(&imports, false)), (None, None));
     }
 
     /// Only the dialog at the bottom of the screen is read. After a move to
