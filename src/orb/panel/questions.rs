@@ -296,12 +296,12 @@ pub(super) fn keys(set: &QuestionSet, step: usize, busy: bool, again: bool) -> V
     }
 }
 
-/// A dialog the tower can't answer from here (`only_there`): every question with its options, to read, and why there is
-/// nothing to press but the way to its session.
+/// A dialog the tower can't answer from here (`only_there`): why there is nothing to press but the way to its session,
+/// and every question with its options, to read.
 pub(super) fn only_there_words(set: &QuestionSet, headline: AnyElement) -> Vec<AnyElement> {
     let g = glass();
     let one = set.tabs.len() == 1;
-    let mut out = vec![headline];
+    let mut out = vec![headline, cstat(sentence(crate::questions::ONLY_THERE), false)];
     for (t, tab) in set.tabs.iter().enumerate() {
         let id = format!("there-{}-{t}", set.id);
         let options = tab.options.iter().map(|o| {
@@ -322,7 +322,6 @@ pub(super) fn only_there_words(set: &QuestionSet, headline: AnyElement) -> Vec<A
                 .into_any_element(),
         );
     }
-    out.push(cstat(sentence(crate::questions::ONLY_THERE), false));
     out
 }
 

@@ -61,11 +61,20 @@ looks:
 | Open call | On the screen | The set |
 |---|---|---|
 | yes | the call's dialog, in a look the tower knows | all tabs, answered from here |
-| yes | anything else | all tabs with `cut`, the user's at once, `why`: it can only be answered in the session. Nothing is typed. The screen is looked at on, and once it matches, the card is one like any other |
-| yes | a prompt that reads as one, and Herdr doesn't say `question` | that prompt: a command of the same message comes first |
+| yes | anything else | all tabs with `cut`, the user's, `why`: it can only be answered in the session. Nothing is typed |
+| yes | a permission's or plan's prompt with other words than its questions, and Herdr doesn't say `question` | that prompt |
+| yes, and a command of its message waits too | a prompt in any look, and Herdr says `permission` | that prompt: the command comes first |
 | yes | a side question's panel | none, as for any prompt behind one |
 | no, and Herdr says `question` | a dialog of Claude's questions | what shows of it, until the transcript has the call |
 | no, and Herdr says `question` | anything else | none: looked at again, and the `blocked` card says what it asks |
+
+A dialog that just came up is looked at up to ten times (about eight seconds)
+before it counts as one that can only be answered in the session, so a slow
+screen doesn't take a question from the brain. One that could be matched once
+stays as it was when a later look misses it, and an answer looks again before
+it gives up. On the Mac a card of that kind shows every question with its
+options as text and one button, "Open the session"; as soon as the screen can
+be matched, it is a card like any other.
 
 The look since 2.1.355 (`src/questions/dialog.rs`) wraps its tabs and its
 footer in a narrow window. In a low one it hides options (`↓ 2.`, `+2 more
