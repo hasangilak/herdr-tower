@@ -1157,8 +1157,11 @@ impl Daemon {
                 }
                 timing::start("asked");
                 // Asked in a space's view: its own brain's, when it has one that can take it.
-                if let Err(e) = stt::deliver_to(&self.shared, &self.mouth, &text, ack_delay(&self.cfg), None, "mac", space.as_deref(), false) {
-                    return Response::err(brain::spoken_error(&format!("{e:#}")));
+                match stt::deliver_to(&self.shared, &self.mouth, &text, ack_delay(&self.cfg), None, "mac", space.as_deref(), false) {
+                    Ok(None) => {}
+                    // No tower runs: it is kept, and whoever asked hears so.
+                    Ok(Some(kept)) => return Response { ok: true, error: None, state: Some(serde_json::json!({ "kept": kept })) },
+                    Err(e) => return Response::err(brain::spoken_error(&format!("{e:#}"))),
                 }
             }
             Request::Withdraw { at } => {

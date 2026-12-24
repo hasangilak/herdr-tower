@@ -1728,7 +1728,17 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Talk { action } => ok(Request::Talk { action }),
         Cmd::Cancel => ok(Request::Cancel),
         Cmd::Mode { mode } => ok(Request::Mode { mode }),
-        Cmd::Ask { space, text } => ok(Request::Ask { text: text.join(" "), space: space.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()), from: peers::caller() }),
+        Cmd::Ask { space, text } => {
+            let r = protocol::send(&Request::Ask { text: text.join(" "), space: space.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()), from: peers::caller() })?;
+            if !r.ok {
+                bail!("{}", r.error.unwrap_or_default());
+            }
+            // No tower runs: it is kept for when one does.
+            if let Some(kept) = r.state.as_ref().and_then(|v| v["kept"].as_str()) {
+                println!("{kept}");
+            }
+            Ok(())
+        }
         Cmd::Job { action, terminal, text, status } => {
             let text = text.join(" ");
             match action.as_str() {

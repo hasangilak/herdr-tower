@@ -533,7 +533,7 @@ fn radar_of(shared: &Shared, space: &str) -> String {
 pub fn ask(space: Option<&str>, text: &str, shared: &Shared, source: &str) -> Result<()> {
     // What they said before is kept still: that goes first (`keep_words` has this one then).
     let in_order = || match keeper() {
-        Some(w) if older_wait(w, &brain::name()) => Err(anyhow::Error::from(Away::Starting)),
+        Some(w) if older_wait(w, &brain::name()) => Err(anyhow::Error::from(if brain::is_up(&brain::name()) { Away::Starting } else { Away::Absent })),
         _ => Ok(()),
     };
     let Some(asked) = space.map(str::trim).filter(|s| !s.is_empty()) else {

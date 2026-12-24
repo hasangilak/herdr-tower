@@ -1248,8 +1248,9 @@ impl SendQueue {
             Look::Gone => bail!("no session {session}"),
             Look::Unreachable(e) => bail!("can't reach {session} right now ({e}); try again in a moment"),
         };
-        // (Being restarted on an update, it reports none for a moment: it waits for that.)
-        if s.status == SessionStatus::Starting && !super::restart::holds(&s.address) {
+        // (Being restarted on an update, it reports none for a moment: it waits for that. And for a tower that
+        // doesn't run, or only starts: the daemon starts it again, and nothing goes in before it says it is free.)
+        if s.status == SessionStatus::Starting && !s.brain && !super::restart::holds(&s.address) {
             // A first-run folder-trust question holds it (it reports no status
             // until it is past it): a yes or no to it is answered on it, by its keys.
             if let Some(yes) = trust
@@ -2888,7 +2889,7 @@ mod tests {
                     turn,
                     app: self.apps.lock().unwrap().get(session).cloned(),
                     status_ms: self.since.lock().unwrap().get(session).copied(),
-                    brain: false,
+                    brain: session.starts_with("tower-b"),
                     stopped_ms: self.stops.lock().unwrap().get(session).copied(),
                 }),
                 None => Look::Gone,
@@ -3150,6 +3151,32 @@ mod tests {
         h.sessions.lock().unwrap().insert("t9".into(), ("".into(), Some(5), None));
         let err = q.add_with(&h, "t9", "yes", &[], None).unwrap_err().to_string();
         assert!(err.contains("hasn't started"), "{err}");
+    }
+
+    /// The Mac restarted: only a shell stands under a tower's name, or it just starts. What another tower or a
+    /// session has for it waits, and nothing is pressed there; it goes in once it says it is free, in order, once.
+    #[test]
+    fn what_comes_for_a_tower_that_does_not_run_waits_for_it() {
+        let (q, _d) = queue();
+        let h = Fake::default();
+        h.set("tower-b1", "");
+        h.trust.lock().unwrap().insert("tower-b1".into(), None);
+        for text in ["the export is done", "yes"] {
+            let (added, ..) = q.add_with(&h, "tower-b1", text, &[], None).unwrap();
+            assert!(matches!(added, Added::Queued { .. }), "{added:?}");
+        }
+        q.tick(&h);
+        assert!(h.sent().is_empty() && h.trust.lock().unwrap()["tower-b1"].is_none());
+        for _ in 0..3 {
+            h.set("tower-b1", "idle");
+            settle(&q);
+            q.tick(&h);
+            h.turn("tower-b1");
+            h.set("tower-b1", "working");
+            q.tick(&h);
+        }
+        let sent = h.sent();
+        assert!(sent.len() == 2 && sent[0].contains("the export is done") && sent[1].contains("yes"), "{sent:?}");
     }
 
     /// While a session is restarted on a Claude Code update nothing goes in,

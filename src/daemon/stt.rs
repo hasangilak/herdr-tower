@@ -294,15 +294,16 @@ pub fn deliver(shared: &Shared, mouth: &Mouth, text: &str, ack: Option<Duration>
 /// `deliver` for what was spoken into a paired phone whose replies are
 /// heard on the phone only (`phone`: its device id; None: heard as usual).
 pub fn deliver_from(shared: &Shared, mouth: &Mouth, text: &str, ack: Option<Duration>, phone: Option<String>, source: &str) -> anyhow::Result<()> {
-    deliver_to(shared, mouth, text, ack, phone, source, None, true)
+    deliver_to(shared, mouth, text, ack, phone, source, None, true).map(|_| ())
 }
 
 /// `deliver_from`, for a request made in a space's view (`space`): it goes
 /// to that space's own brain when it has one that can take it, else to the
 /// main brain with the space named (see `super::brains::ask`). `spoken`:
-/// it was said, not typed: only then is its answer said out loud.
+/// it was said, not typed: only then is its answer said out loud. When no
+/// tower runs, it is kept for when one does: what the user hears then.
 #[allow(clippy::too_many_arguments)]
-pub fn deliver_to(shared: &Shared, mouth: &Mouth, text: &str, ack: Option<Duration>, phone: Option<String>, source: &str, space: Option<&str>, spoken: bool) -> anyhow::Result<()> {
+pub fn deliver_to(shared: &Shared, mouth: &Mouth, text: &str, ack: Option<Duration>, phone: Option<String>, source: &str, space: Option<&str>, spoken: bool) -> anyhow::Result<Option<String>> {
     shared.update(|s| {
         s.heard = text.to_string();
         s.heard_ms = now_ms();
@@ -317,7 +318,7 @@ pub fn deliver_to(shared: &Shared, mouth: &Mouth, text: &str, ack: Option<Durati
             if let Some(delay) = ack {
                 mouth.ack(delay);
             }
-            Ok(())
+            Ok(None)
         }
         Err(e) => {
             // No brain is there, or only a shell: it is kept, and goes in once one runs.
@@ -325,8 +326,8 @@ pub fn deliver_to(shared: &Shared, mouth: &Mouth, text: &str, ack: Option<Durati
                 eprintln!("[brain] {e:#}: kept until it runs");
                 shared.update(|s| s.error = says.clone());
                 mouth.nothing_asked();
-                mouth.say(says, true);
-                return Ok(());
+                mouth.say(says.clone(), true);
+                return Ok(Some(says));
             }
             eprintln!("[brain] {e:#}");
             let msg = format!("{e:#}");
