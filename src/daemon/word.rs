@@ -26,6 +26,8 @@ pub enum Act {
     Dismiss,
     Hold,
     Unhold,
+    /// `tower pr unhold`: the PR goes in by itself again, so that is their word too, whatever a tower sees done.
+    LetIn,
 }
 
 impl Act {
@@ -34,14 +36,14 @@ impl Act {
             Act::Answer => "Not answered",
             Act::Dismiss => "Not dismissed",
             Act::Hold => "Not put on hold",
-            Act::Unhold => "Not let go from hold",
+            Act::Unhold | Act::LetIn => "Not let go from hold",
         }
     }
 
     /// Since when the user's words count, and what becomes of it without them.
     fn else_(self) -> (&'static str, &'static str) {
         match self {
-            Act::Unhold => ("it was put on hold", "it stays on hold"),
+            Act::Unhold | Act::LetIn => ("it was put on hold", "it stays on hold"),
             _ => ("this came up", "it still waits for the user"),
         }
     }
@@ -85,6 +87,7 @@ pub fn may(act: Act, caller: &Caller, word: &Word, since: u64, said: &str) -> Re
                 Act::Answer | Act::Dismiss => "if they did decide it since it came up, give the whole sentence with --user-said \"<what they said>\"",
                 Act::Hold => "if they did say to wait, give their words as they said them with --reason",
                 Act::Unhold => "if what it waited for is done, a tower says so with --why",
+                Act::LetIn => "if they did say that it may go in, give the whole sentence with --reason \"<what they said>\"",
             };
             Err(format!("{no}: {who} isn't working on the user's words now, so {stays}; {how}."))
         }
@@ -210,7 +213,8 @@ fn as_theirs(req: Request, caller: &Caller, word: &Word, waits: &dyn Fn(&str) ->
     let (act, target) = match &req {
         Request::Answer { target, .. } => (Act::Answer, target),
         Request::Dismiss { id, .. } => (Act::Dismiss, id),
-        Request::Hold { id, unhold, .. } => (if *unhold { Act::Unhold } else { Act::Hold }, id),
+        Request::Hold { id, unhold: false, .. } => (Act::Hold, id),
+        Request::Hold { id, .. } => (if crate::decisions::is_id(id) { Act::Unhold } else { Act::LetIn }, id),
         _ => return Ok(req),
     };
     if *caller == Caller::User {
@@ -225,6 +229,7 @@ fn as_theirs(req: Request, caller: &Caller, word: &Word, waits: &dyn Fn(&str) ->
     let done = match &req {
         Request::Answer { said, .. } | Request::Dismiss { said, .. } => may(act, caller, word, since, said),
         Request::Hold { reason, unhold: false, .. } => may_hold(caller, word, since, reason),
+        Request::Hold { reason, .. } if act == Act::LetIn => may(act, caller, word, held, reason),
         Request::Hold { reason, .. } => may_unhold(caller, word, held, reason),
         _ => return Ok(req),
     };
@@ -294,11 +299,25 @@ fn asker(caller: &Caller, from: Option<&str>, to: &str) -> Option<Asker> {
     }
 }
 
-/// What waits under the decision `id`. (One that is over waits for nothing; put on `hold`, a merge card
-/// that went is back with that, so it goes by the user's word as an open one does.)
-fn waits_at(decisions: &super::decisions::Decisions, id: &str, hold: bool) -> Waits {
-    let gone = || decisions.gone_since(id).filter(|_| hold).map(|at| (at, at));
+/// What waits under the decision `id`. (One that is over waits for nothing. But a merge card that went is back when it
+/// is put on hold, and dismissed it still says that its PR waits: `late`, it goes by the user's word as an open one does.)
+fn waits_at(decisions: &super::decisions::Decisions, id: &str, late: bool) -> Waits {
+    let gone = || decisions.gone_since(id).filter(|_| late).map(|at| (at, at));
     decisions.asked_since(id).or_else(gone).map_or(Waits::Over, |(since, held)| Waits::Decision { since, held })
+}
+
+/// The same for a PR that is held by its name: since it is known, and since it is held.
+fn pr_waits(p: &crate::prs::Pr) -> Waits {
+    if p.open() { Waits::Decision { since: p.found_ms, held: p.held_ms.unwrap_or(p.found_ms) } } else { Waits::Over }
+}
+
+/// `req` counts on a card that is over too (`waits_at`).
+fn late(decisions: &super::decisions::Decisions, req: &Request) -> bool {
+    match req {
+        Request::Hold { unhold, .. } => !unhold,
+        Request::Dismiss { id, .. } => decisions.get(id).is_some_and(|d| d.kind == crate::decisions::Kind::Merge),
+        _ => false,
+    }
 }
 
 impl Daemon {
@@ -338,12 +357,23 @@ impl Daemon {
         if let Some(card) = plan_answer(&req, &|plan, q| self.decisions.plan_card(plan, q)) {
             return self.on_their_word(card).map(|_| req);
         }
+        // A PR held by its number, or its link (`tower pr hold`): which one that is.
+        let req = match req {
+            Request::Hold { id, reason, unhold, by, from } if !crate::decisions::is_id(&id) && crate::reviews::pr_of(&id).is_some() => {
+                let space = from.as_deref().and_then(|f| crate::hc::get(f.trim())).and_then(|t| crate::spaces::space_of(&t));
+                Request::Hold { id: super::one_pr(&self.prs, &id, from.as_deref(), space.as_deref())?, reason, unhold, by, from }
+            }
+            req => req,
+        };
         let (Request::Answer { from, .. } | Request::Dismiss { from, .. } | Request::Hold { from, .. }) = &req else { return Ok(req) };
         let (caller, word) = giver(from.as_deref());
-        let hold = matches!(req, Request::Hold { unhold: false, .. });
+        let late = late(&self.decisions, &req);
         as_theirs(req, &caller, &word, &|target| {
             if crate::decisions::is_id(target) {
-                return waits_at(&self.decisions, target, hold);
+                return waits_at(&self.decisions, target, late);
+            }
+            if let Some(p) = self.prs.get(target) {
+                return pr_waits(&p);
             }
             match self.asks.asked_since(target) {
                 Some((id, since)) => Waits::Set { id, since },
@@ -430,6 +460,44 @@ mod tests {
         assert_eq!((waits_at(&d, &id, true), waits_at(&d, &id, false), waits_at(&d, CARD, true)), (Waits::Decision { since: UP, held: UP }, Waits::Over, Waits::Over));
         let hold = |word: &Word| as_theirs(Request::Hold { id: id.clone(), reason: String::new(), unhold: false, by: String::new(), from: Some("t1".into()) }, &tower(true), word, &|t| waits_at(&d, t, true));
         assert!(hold(&word(true, &[(UP - 1, "merge what is ready")])).is_err() && hold(&word(true, &[(UP + 5, "not now")])).is_ok());
+        // Dismissed late, it still says that its PR waits: so does that. (Another card that is over is only told so.)
+        assert!(late(&d, &dismiss(&id, "")) && !late(&d, &dismiss(CARD, "")) && !late(&d, &answer(&id, Value::Null, "")));
+        assert!(as_theirs(dismiss(&id, ""), &tower(false), &word(false, &[]), &|t| waits_at(&d, t, true)).is_err());
+    }
+
+    /// A PR is put on hold by its name, and may go in again, on the user's word alone: a tower that sees for itself what it
+    /// waited for done doesn't let it in, for then it is merged without them.
+    #[test]
+    fn a_pr_is_held_and_let_in_by_their_word() {
+        let pr = |held_ms| crate::prs::Pr { repo: "o/app".into(), number: 7, state: "open".into(), found_ms: UP, held_ms, ..Default::default() };
+        let ask = |caller: &Caller, word: &Word, unhold: bool, reason: &str, p: &crate::prs::Pr| {
+            let req = Request::Hold { id: "o/app#7".into(), reason: reason.into(), unhold, by: String::new(), from: Some("t1".into()) };
+            as_theirs(req, caller, word, &|_| pr_waits(p)).map(drop)
+        };
+        let (open, held) = (pr(None), pr(Some(UP + 100)));
+        assert_eq!((pr_waits(&open), pr_waits(&held)), (Waits::Decision { since: UP, held: UP }, Waits::Decision { since: UP, held: UP + 100 }));
+        assert_eq!(pr_waits(&crate::prs::Pr { state: "merged".into(), ..held.clone() }), Waits::Over, "whoever carries it out says how it ended");
+        let session = Caller::Session("t5".into());
+        // On hold: they say it now, or they said it, before the PR was there too, and it is quoted.
+        let early = &[(UP - 1, "open the PR, but don't merge it yet")][..];
+        for caller in [tower(false), session.clone()] {
+            assert!(ask(&caller, &word(false, early), false, "don't merge it yet", &open).is_ok());
+            assert!(ask(&caller, &word(false, early), false, "wait for Jo", &open).is_err());
+            assert!(ask(&caller, &word(false, &[]), false, "don't merge it yet", &open).is_err());
+        }
+        assert!(ask(&tower(true), &word(true, &[(UP + 5, "leave #7 for now")]), false, "leave it", &open).is_ok());
+        // To go in: only what they said since it was held, on their words now or as a whole sentence of theirs.
+        let go = &[(UP + 105, "#7 can go in now. And what else is there?")][..];
+        for caller in [tower(true), tower(false), session, Caller::Unknown] {
+            let on_it = matches!(caller, Caller::Brain(_));
+            for (heard, reason, may) in [(go, "", on_it), (go, "#7 can go in now.", true), (go, "the build is green", false), (&[(UP + 5, "#7 can go in now.")][..], "#7 can go in now.", false)] {
+                let r = ask(&caller, &word(on_it, heard), true, reason, &held);
+                assert_eq!(r.is_ok(), may && caller != Caller::Unknown, "{caller:?} {reason}: {r:?}");
+                assert!(r.is_ok() || r.unwrap_err().starts_with("Not let go from hold: "));
+            }
+        }
+        assert!(ask(&tower(false), &word(false, go), true, "", &held).unwrap_err().contains("--reason"));
+        assert!(ask(&Caller::User, &Word::default(), true, "", &held).is_ok());
     }
 
     const CARD: &str = "d0123456789ab";

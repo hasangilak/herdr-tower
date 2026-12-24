@@ -46,6 +46,7 @@ tower take-back <id> --why "…"       # a tower takes back its own raise that i
 tower hold <id> [--reason "…"]      # on hold: listed under On hold, not counted or said, back when it changes or what it waits for is done
 tower unhold <id> [--why "…"]       # back to waiting for you: counted again, said once
                                    # (a merge that was on hold is never merged by the tower itself, only by your press)
+tower pr hold <pr> --reason "…"    # one pull request isn't merged yet, card or no card: on hold with your words until you press, or say it may go in (tower pr unhold <pr>)
 tower orb           # just the orb
 ```
 
