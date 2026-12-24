@@ -659,7 +659,7 @@ impl Plans {
             return true;
         }
         let Some(p) = lock(&self.book).get(id).cloned().filter(|p| p.address.as_deref() == Some(address)) else { return true };
-        let wanted = p.status != plans::Status::Live || p.waits_for_word() || p.open_findings().next().is_some() || (self.world.waits)(address);
+        let wanted = p.status != plans::Status::Live || p.waits_for_word() || p.open_findings().next().is_some() || (self.world.waits)(address) || p.has_word(now());
         if !wanted || super::watch::test_daemon() {
             return false;
         }
@@ -1723,6 +1723,14 @@ mod tests {
         plans.look_at("p1", "tw-pl");
         assert_eq!((lock(&fake.back).len(), plan_of(&plans, "p1").address.as_deref()), (1, Some("tw-pl")));
         assert!(notes.lock().unwrap().is_empty(), "it goes on in its own conversation: nothing to say");
+        // An answer just given is in the plan a moment before it is in the queue.
+        let (just, _, _, other) = live_plans("just-answered", &["Shop"]);
+        just.change(|b| b.started("p1", "tw-pl", 6)).unwrap();
+        lock(&just.book).plans[0].word_ms = now();
+        assert!(just.comes_back("p1", "tw-pl"));
+        lock(&just.book).plans[0].word_ms = now() - plans::WORD_COMES_MS;
+        assert!(!just.comes_back("p1", "tw-pl"));
+        let _ = std::fs::remove_dir_all(other);
         // At rest for hours, it isn't ended as long as they wait; then it is.
         plans.look_at("p1", "tw-pl");
         later(&plans, 10 * RESTS_MS);
@@ -1876,9 +1884,15 @@ mod tests {
         assert_eq!(with_conversation(argv(), Some("c-1"))[2..], ["claude", "-n", "x", "--resume", "c-1"]);
         assert_eq!(with_conversation(argv(), None), argv());
         // Its first task, typed into a shell, is one word there: nothing of it is run.
-        let line = crate::failover::resume_line("/tmp", &["printf", "%s", "two\nlines, `echo ran` $(echo ran) it's"].map(String::from));
-        let out = std::process::Command::new("/bin/sh").args(["-c", &line]).output().unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "two\nlines, `echo ran` $(echo ran) it's");
+        let run = |dir: &str, argv: &[&str]| {
+            let line = planner_line(dir, &argv.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+            let out = std::process::Command::new("/bin/sh").args(["-c", &format!("{line}\nprintf ' (the shell is there)'")]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        assert_eq!(run("/tmp", &["printf", "%s", "two\nlines, `echo ran` $(echo ran) it's"]), "two\nlines, `echo ran` $(echo ran) it's", "and the shell ends with it");
+        // One that fails leaves the shell, and with it what waits for the planner.
+        assert_eq!(run("/tmp", &["false"]), " (the shell is there)");
+        assert_eq!(run("/nonexistent", &["printf", "ran"]), " (the shell is there)");
         // It is told to go on only when it was at something.
         let mut p = Plan { id: "p1".into(), status: plans::Status::Ready, ..Default::default() };
         assert!(goes_on(&p).is_none());
@@ -3704,8 +3718,17 @@ fn planner_back(p: &Plan, address: &str) -> Result<bool> {
     let (k, v) = crate::accounts::NO_ACCOUNT_DIALOG.split_once('=').unwrap_or_default();
     let argv = planner_argv(p, &[(k.into(), v.into())])?;
     let none = || bail!("its terminal ({address}) isn't there");
-    let start = |id: Option<&str>| brain::start::start(&brain::start::Real { make: &none }, address, &crate::failover::resume_line(&p.dir, &with_conversation(argv.clone(), id))).map(|_| ());
+    let start = |id: Option<&str>| brain::start::start(&brain::start::Real { make: &none }, address, &planner_line(&p.dir, &with_conversation(argv.clone(), id))).map(|_| ());
     back_with(&start, &Herdrs, address, conversation.as_deref())
+}
+
+/// What is typed into the shell a planner's terminal was left with. Not in
+/// the shell's place, as a session's is (`failover::resume_line`): Herdr ends
+/// a terminal whose program ends, and one that fails at its start would take
+/// along what waits in the queue for it. Only a planner that ends well ends it.
+fn planner_line(dir: &str, argv: &[String]) -> String {
+    let cmd = argv.iter().map(|a| crate::reopen::quote(a)).collect::<Vec<_>>().join(" ");
+    format!("cd {} && {cmd} && exit", crate::reopen::quote(dir))
 }
 
 /// `start`s a planner with `conversation`, and as a new one when Claude Code
