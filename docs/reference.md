@@ -1050,7 +1050,8 @@ A panel is never a card or an alert, and nothing is typed under it: one of the
 user's own is left alone, and what is to go in waits until it is closed, an
 answer of the user's too, also one to a session at rest. The same holds for a
 side chat while it has the typing; while the session has it, nothing waits, and
-the session may restart on an update. Something that looks like a side chat but
+the session may restart on an update, but not while an answer is written in the
+chat or the chat goes on under what shows. Something that looks like a side chat but
 says neither is never taken for a free way: nothing is typed, and the reason is
 said. Only when a request of the session's waited behind one for two minutes is
 there a card that says so (behind something half typed in a side chat too:
