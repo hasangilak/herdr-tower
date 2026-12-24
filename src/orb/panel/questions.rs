@@ -158,6 +158,8 @@ pub(super) fn answered_by_tower(state: &Value) -> HashSet<String> {
 pub(super) struct Card {
     /// The question showing (`tabs.len()`: the review).
     step: usize,
+    /// The one the user's own hand went to. (Its dialog can move the card, too.)
+    went: Option<usize>,
     choices: Vec<Choice>,
     /// What the recommendation taken for a question said (`Choice::Rec` is only its place).
     taken: HashMap<usize, String>,
@@ -182,7 +184,26 @@ pub(super) struct Card {
     followed: Option<(usize, Vec<bool>)>,
 }
 
+impl Card {
+    /// To question `step`, not by the user's hand.
+    fn moves(&mut self, step: usize) {
+        if self.step != step {
+            (self.step, self.went) = (step, None);
+        }
+    }
+
+    /// To question `step`, by what the user pressed.
+    fn goes(&mut self, step: usize) {
+        (self.step, self.went) = (step, Some(step));
+    }
+}
+
 impl Asks {
+    /// The question that card `id` shows is the one the user went to.
+    pub(super) fn by_hand(&self, id: &str) -> bool {
+        self.cards.get(id).is_some_and(|c| c.went == Some(c.step))
+    }
+
     /// What is chosen for question `t`, as its recommendations stand now.
     fn chosen(&self, set: &QuestionSet, t: usize) -> Choice {
         let Some(card) = self.cards.get(&set.id) else { return Choice::None };
@@ -225,7 +246,7 @@ pub(super) fn follow_dialog(card: &mut Card, set: &QuestionSet) {
         return;
     }
     card.followed = Some(now);
-    card.step = set.current_tab.min(n);
+    card.moves(set.current_tab.min(n));
 }
 
 /// What a number key, or the tap it stands for, does on a set's card.
@@ -255,6 +276,9 @@ pub(super) fn keys(set: &QuestionSet, step: usize, busy: bool, again: bool) -> V
     if set.status == "failed" && !again {
         return vec![Key::Show, Key::Again];
     }
+    if crate::questions::only_there(set) {
+        return vec![Key::Show];
+    }
     let n = set.tabs.len();
     if n > 1 && step >= n {
         return if all_there(set) { vec![Key::Submit] } else { vec![Key::Submit, Key::Change] };
@@ -272,6 +296,35 @@ pub(super) fn keys(set: &QuestionSet, step: usize, busy: bool, again: bool) -> V
     }
 }
 
+/// A dialog the tower can't answer from here (`only_there`): why there is nothing to press but the way to its session,
+/// and every question with its options, to read.
+pub(super) fn only_there_words(set: &QuestionSet, headline: AnyElement) -> Vec<AnyElement> {
+    let g = glass();
+    let one = set.tabs.len() == 1;
+    let mut out = vec![headline, cstat(sentence(crate::questions::ONLY_THERE), false)];
+    for (t, tab) in set.tabs.iter().enumerate() {
+        let id = format!("there-{}-{t}", set.id);
+        let options = tab.options.iter().map(|o| {
+            let about = o.description.trim();
+            h_flex().items_start().gap(px(8.0)).child(div().flex_none().child("·")).child(
+                v_flex().flex_1().min_w_0().child(div().text_color(g.text).child(o.label.clone())).when(!about.is_empty(), |el| el.child(div().child(about.to_string()))),
+            )
+        });
+        out.push(
+            v_flex()
+                .debug_selector(move || id)
+                .gap(px(3.0))
+                .text_size(px(13.0))
+                .line_height(px(18.0))
+                .text_color(g.muted)
+                .when(!one, |el| el.child(div().font_weight(FontWeight::SEMIBOLD).text_color(g.text).child(tab.question.clone())))
+                .children(options)
+                .into_any_element(),
+        );
+    }
+    out
+}
+
 /// A tab of a Claude dialog whose question wasn't read yet (only the
 /// screen's tab was, before the session's transcript had the rest).
 pub(super) fn unread(set: &QuestionSet, t: usize) -> bool {
@@ -280,7 +333,8 @@ pub(super) fn unread(set: &QuestionSet, t: usize) -> bool {
 
 /// A card carried over to its set read again (`new.replaces` it): what was
 /// chosen stays for the questions that didn't change; the others start
-/// over, the card shows the first of them, and says so.
+/// over, the card shows the first of them, and says so. (One that wasn't
+/// read before is no change: the card stays where it is.)
 pub(super) fn carry_card(mut card: Card, new: &QuestionSet) -> Card {
     let n = new.tabs.len();
     let changed: Vec<usize> = (0..n).filter(|t| !card.tabs.get(*t).is_some_and(|old| crate::questions::same_tab(old, &new.tabs[*t]))).collect();
@@ -292,9 +346,10 @@ pub(super) fn carry_card(mut card: Card, new: &QuestionSet) -> Card {
     }
     card.error = None;
     card.sending = false;
-    card.note = changed.first().map(|t| {
-        card.step = *t;
-        let title = &new.tabs[*t].title;
+    let was_read = |t: &usize| new.kind != "claude-ask" || card.tabs.get(*t).is_some_and(|old| !old.question.trim().is_empty() && !old.options.is_empty());
+    card.note = changed.into_iter().find(was_read).map(|t| {
+        card.moves(t);
+        let title = &new.tabs[t].title;
         if title.is_empty() { "The session's questions were read again: check this one, then submit.".to_string() } else { format!("The session's questions were read again: check “{title}”, then submit.") }
     });
     card.tabs = new.tabs.clone();
@@ -364,11 +419,6 @@ impl Panel {
             if let Some((oid, _, _)) = self.asks.other.as_mut().filter(|(oid, _, _)| oid == old) {
                 *oid = set.id.clone();
             }
-            // (Without a notice: this runs as the tower's state is observed.)
-            if self.acts(cx).dismissed.contains(old) {
-                let id = set.id.clone();
-                self.tower.update(cx, |t, _| t.acts.dismissed.insert(id));
-            }
         }
         // Each card follows its dialog (answered tab by tab in the terminal, it moves on).
         for set in &sets {
@@ -397,13 +447,18 @@ impl Panel {
 
     /// The question of `set` its card shows (`tabs.len()`: the review).
     pub(super) fn step_of(&mut self, set: &QuestionSet) -> usize {
+        let kept = self.step_kept(&set.id);
         let n = set.tabs.len();
         let c = self.asks.cards.entry(set.id.clone()).or_default();
-        follow_dialog(c, set);
-        c.step = c.step.min(if n > 1 { n } else { 0 });
-        if c.tabs.is_empty() {
+        // (Also while its step is kept: a set asked anew goes by what this one asked. And more of it may be read by now.)
+        if c.tabs.is_empty() || (c.tabs.len() == n && (0..n).any(|t| c.tabs[t].question.trim().is_empty() && !unread(set, t))) {
             c.tabs = set.tabs.clone();
         }
+        if let Some(step) = kept {
+            return step.min(n);
+        }
+        follow_dialog(c, set);
+        c.step = c.step.min(if n > 1 { n } else { 0 });
         if set.status != "failed" {
             c.again = false;
         }
@@ -422,7 +477,9 @@ impl Panel {
 
     /// (Its answer goes in, why it didn't, what to say of it.)
     pub(super) fn card_notes(&self, id: &str) -> (bool, Option<String>, Option<String>) {
-        self.asks.cards.get(id).map(|c| (c.sending, c.error.clone(), c.note.clone())).unwrap_or_default()
+        // (What is said of the questions read again comes with them.)
+        let note = |c: &Card| c.note.clone().filter(|_| self.step_kept(id).is_none());
+        self.asks.cards.get(id).map(|c| (c.sending, c.error.clone(), note(c))).unwrap_or_default()
     }
 
     /// Opens "Other" on a question, or on a decision's card (`tab` 0),
@@ -437,15 +494,16 @@ impl Panel {
         // What it held (kept, or from before a restart), the caret at its end: what is typed next goes on from there.
         let end = content.text().len();
         self.set_content(&field, content, end, window, cx);
-        let (id2, tab2) = (id.to_string(), tab);
-        cx.subscribe_in(&field, window, move |this, field, ev: &InputEvent, _, cx| match ev {
-            InputEvent::PressEnter { shift: false, .. } => this.other_entered(&id2, tab2, cx),
-            // Kept as it stands: it comes back after a restart, or with the window opened again.
-            // (Only while it is the open field: an answer that went closed it, and its words with it.)
-            InputEvent::Change if this.asks.other.as_ref().is_some_and(|(oid, ot, f)| *oid == id2 && *ot == tab2 && f == field) => {
-                crate::unsent::put(&crate::unsent::Key::other(&id2, tab2), super::typed::draft_of(&field.read(cx).content()))
+        cx.subscribe_in(&field, window, move |this, field, ev: &InputEvent, _, cx| {
+            // Only while it is the open field (an answer that went closed it, and its words with it),
+            // and for what it is open on now: a dialog read again has another id.
+            let Some((id, tab)) = this.asks.other.as_ref().filter(|(_, _, f)| f == field).map(|(id, tab, _)| (id.clone(), *tab)) else { return };
+            match ev {
+                InputEvent::PressEnter { shift: false, .. } => this.other_entered(&id, tab, cx),
+                // Kept as it stands: it comes back after a restart, or with the window opened again.
+                InputEvent::Change => crate::unsent::put(&crate::unsent::Key::other(&id, tab), super::typed::draft_of(&field.read(cx).content())),
+                _ => {}
             }
-            _ => {}
         })
         .detach();
         let card = self.asks.cards.entry(id.to_string()).or_default();
@@ -453,9 +511,42 @@ impl Panel {
         if !matches!(card.choices[tab], Choice::Opts(_)) {
             card.choices[tab] = Choice::Other;
         }
-        self.asks.other = Some((id.to_string(), tab, field));
+        self.asks.other = Some((id.to_string(), tab, field.clone()));
+        self.words_count(cx);
+        cx.subscribe(&field, |this, field, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) && this.asks.other.as_ref().is_some_and(|(_, _, f)| *f == field) {
+                this.words_count(cx);
+            }
+        })
+        .detach();
         self.tower.update(cx, |t, _| t.deck.stays());
         cx.notify();
+    }
+
+    /// On a question that takes one answer, the words in its open field are that answer as soon as there are any, whatever was
+    /// chosen before. (Where several can be ticked they go with the ticks.) Whether there are.
+    fn words_count(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((id, tab, field)) = self.asks.other.clone() else { return false };
+        if field.read(cx).content().text().trim().is_empty() {
+            return false;
+        }
+        let ticks = self.open_sets(cx).iter().find(|s| s.id == id).and_then(|s| s.tabs.get(tab)).is_some_and(|t| t.multi);
+        if !ticks && self.asks.cards.get(&id).and_then(|c| c.choices.get(tab)).is_some_and(|c| *c != Choice::Other) {
+            self.choose(&id, tab, Choice::Other, cx);
+        }
+        true
+    }
+
+    /// Enter in the open field of question `t`, or the button by it: its words go out. With none typed nothing does, whatever was
+    /// chosen before.
+    pub(super) fn commit_words(&mut self, set: &QuestionSet, t: usize, cx: &mut Context<Self>) {
+        let one = set.tabs.get(t).is_some_and(|tab| !tab.multi);
+        // (As before, "Next" goes on to the next of several with nothing answered.)
+        if !self.words_count(cx) && one && (set.tabs.len() == 1 || !look::before()) {
+            self.asks.cards.entry(set.id.clone()).or_default().error = Some("Nothing is typed here yet.".into());
+            return cx.notify();
+        }
+        self.commit(set, t, cx);
     }
 
     /// Enter in a card's typed answer: what the card's own button does.
@@ -463,7 +554,7 @@ impl Panel {
     /// while its answer goes in. A decision's own words: Answer.
     fn other_entered(&mut self, id: &str, tab: usize, cx: &mut Context<Self>) {
         // What the words answer isn't so any more: as for a press on Send, first what is. The words stay.
-        if let Some(card) = self.stale_at(id) {
+        if let Some(card) = self.stale_at(id, cx) {
             let button = self.still.one_of([format!("send-{card}"), format!("send-{id}"), format!("next-{id}")]).unwrap_or_else(|| format!("send-{card}").into());
             return self.not_sent(&button, No::Changed, cx);
         }
@@ -475,7 +566,7 @@ impl Panel {
         if let Some(set) = self.open_sets(cx).into_iter().find(|s| s.id == id) {
             let sending = self.asks.cards.get(id).is_some_and(|c| c.sending);
             if !sending && !matches!(set.status.as_str(), "answering" | "queued") {
-                self.commit(&set, tab, cx);
+                self.commit_words(&set, tab, cx);
             }
             return;
         }
@@ -547,8 +638,16 @@ impl Panel {
 
     pub(super) fn go(&mut self, id: &str, step: usize, cx: &mut Context<Self>) {
         self.keep_other(cx);
-        self.asks.cards.entry(id.to_string()).or_default().step = step;
+        self.asks.cards.entry(id.to_string()).or_default().goes(step);
         cx.notify();
+    }
+
+    /// The same by a press on Back, or on a question of the review: on a card that changed it shows that first.
+    pub(super) fn turn_to(&mut self, id: &str, step: usize, cx: &mut Context<Self>) {
+        match self.stale_at(id, cx) {
+            Some(_) => self.show_news(cx),
+            None => self.go(id, step, cx),
+        }
     }
 
     /// The answers for every question, or the first one still unanswered.
@@ -583,7 +682,7 @@ impl Panel {
                 if changed {
                     card.choices[t] = Choice::None;
                 }
-                card.step = t;
+                card.goes(t);
                 card.note = None;
                 card.error = Some(if unread(set, t) {
                     "This question hasn't been read yet: it shows here in a moment, or answer it in the session.".into()
@@ -681,12 +780,22 @@ impl Panel {
     /// with it; an older daemon's is the set itself.
     pub(super) fn dismiss_card(&mut self, d: &Decision, cx: &mut Context<Self>) {
         let sets: Vec<String> = d.question_id.iter().cloned().chain(d.sessions.iter().filter_map(|s| s.question_id.clone())).collect();
+        let asked: Vec<QuestionSet> = self.open_sets(cx).into_iter().filter(|s| sets.contains(&s.id)).collect();
         self.act(cx, |a| {
             a.dismissed.insert(d.id.clone());
             a.dismissed.extend(sets.iter().cloned());
+            a.away.extend(asked.into_iter().map(|s| (s.id.clone(), s)));
         });
         let target = if crate::decisions::is_id(&d.id) { d.id.clone() } else { d.question_id.clone().unwrap_or_else(|| d.id.clone()) };
-        cx.background_executor().spawn(async move { crate::answers::dismiss(&target) }).detach();
+        let (card, asked) = (d.id.clone(), sets.clone());
+        let sent = cx.background_executor().spawn(async move { crate::answers::dismiss_shown(&target, sets) });
+        // It asks something else by now, and the tower left it open: it shows again.
+        cx.spawn(async move |this, cx| {
+            if matches!(sent.await, Ok(false)) {
+                let _ = this.update(cx, |this, cx| this.act(cx, |a| a.dismissed.retain(|x| *x != card && !asked.contains(x))));
+            }
+        })
+        .detach();
         cx.notify();
     }
 
@@ -704,18 +813,24 @@ impl Panel {
 // A set as the queue's card.
 
 impl Panel {
+    /// The question of `set` its card shows, as `step_of` has it.
+    pub(super) fn step_at(&self, set: &QuestionSet) -> usize {
+        let n = set.tabs.len();
+        let own = || self.asks.cards.get(&set.id).map_or(0, |c| c.step);
+        self.step_kept(&set.id).unwrap_or_else(own).min(if n > 1 { n } else { 0 })
+    }
+
     /// The number keys of a set's card as it shows now.
     pub(super) fn ask_keys(&self, set: &QuestionSet) -> Vec<Key> {
         let card = self.asks.cards.get(&set.id);
-        let n = set.tabs.len();
-        let step = card.map(|c| c.step).unwrap_or(0).min(if n > 1 { n } else { 0 });
+        let step = self.step_at(set);
         let busy = card.is_some_and(|c| c.sending) || matches!(set.status.as_str(), "answering" | "queued");
         keys(set, step, busy, card.is_some_and(|c| c.again))
     }
 
     /// Does what a key of the card stands for.
     pub(super) fn ask_key(&mut self, set: &QuestionSet, key: Key, cx: &mut Context<Self>) {
-        let step = self.asks.cards.get(&set.id).map(|c| c.step).unwrap_or(0);
+        let step = self.step_at(set);
         match key {
             Key::Rec(i) => self.tap(set, step, Choice::Rec(i), cx),
             Key::Opt(i) => {
@@ -778,24 +893,17 @@ impl Panel {
         let id = set.id.clone();
         // What was typed for its questions before (a restart, a window closed since).
         self.hydrate_card(&id);
-        let (step, sending, error, note, again) = {
-            let c = self.asks.cards.entry(id.clone()).or_default();
-            follow_dialog(c, set);
-            c.step = c.step.min(if n > 1 { n } else { 0 });
-            if c.tabs.is_empty() {
-                c.tabs = set.tabs.clone();
-            }
-            if set.status != "failed" {
-                c.again = false;
-            }
-            (c.step, c.sending, c.error.clone(), c.note.clone(), c.again)
-        };
+        // (Of its question, its keys and what a press answers there is one step: the card's.)
+        let step = self.step_of(set);
+        let ((sending, error, note), again) = (self.card_notes(&id), self.again(&id));
         let busy = sending || matches!(set.status.as_str(), "answering" | "queued");
         let stopped = set.status == "failed" && !again;
         let keys = keys(set, step, busy, again);
         let key_of = |k: Key| keys.iter().position(|x| *x == k);
         let (tag, rest) = if stopped {
             (tag.to_string(), "stopped".to_string())
+        } else if crate::questions::only_there(set) {
+            (tag.to_string(), format!("{} · {}", d.stake(), d.waited(now_ms)))
         } else if n > 1 && step >= n && all_there(set) {
             ("Review".to_string(), format!("{n} answered in the terminal"))
         } else if n > 1 && step >= n {
@@ -825,6 +933,17 @@ impl Panel {
                 acts_row()
                     .child(self.stands(mbtn(format!("show-{id}"), "Open the session", true, key_of(Key::Show)), format!("show-{id}"), key_of(Key::Show), "Open the session", cx, move |this, cx| this.ask_key(&s1, Key::Show, cx)))
                     .child(self.stands(mbtn(format!("again-{id}"), "Try again", false, key_of(Key::Again)), format!("again-{id}"), key_of(Key::Again), "Try again", cx, move |this, cx| this.ask_key(&s2, Key::Again, cx)))
+                    .into_any_element(),
+            );
+            return card_box(true).children(body).into_any_element();
+        }
+        if crate::questions::only_there(set) {
+            let s = set.clone();
+            let words = only_there_words(set, card_title(&set.title));
+            body.push(self.room("words", 10.0, words, cx));
+            body.push(
+                acts_row()
+                    .child(self.stands(mbtn(format!("show-{id}"), "Open the session", true, key_of(Key::Show)), format!("show-{id}"), key_of(Key::Show), "Open the session", cx, move |this, cx| this.ask_key(&s, Key::Show, cx)))
                     .into_any_element(),
             );
             return card_box(true).children(body).into_any_element();
@@ -986,7 +1105,8 @@ impl Panel {
                 .text_size(px(12.0))
                 .text_color(g.muted)
                 .child(if tab.multi { "Tick any of the session’s options" } else { "The session’s own options" });
-            for (i, o) in own.iter().map(|i| (*i, &tab.options[*i])) {
+            for i in own.iter().copied() {
+                let (label, about) = crate::questions::own_button(set, tab, i);
                 let on = matches!(&now, Choice::Opts(v) if v.contains(&i));
                 let (s, multi) = (set.clone(), tab.multi);
                 let mut chip = h_flex()
@@ -1004,16 +1124,15 @@ impl Panel {
                     .when(on, |el| el.bg(fill(PALE)).border_color(fill(PALE)).text_color(rgb(NAVY)))
                     .when(!on, |el| el.border_color(rgba(LINE)).hover(|s| s.bg(rgba(SOFT))))
                     .children(key_of(Key::Opt(i)).map(kbd))
-                    .child(div().min_w_0().child(o.label.clone()))
+                    .child(div().min_w_0().child(label.clone()))
                     .when(!busy, |el| {
                         // Ticks go on one after the other, however quick.
-                        self.stands_for(if multi { Takes::Each } else { Takes::Once }, el, format!("own-{id}-{t}-{i}"), key_of(Key::Opt(i)), &o.label, cx, move |this, cx| {
+                        self.stands_for(if multi { Takes::Each } else { Takes::Once }, el, format!("own-{id}-{t}-{i}"), key_of(Key::Opt(i)), &label, cx, move |this, cx| {
                             let current = this.asks.cards.get(&s.id).and_then(|c| c.choices.get(t)).cloned().unwrap_or_default();
                             this.tap(&s, t, toggle(&current, multi, i), cx);
                         })
                     });
-                if !o.description.is_empty() {
-                    let about = o.description.clone();
+                if !about.is_empty() {
                     chip = chip.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(about.clone()).build(window, cx));
                 }
                 row = row.child(chip);
@@ -1103,7 +1222,7 @@ impl Panel {
         let mut row = acts_row();
         if back {
             let id2 = id.clone();
-            row = row.child(mbtn(format!("back-{id}"), "Back", false, None).on_click(cx.listener(move |this, _, _, cx| this.go(&id2, t - 1, cx))));
+            row = row.child(mbtn(format!("back-{id}"), "Back", false, None).on_click(cx.listener(move |this, _, _, cx| this.turn_to(&id2, t - 1, cx))));
         }
         if next {
             let label = if n == 1 { "Answer" } else if next_open(set, t) == n { "Review" } else { "Next" };
@@ -1113,7 +1232,7 @@ impl Panel {
             row = row.child(
                 mbtn(format!("next-{id}"), label, n == 1, None)
                     .when(busy, |el| el.opacity(0.5))
-                    .when(!busy, |el| self.stands_for(takes, el, format!("next-{id}"), None, label, cx, move |this, cx| this.commit(&s, t, cx))),
+                    .when(!busy, |el| self.stands_for(takes, el, format!("next-{id}"), None, label, cx, move |this, cx| if typed { this.commit_words(&s, t, cx) } else { this.commit(&s, t, cx) })),
             );
         }
         Some(row.into_any_element())
@@ -1145,7 +1264,7 @@ impl Panel {
                         Some(a) => div().text_color(rgb(AMBER)).child(a),
                         None => div().text_color(rgb(ROSE)).child("Not answered yet"),
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| this.go(&id2, t, cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| this.turn_to(&id2, t, cx))),
             );
         }
         out.push(rows.into_any_element());
@@ -1233,10 +1352,15 @@ mod tests {
         };
         let c = carry_card(card, &whole);
         assert_eq!(c.choices, [Choice::Opts(vec![1]), Choice::None], "tab 0's answer stays; tab 1 starts over");
-        assert_eq!(c.step, 1, "it shows the question that is new");
-        assert!(c.error.is_none());
-        assert!(c.note.as_deref().is_some_and(|n| n.contains("Unmute test")), "{:?}", c.note);
+        // One that wasn't read before is no change: nothing moves by itself.
+        assert_eq!((c.step, c.note.is_none(), c.error.is_none()), (2, true, true));
         assert!(!unread(&whole, 1));
+        // One that was read and is another now: the card shows it, and says so.
+        let mut other = whole.clone();
+        other.tabs[1].question = "Run it on the live tower?".into();
+        let c = carry_card(Card { step: 2, went: Some(2), choices: vec![Choice::Opts(vec![1]), Choice::Rec(0)], tabs: whole.tabs.clone(), ..Default::default() }, &other);
+        assert_eq!((c.step, c.went, c.choices.last()), (1, None, Some(&Choice::None)), "it shows the question that is new");
+        assert!(c.note.as_deref().is_some_and(|n| n.contains("Unmute test")), "{:?}", c.note);
         // Nothing changed: all kept, no note.
         let same = carry_card(Card { step: 2, choices: vec![Choice::Opts(vec![0]), Choice::Opts(vec![2])], tabs: whole.tabs.clone(), ..Default::default() }, &whole);
         assert_eq!((same.step, same.note.is_none(), same.choices.len()), (2, true, 2));

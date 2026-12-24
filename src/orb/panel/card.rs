@@ -186,8 +186,8 @@ pub(super) fn marks_view(i: usize, seen: &InView) -> AnyElement {
 /// the cards before did. Several: the tower's chain, which merges them in order.
 fn merge_send(card: &str, lines: &[Line], keys: Vec<String>, anyway: bool) -> model::Send {
     match (keys.as_slice(), keys.first().and_then(|k| lines.iter().find(|l| l.key == *k))) {
-        ([_], Some(l)) => model::Send::MergeOne { key: l.key.clone(), repo: l.pr.repo.clone(), number: l.pr.number, sha: l.pr.head_sha.clone(), anyway },
-        _ => model::Send::Merge { card: card.to_string(), prs: keys },
+        ([_], Some(l)) => model::Send::MergeOne { key: l.key.clone(), repo: l.pr.repo.clone(), number: l.pr.number, sha: l.pr.head_sha.clone(), base: l.pr.base.clone(), anyway },
+        _ => model::Send::Merge { card: card.to_string(), prs: keys, shown: super::prchip::shown(lines) },
     }
 }
 
@@ -352,7 +352,7 @@ pub(super) fn merge_answers(lines: &[Line], acts: Vec<(String, bool, MergeAct)>)
             }
             MergeAct::Override(k) | MergeAct::Go(k, true) => {
                 let base = lines.iter().find(|l| l.key == k).map_or("", |l| l.pr.base.as_str());
-                Answer::new(merge_into(base), Press::Merge(MergeAct::Go(k, true))).pick(primary)
+                Answer::new(merge_into(base), Press::Merge(MergeAct::Go(k, true)))
             }
             MergeAct::Go(ref k, false) => {
                 let base = lines.iter().find(|l| l.key == *k).map_or(into.as_str(), |l| l.pr.base.as_str());
@@ -361,11 +361,20 @@ pub(super) fn merge_answers(lines: &[Line], acts: Vec<(String, bool, MergeAct)>)
             act => Answer::new(label, Press::Merge(act)).pick(primary),
         })
         .collect();
-    // Conflicts nobody works on: its session can.
+    // Conflicts or a failed check nobody works on: its session can. That comes before merging
+    // although a check fails, which stands below it and is never the one suggested.
+    let past = out.iter().position(|a| match &a.press {
+        Press::Merge(MergeAct::Go(_, true)) => true,
+        Press::Merge(MergeAct::Ask(k)) => primary_after_failure(lines, k),
+        _ => false,
+    });
+    let mut at = past.unwrap_or(out.len());
     for l in lines {
-        if let Some(label) = super::prchip::resolve_label(&l.pr) {
+        if let Some(label) = crate::fixes::button(&l.pr) {
             let label = if lines.len() > 1 { format!("{label} in #{}", l.pr.number) } else { label.to_string() };
-            out.push(Answer::new(label, Press::Resolve(l.pr.key())));
+            let pick = past.is_some() && crate::failed::real(&l.pr) && !out.iter().any(|a| a.pick);
+            out.insert(at, Answer::new(label, Press::Resolve(l.pr.key())).pick(pick));
+            at += 1;
         }
     }
     out
@@ -424,6 +433,8 @@ pub(super) fn pr_facts(l: &Line) -> (Vec<(Tone, String)>, Vec<(Tone, String)>) {
         "failing" => mind.push((
             Tone::Bad,
             match pr.checks.failing.as_slice() {
+                // One of them never really ran: which, and why.
+                _ if crate::failed::words(pr).is_some() => sentence(&pr.checks_line()),
                 [] => "A check fails".into(),
                 [one] => format!("A check fails: {one}"),
                 many => format!("{} checks fail: {}", many.len(), many.join(", ")),
@@ -579,6 +590,9 @@ impl Panel {
         if let Some(why) = self.tower.read(cx).deck.trouble(&d.id) {
             let id = format!("trouble-{}", d.id);
             body.push(div().debug_selector(move || id).child(cstat(sentence(why), true)).into_any_element());
+        } else if let Some(word) = self.word_on(d, cx) {
+            let id = format!("word-{}", d.id);
+            body.push(div().debug_selector(move || id).child(cstat(word.to_string(), false)).into_any_element());
         }
         if !answers.is_empty() {
             body.push(self.answers_el(d, &answers, cx));
@@ -601,7 +615,7 @@ impl Panel {
         if d.count > 1 {
             small.push(format!("asked {} times", d.count));
         }
-        let of = set.filter(|(s, _)| s.tabs.len() > 1).map(|(s, t)| if t >= s.tabs.len() { "Review".to_string() } else { format!("{} of {}", t + 1, s.tabs.len()) });
+        let of = set.filter(|(s, _)| s.tabs.len() > 1 && !crate::questions::only_there(s)).map(|(s, t)| if t >= s.tabs.len() { "Review".to_string() } else { format!("{} of {}", t + 1, s.tabs.len()) });
         let d2 = d.clone();
         // How long it waits, or in its place that there is news, in a room of its own: what comes and
         // goes there never decides how many lines the head has, so the answers below stay put.
@@ -672,6 +686,9 @@ impl Panel {
         if set.status == "failed" && !self.again(&set.id) {
             let why = error.or_else(|| set.error.clone()).unwrap_or_else(|| "It stopped.".into());
             return vec![headline("Your answer didn't go in").into_any_element(), about(&format!("{} Nothing more was typed.", sentence(&why)))];
+        }
+        if crate::questions::only_there(set) {
+            return super::questions::only_there_words(set, headline(&plain(&set.title)).into_any_element());
         }
         if t >= n {
             out.push(headline("Send these answers?").into_any_element());
@@ -784,7 +801,7 @@ impl Panel {
         }
         match active.map(|l| (l, &l.step)) {
             Some((l, Step::Merging)) => out.push(cstat_busy(format!("Merging #{}…", l.pr.number))),
-            Some((_, Step::Failed(e))) => out.push(cstat(format!("Not merged: {e}"), true)),
+            Some((_, Step::Failed(e))) => out.push(cstat(super::prchip::not_merged(e), true)),
             Some((l, _)) => {
                 let asked = again(if self.acts(cx).chain.contains(&d.id) { lines.iter().filter(|l| l.clean()).collect() } else { vec![l] });
                 out.push(div().text_size(px(14.0)).line_height(px(20.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(AMBER)).child(asked).into_any_element());
@@ -812,17 +829,17 @@ impl Panel {
         }
         let mut order = shown_order(d);
         // (Where they stood when the card came up, whichever the tower would pick by now.)
-        order.sort_by_key(|i| self.held_place(d, &d.options[*i].label).unwrap_or(usize::MAX));
+        order.sort_by_key(|i| self.held_place(d, *i).unwrap_or(usize::MAX));
         order.into_iter().map(|i| Answer::new(&d.options[i].label, Press::Option(i)).pick(d.options[i].pick).why(&d.options[i].why)).collect()
     }
 
     /// A question set's answers on the question showing: the tower's three
     /// (its pick first) and the dialog's own that they don't cover; the
     /// dialog's own alone while the tower still works on its three.
-    fn set_answers(&mut self, set: &QuestionSet, cx: &gpui::App) -> Vec<Answer> {
+    pub(super) fn set_answers(&mut self, set: &QuestionSet, cx: &gpui::App) -> Vec<Answer> {
         let t = self.step_of(set);
         let keys = self.ask_keys(set);
-        let recs = set.recommendations.as_ref().and_then(|r| r.iter().find(|r| r.tab == t)).filter(|r| !r.options.is_empty());
+        let recs = set.recommendations.as_ref().and_then(|r| r.iter().find(|r| r.tab == t)).filter(|r| !r.options.is_empty() && !crate::questions::only_there(set));
         let chosen = self.chosen(&set.id, t);
         let Some(tab) = set.tabs.get(t) else {
             // The review, or a set of one that is over.
@@ -830,8 +847,8 @@ impl Panel {
         };
         let late = self.late_pick(set, t, cx);
         let own = |i: usize| {
-            let o = &tab.options[i];
-            Answer { pick: late.as_ref().is_some_and(|l| l.trim().eq_ignore_ascii_case(o.label.trim())), tick: tab.multi.then(|| matches!(&chosen, Choice::Opts(v) if v.contains(&i))), ..Answer::new(&o.label, Press::Ask(Key::Opt(i))).why(&o.description) }
+            let (label, why) = crate::questions::own_button(set, tab, i);
+            Answer { pick: late.as_ref().is_some_and(|l| l.trim().eq_ignore_ascii_case(label.trim())), tick: tab.multi.then(|| matches!(&chosen, Choice::Opts(v) if v.contains(&i))), ..Answer::new(&label, Press::Ask(Key::Opt(i))).why(&why) }
         };
         let mut out: Vec<Answer> = vec![];
         for k in keys {
@@ -945,7 +962,8 @@ impl Panel {
     #[cfg(test)]
     pub(super) fn drawn_card(&mut self, cx: &mut Context<Self>) -> Option<Decision> {
         let id = self.shown_open.clone()?;
-        self.decisions(cx).into_iter().find(|d| d.id == id)
+        let live = self.decisions(cx).into_iter().find(|d| d.id == id)?;
+        Some(self.as_held(&live, cx).map_or(live, |(d, _)| d))
     }
 
     /// `offer_face` of `d` as it is now.
@@ -969,7 +987,7 @@ impl Panel {
                 let label = o.label.clone();
                 let rule = model::rule_offer(d, &label);
                 // With what the card showed at that number: the tower refuses it if that changed meanwhile.
-                let body = self.signed(json!({ "choice": i, "label": label }));
+                let body = self.signed(json!({ "choice": o.place.unwrap_or(i), "label": label }));
                 self.leave(&d.id, label, rule, model::Send::Answer { target: d.id.clone(), body }, cx);
             }
             Press::Ask(key) => {
@@ -1012,6 +1030,7 @@ impl Panel {
     /// Your own words, and Details.
     fn card_foot(&mut self, d: &Decision, set: Option<(&QuestionSet, usize)>, answers: &[Answer], open: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let g = glass();
+        let there_only = set.is_some_and(|(s, _)| crate::questions::only_there(s));
         let (id, tab) = match set {
             Some((s, t)) => (s.id.clone(), t),
             None => (d.id.clone(), 0),
@@ -1019,7 +1038,7 @@ impl Panel {
         let merge = d.kind == Kind::Merge;
         // Where words can be typed at all.
         let words = match set {
-            Some((s, t)) => s.status != "failed" && t < s.tabs.len() && !there(s, t) && !(unread(s, t) && s.tabs.len() > 1) && (s.tabs[t].allows_other || s.tabs[t].options.is_empty()),
+            Some((s, t)) => s.status != "failed" && !there_only && t < s.tabs.len() && !there(s, t) && !(unread(s, t) && s.tabs.len() > 1) && (s.tabs[t].allows_other || s.tabs[t].options.is_empty()),
             None => d.kind != Kind::Blocked,
         };
         let field = self.asks.other_open(&id, tab).filter(|_| words);
@@ -1077,7 +1096,7 @@ impl Panel {
                             .items_center()
                             .child(self.sends_words(mbtn(format!("send-{id}"), if merge { "Ask for it" } else { "Send" }, false, None), format!("send-{id}"), cx, move |this, cx| match &s2 {
                                 _ if !this.as_drawn(&d2.id, cx) => this.not_sent(&format!("send-{}", d2.id).into(), No::Changed, cx),
-                                Some((set, t)) => this.commit(set, *t, cx),
+                                Some((set, t)) => this.commit_words(set, *t, cx),
                                 None => this.answer_words(&d2.id, cx),
                             }))
                             .child(mbtn(format!("words-cancel-{id}"), "Cancel", false, None).on_click(cx.listener(move |this, _, _, cx| this.close_pr_words(&id2, cx))))
@@ -1090,11 +1109,11 @@ impl Panel {
         }
         let mut row = h_flex().w_full().gap(px(6.0)).items_center();
         // Back to the question before; ticks go with a button.
-        if let Some((s, t)) = set.filter(|(s, t)| s.tabs.len() > 1 && *t > 0) {
+        if let Some((s, t)) = set.filter(|(s, t)| s.tabs.len() > 1 && *t > 0 && !there_only) {
             let id2 = s.id.clone();
-            row = row.child(mbtn(format!("back-{id}"), "Back", false, None).on_click(cx.listener(move |this, _, _, cx| this.go(&id2, t - 1, cx))));
+            row = row.child(mbtn(format!("back-{id}"), "Back", false, None).on_click(cx.listener(move |this, _, _, cx| this.turn_to(&id2, t - 1, cx))));
         }
-        if let Some((s, t)) = set.filter(|(s, t)| s.tabs.len() > 1 && *t < s.tabs.len() && there(s, *t)) {
+        if let Some((s, t)) = set.filter(|(s, t)| s.tabs.len() > 1 && *t < s.tabs.len() && there(s, *t) && !there_only) {
             let s = s.clone();
             row = row.child(self.stands(mbtn(format!("next-{id}"), "Next", false, None), format!("next-{id}"), None, "Next", cx, move |this, cx| this.commit(&s, t, cx)));
         }
@@ -1252,7 +1271,7 @@ impl Panel {
                         Some(a) => div().font_weight(FontWeight::SEMIBOLD).child(a),
                         None => div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(ROSE)).child("Not answered yet"),
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| this.go(&id, t, cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| this.turn_to(&id, t, cx))),
             );
         }
         rows.into_any_element()
@@ -1272,6 +1291,7 @@ impl Panel {
         }
         let open = self.holds(open, cx);
         self.shown_open = open.as_ref().map(|d| d.id.clone());
+        self.shown_in = self.still.frame();
         self.shown_queue = queue.iter().filter(|d| d.yours()).map(|d| d.id.clone()).collect();
         let face = open.as_ref().map(|d| self.offer_of(d, cx));
         self.in_view.borrow_mut().clear();
@@ -1473,14 +1493,14 @@ impl Panel {
                 if let Some(r) = self.run_of(d, cx).filter(|r| !r.over) {
                     let now = r.links.iter().find(|(_, l)| l != "merged" && !l.starts_with("passed over")).or(r.links.last());
                     let line = now.map(|(k, l)| format!("Merging #{}: {l}", k.rsplit('#').next().unwrap_or(""))).unwrap_or_else(|| "Merging…".into());
-                    let (d2, id) = (d.clone(), r.id.clone());
+                    let (d2, id, stop) = (d.clone(), r.id.clone(), SharedString::from(format!("stop-{}", r.id)));
                     return h_flex()
                         .w_full()
                         .px(px(4.0))
                         .gap(px(8.0))
                         .items_center()
                         .child(div().flex_1().min_w_0().child(cstat_busy(line)))
-                        .child(mbtn(format!("stop-{}", r.id), "Stop", false, None).on_click(cx.listener(move |this, _, _, cx| this.merge_act(&d2, MergeAct::Stop(id.clone()), cx))))
+                        .child(self.stands_for(Takes::Beside, mbtn(stop.clone(), "Stop", false, None), stop, None, "Stop", cx, move |this, cx| this.merge_act(&d2, MergeAct::Stop(id.clone()), cx)))
                         .into_any_element();
                 }
                 if d.kind == Kind::Merge {
@@ -1688,7 +1708,7 @@ mod tests {
             checks: crate::prs::Checks { state: checks.into(), failing: if checks == "failing" { vec!["lint".into()] } else { vec![] }, ..Default::default() },
             ..Default::default()
         };
-        Line { key: pr.key(), gate: crate::prs::gate(&pr), pr, step }
+        Line { key: pr.key(), gate: crate::prs::gate(&pr), pr, step, since: false }
     }
 
     fn offered(lines: &[Line], chained: bool) -> Vec<Answer> {
@@ -1713,6 +1733,31 @@ mod tests {
         }
         let asked = offered(&[line(1, "main", "passing", Step::Confirm)], true);
         assert_eq!(asked.iter().map(|a| a.label.as_str()).collect::<Vec<_>>(), ["Yes, merge into main", "Cancel"]);
+    }
+
+    /// `line` whose check is read: it really failed.
+    fn broken(number: u64, step: Step) -> Line {
+        use crate::failed::{Came, Failed, tests::run};
+        let mut l = line(number, "dev", "failing", step);
+        l.pr.head_sha = "a1".into();
+        l.pr.failed = Some(Failed { sha: "a1".into(), runs: Some(vec![run("lint", Came::Failed, "Run lint")]), ..Default::default() });
+        l
+    }
+
+    #[test]
+    fn a_failed_check_is_repaired_first_and_merging_past_it_is_never_suggested() {
+        let all = |lines: &[Line]| offered(lines, false).iter().map(|a| (a.label.clone(), a.pick)).collect::<Vec<_>>();
+        let told = |of: &[(&str, bool)]| of.iter().map(|(l, p)| (l.to_string(), *p)).collect::<Vec<_>>();
+        assert_eq!(all(&[broken(1, Step::Idle)]), told(&[("Have it repaired", true), ("Merge into dev anyway…", false)]));
+        // Pressed: the repair stays where it is, and the merge is still not what is suggested.
+        assert_eq!(all(&[broken(1, Step::Confirm)]), told(&[("Have it repaired", true), ("Yes, merge into dev", false), ("Cancel", false)]));
+        assert_eq!(all(&[broken(1, Step::Override)]), told(&[("Have it repaired", true), ("Yes, merge into dev", false), ("Cancel", false)]));
+        // Two of them: each by its number, both before the merge.
+        assert_eq!(all(&[broken(1, Step::Idle), broken(2, Step::Idle)]), told(&[("Have it repaired in #1", true), ("Have it repaired in #2", false), ("Merge into dev anyway…", false)]));
+        // One that is ready comes first, and there is nothing to merge past.
+        assert_eq!(all(&[line(1, "dev", "passing", Step::Idle), broken(2, Step::Idle)]), told(&[("Merge #1 into dev", true), ("Have it repaired in #2", false)]));
+        // Not read yet, or it never ran: nothing to repair, and nothing is suggested.
+        assert_eq!(all(&[line(1, "dev", "failing", Step::Confirm)]), told(&[("Yes, merge into dev", false), ("Cancel", false)]));
     }
 
     #[test]
@@ -1801,12 +1846,15 @@ mod tests {
     #[test]
     fn one_pr_is_merged_at_the_commit_its_card_showed() {
         let lines = [at(line(1, "main", "passing", Step::Confirm), "a1"), at(line(2, "main", "failing", Step::Idle), "b1")];
-        let one = |key: &str, sha: &str, number, anyway| model::Send::MergeOne { key: key.into(), repo: "acme/shop".into(), number, sha: sha.into(), anyway };
+        let one = |key: &str, sha: &str, number, anyway| model::Send::MergeOne { key: key.into(), repo: "acme/shop".into(), number, sha: sha.into(), base: "main".into(), anyway };
         assert_eq!(merge_send("d1", &lines, vec!["acme/shop#1".into()], false), one("acme/shop#1", "a1", 1, false));
         assert_eq!(merge_send("d1", &lines, vec!["acme/shop#2".into()], true), one("acme/shop#2", "b1", 2, true));
         // Several go in order, as they did.
         let both = vec!["acme/shop#1".to_string(), "acme/shop#2".to_string()];
-        assert_eq!(merge_send("d1", &lines, both.clone(), false), model::Send::Merge { card: "d1".into(), prs: both });
+        // With what the card showed of each of its PRs, one that isn't merged with them too.
+        let lines = [lines[0].clone(), lines[1].clone(), at(line(3, "dev", "failing", Step::Idle), "c1")];
+        let shown = [(1, "a1", "main"), (2, "b1", "main"), (3, "c1", "dev")].map(|(n, head, base)| (format!("acme/shop#{n}"), crate::merges::As { head: head.into(), base: base.into() })).into();
+        assert_eq!(merge_send("d1", &lines, both.clone(), false), model::Send::Merge { card: "d1".into(), prs: both, shown });
         // A commit the tower doesn't know is not merged at all.
         let e = merge_send("d1", &[line(3, "dev", "passing", Step::Idle)], vec!["acme/shop#3".into()], false).go().unwrap_err();
         assert!(e.to_string().contains("hasn't looked at this pull request"), "{e}");

@@ -144,7 +144,7 @@ fn on_available_account(argv: Vec<String>) -> Vec<String> {
 
 fn on_account(argv: Vec<String>) -> Vec<String> {
     let (Ok(list), Some(cca)) = (crate::accounts::list(), crate::accounts::cca_bin()) else { return argv };
-    match (list.first(), crate::failover::first_available(&list, crate::history::now_ms())) {
+    match (list.first(), crate::accounts::default_of(&list)) {
         (Some(first), Some(other)) if first.name != other => {
             eprintln!("[brains] the {} account is out of usage: a brain starts on {other}", first.name);
             [cca.to_string_lossy().into_owned(), other].into_iter().chain(argv.into_iter().skip(1)).collect()
@@ -173,8 +173,10 @@ pub fn settle(address: &str) {
         if t["state"] != "live" {
             return;
         }
-        let screen = hc::run(&["read", address, "--lines", "0"]).map(|o| o.stdout).unwrap_or_default();
-        if let Some(keys) = trust_answer(&screen) {
+        // (Not free yet: at the next turn.)
+        let Ok(_typing) = hc::typing_within(address, hc::SOON) else { continue };
+        let Ok(asks) = hc::once_free(address, hc::SOON, trust_answer) else { continue };
+        if let Some(keys) = asks {
             let mut args = vec!["keys", address];
             args.extend(keys);
             let _ = hc::run(&args);
@@ -534,6 +536,15 @@ pub fn note_as(text: &str, record: bool) -> Result<()> {
 
 /// `note_as`, for the brain `to` (the main one, or a space's own).
 pub fn note_to(to: &Target, text: &str, record: bool) -> Result<()> {
+    note_by(to, text, record, hc::send)
+}
+
+/// `note_to`, for a caller that has notes for others too (`hc::NotFree`: again at its next round).
+pub fn note_soon(to: &Target, text: &str, record: bool) -> Result<()> {
+    note_by(to, text, record, hc::send_soon)
+}
+
+fn note_by(to: &Target, text: &str, record: bool, send: impl Fn(&str, &str) -> Result<()>) -> Result<()> {
     let Some(t) = hc::get(&to.terminal).filter(|t| t["state"] == "live") else {
         bail!("brain-absent");
     };
@@ -541,7 +552,7 @@ pub fn note_to(to: &Target, text: &str, record: bool) -> Result<()> {
     if status.as_deref() == Some("blocked") {
         bail!("brain-blocked");
     }
-    hc::send(&to.terminal, text)?;
+    send(&to.terminal, text)?;
     if let Some(report) = text.strip_prefix("[watch] ") {
         // Without what only the brain is told (that it is for the record).
         let report = report.strip_suffix(crate::tell::NOTE_TAIL).unwrap_or(report).to_string();

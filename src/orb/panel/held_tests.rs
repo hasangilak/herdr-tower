@@ -98,6 +98,30 @@ fn the_answer_to_a_question_on_the_card_waits_behind_a_word(cx: &mut TestAppCont
     }
 }
 
+/// That its session's PR has a conflict too comes late, and moves nothing either.
+#[gpui::test]
+fn what_else_its_session_has_waits_behind_a_word(cx: &mut TestAppContext) {
+    let mut more = question("d1");
+    more["too"] = json!(["Its PR #12 has a conflict, too."]);
+    for (look, full) in EVERY {
+        let mut w = Win::open(cx, "too", look, full, vec![question("d1")], vec![]);
+        w.here();
+        wait(READ);
+        let was = w.answer("d1");
+        w.now_has(vec![more.clone()], vec![]);
+        w.draw();
+        assert_eq!((w.answer("d1"), news(&mut w)), (was, News::More), "{look:?} {full}");
+        let word = w.at("card-news").expect("the word").center();
+        w.click(word, 1, 0);
+        w.draw();
+        assert!(w.answer("d1").y > was.y + gpui::px(15.0) && news(&mut w) == News::None, "{look:?} {full}: it doesn't show");
+        wait(READ);
+        let spot = w.answer("d1");
+        w.click(spot, 1, 0);
+        assert!(w.answered("d1"), "{look:?} {full}");
+    }
+}
+
 /// An answer may still be given while more waits to be read; not when what the card says isn't so any more.
 #[gpui::test]
 fn a_press_on_what_isnt_so_any_more_shows_what_is(cx: &mut TestAppContext) {
@@ -182,6 +206,32 @@ fn the_towers_answers_to_a_dialog_wait_too(cx: &mut TestAppContext) {
         w.click(word, 1, 0);
         w.draw();
         assert_eq!(offers(&mut w).iter().map(|o| o.0.clone()).collect::<Vec<_>>(), ["Two", "Both, one after the other", "One"]);
+    }
+}
+
+/// Questions in a dialog the tower can't press: all of them with their options to read, and one button, to the session.
+/// Once it can, the open card is one like any other.
+#[gpui::test]
+fn questions_to_be_answered_in_the_session_say_so(cx: &mut TestAppContext) {
+    for look in [Choice::Night, Choice::Before] {
+        let mut there = set("d1", "claude-ask", 3, false);
+        (there["recommendations"], there["cut"], there["reason"]) = (Value::Null, json!(true), json!(crate::questions::ONLY_THERE));
+        let mut matched = there.clone();
+        (matched["cut"], matched["reason"]) = (json!(false), json!("it needs your call"));
+        let mut w = Win::open(cx, "there", look, true, vec![asked("d1", "choice")], vec![]);
+        w.asks(asked("d1", "choice"), there);
+        w.here();
+        let before = look == Choice::Before;
+        let answers = |w: &mut Win| w.panel.update(w.cx, |p, cx| p.drawn_card(cx).map(|d| p.card_answers(&d, cx).into_iter().map(|a| a.label).collect::<Vec<_>>())).unwrap();
+        assert_eq!(answers(&mut w), ["Open the session"], "{look:?}");
+        let id = w.panel.update(w.cx, |p, cx| p.drawn_card(cx).and_then(|d| p.set_of(&d, cx))).unwrap().id;
+        assert!((0..3).all(|t| w.at(&format!("there-{id}-{t}")).is_some()), "{look:?}: every question");
+        assert_eq!(w.at(&if before { format!("show-{id}") } else { "answer-d1-0".into() }).is_some(), true, "{look:?}: the way there");
+        assert!(["own", "pick"].iter().all(|b| w.at(&format!("{b}-{id}-0-0")).is_none()) && w.at("answer-d1-1").is_none(), "{look:?}: nothing else to press");
+        w.asks(asked("d1", "choice"), matched);
+        w.draw();
+        assert_eq!(answers(&mut w), ["One", "Two"], "{look:?}");
+        assert!(w.at(&format!("there-{id}-0")).is_none() && news(&mut w) == News::None, "{look:?}");
     }
 }
 

@@ -94,6 +94,8 @@ pub trait Hands: Send + Sync {
     fn used_mcps(&self, address: &str, transcript: &str) -> Vec<String>;
     /// The last lines of a session's screen.
     fn screen(&self, address: &str) -> String;
+    /// The plan's usage as Claude Code last counted it for the account a terminal's session runs on.
+    fn counted(&self, t: &Value) -> Option<failover::Counted>;
 }
 
 /// A turn that went through (`stop`), as `Failover::worked` reads it.
@@ -102,8 +104,8 @@ pub struct Turn {
     pub terminal: String,
     /// When its prompt came (0: not known).
     pub prompted_ms: u64,
-    /// The session's turn before this one ended on the usage limit.
-    pub was_limited: bool,
+    /// When the session's turn before this one ended on the usage limit (0: it didn't).
+    pub limited_ms: u64,
     /// Its transcript: the model of its last reply, for a model's limit (`failover::last_model`).
     pub transcript: String,
     /// Its terminal, as Herdr had it at the hook (None: asked then).
@@ -121,7 +123,7 @@ impl Turn {
         (went && !limited).then(|| Turn {
             terminal: event.terminal.clone(),
             prompted_ms: after.map_or(0, |s| s.prompt_ms),
-            was_limited: before.is_some_and(|s| s.limited_ms > 0),
+            limited_ms: before.map_or(0, |s| s.limited_ms),
             transcript: event.transcript.clone(),
             t: None,
         })
@@ -173,7 +175,7 @@ pub fn at_limit(address: &str) -> bool {
     if get().is_none() {
         return false;
     }
-    hc::run(&["read", address, "--lines", "15"]).is_ok_and(|o| o.code == 0 && limit_on_screen(&o.stdout))
+    hc::screen(address).is_ok_and(|o| o.code == 0 && limit_on_screen(&o.stdout))
 }
 
 /// The last lines of a screen show a usage limit (`failover::limit_of`);
@@ -186,6 +188,50 @@ pub fn limit_on_screen(screen: &str) -> bool {
 
 fn program(t: &Value) -> String {
     t["foreground"]["argv"][0].as_str().unwrap_or("").rsplit('/').next().unwrap_or("").to_string()
+}
+
+/// Ends the program `pid` in `address`, and waits for the shell Herdr leaves in its place.
+pub(super) fn end_for_a_shell(h: &dyn Hands, address: &str, pid: u32) -> Result<()> {
+    h.keep(address, true)?;
+    h.end(pid)?;
+    let mut waited = 0;
+    loop {
+        match h.get(address) {
+            Some(t) if crate::reopen::kept_shell(&t) => return Ok(()),
+            Some(t) if t["state"] != "live" => bail!("its terminal ended instead of keeping a shell"),
+            None => bail!("its terminal is gone"),
+            _ if waited >= SHELL_WAIT_MS => bail!("no shell came up in its terminal"),
+            _ => {}
+        }
+        h.sleep(300);
+        waited += 300;
+    }
+}
+
+/// Waits for the session resumed in `address`, past its first-run question (`at`: " on work", for the words).
+pub(super) fn started(h: &dyn Hands, address: &str, at: &str) -> Result<()> {
+    let mut waited = 0;
+    loop {
+        let t = h.get(address);
+        if t.as_ref().is_some_and(|t| program(t) == "claude") {
+            break;
+        }
+        if t.as_ref().is_none_or(|t| t["state"] != "live") {
+            bail!("its terminal ended as the session started{at}");
+        }
+        if waited >= START_WAIT_MS {
+            bail!("the session didn't start again{at}");
+        }
+        h.sleep(500);
+        waited += 500;
+    }
+    h.settle(address);
+    Ok(())
+}
+
+/// Herdr and the rest of the tower, for another part that resumes a session in its terminal.
+pub(super) fn hands(sendq: super::sendq::SendQueue) -> Arc<dyn Hands> {
+    Arc::new(Real { sendq })
 }
 
 impl Failover {
@@ -250,8 +296,14 @@ impl Failover {
     pub fn board(&self) -> Option<usage::Board> {
         let (list, used) = self.hands.accounts().ok()?;
         let moving: Vec<String> = lock(&self.moving).iter().cloned().collect();
-        let book = lock(&self.book).clone();
         let now = self.hands.now();
+        let book = {
+            let mut b = lock(&self.book);
+            if b.note_spent(&used, now) {
+                self.save(&b);
+            }
+            b.clone()
+        };
         self.note_usage(&book, &used, now);
         Some(usage::board(&list, &used, &book, &moving, now))
     }
@@ -331,7 +383,7 @@ impl Failover {
             return json!({ "moving": false, "why": "no accounts" });
         }
         let from = self.hands.account_of(&t).unwrap_or_else(|| list[0].name.clone());
-        let until = limit.resets_ms.or_else(|| usage.get(&from).and_then(|u| u.spent_until(now)));
+        let until = limit.resets_ms.or_else(|| usage.get(&from).and_then(|u| failover::window_reset(&limit, u, now).or_else(|| u.spent_until(now))));
         // The MCP servers it used: where it goes should have them connected too (`mcps::lost`).
         let uses = self.hands.used_mcps(&address, &hit.transcript);
         let map = self.hands.mcps();
@@ -499,21 +551,7 @@ impl Failover {
             .or_else(|| t["foreground"]["pid"].as_u64().map(|p| p as u32))
             .context("no claude runs there")?;
         let was_kept = t["keep"].as_bool() == Some(true);
-        h.keep(address, true)?;
-        h.end(pid)?;
-        // The shell Herdr leaves in its place.
-        let mut waited = 0;
-        loop {
-            match h.get(address) {
-                Some(t) if crate::reopen::kept_shell(&t) => break,
-                Some(t) if t["state"] != "live" => bail!("its terminal ended instead of keeping a shell"),
-                None => bail!("its terminal is gone"),
-                _ if waited >= SHELL_WAIT_MS => bail!("no shell came up in its terminal"),
-                _ => {}
-            }
-            h.sleep(300);
-            waited += 300;
-        }
+        end_for_a_shell(h.as_ref(), address, pid)?;
         // The tower's own folders when they aren't the usual ones, and the planner's plan (it runs with it in its environment).
         let mut env = crate::plans::tower_env();
         if let Some(plan) = t["labels"][crate::plans::LABEL_PLAN].as_str().filter(|p| !p.is_empty()) {
@@ -532,22 +570,7 @@ impl Failover {
         let line = failover::resume_line(&cwd, &failover::resume_argv(&cca, to, &name, &flags, &session_id, &env));
         eprintln!("[failover] {address}: {line}");
         h.type_line(address, &line)?;
-        let mut waited = 0;
-        loop {
-            let t = h.get(address);
-            if t.as_ref().is_some_and(|t| program(t) == "claude") {
-                break;
-            }
-            if t.as_ref().is_none_or(|t| t["state"] != "live") {
-                bail!("its terminal ended as the session started on {to}");
-            }
-            if waited >= START_WAIT_MS {
-                bail!("the session didn't start again on {to}");
-            }
-            h.sleep(500);
-            waited += 500;
-        }
-        h.settle(address);
+        started(h.as_ref(), address, &format!(" on {to}"))?;
         if !was_kept {
             let _ = h.keep(address, false);
         }
@@ -667,6 +690,21 @@ impl Failover {
                 }
                 went.push(w.address.clone());
                 continue;
+            }
+            // It works again though its account is out (its user switched paid usage credits on there, say):
+            // it goes on where it is, not moved from under its own turn. At its next limit it is back here.
+            // (Its screen can't be read: it keeps waiting, and is looked at again.)
+            if hc::status(&t) == crate::hc::SessionStatus::Working {
+                let screen = self.hands.screen(&w.address);
+                if screen.trim().is_empty() {
+                    left.push(w);
+                    continue;
+                }
+                if !limit_on_screen(&screen) {
+                    eprintln!("[failover] {} ({}) works again on {own}, which is out: it waits no more", w.address, w.name);
+                    went.push(w.address.clone());
+                    continue;
+                }
             }
             match failover::pick_keeping(&list, &usage, &book, Some(&own), now, &|to| crate::mcps::lost(&map, &own, to, &w.uses)) {
                 (Pick::To(to), lost) => {
@@ -825,15 +863,21 @@ impl Failover {
         Ok(json!({ "moving": address, "from": from, "to": to, "lost": lost }))
     }
 
-    /// A turn went through (`stop`) on a Claude account the tower has out
-    /// of usage: the account has usage again before its reset (a limit
-    /// reset the user used, most likely: it refills the usage and keeps the
-    /// reset day, so nothing else says so). It counts when the turn began
-    /// after the account was found out, or came after this session's own
-    /// turn ended on the limit: a turn already under way when the limit
-    /// came proves nothing. For a model's limit, only a turn on that model.
-    /// The account is out no more: new sessions start on it again, and the
-    /// sessions waiting for it go on (`tick`); this one already does.
+    /// A turn went through (`stop`) on a Claude account that is out of
+    /// usage. That alone doesn't bring it back: paid usage credits let a
+    /// turn through too, and nothing in the turn tells the two apart. Only
+    /// Claude Code's own count of the plan's usage does (`Hands::counted`):
+    /// taken after the limit, with that window really lower
+    /// (`failover::stands_lower`), a limit reset was used. Then the account
+    /// is out no more: new sessions start on it again, and the sessions
+    /// waiting for it go on (`tick`).
+    ///
+    /// Without it the account stays out until its reset, or until the user
+    /// says it is back (`clear`). This session goes on by itself: it waits
+    /// no more. The user is told once (`failover::told_paid`), when the turn
+    /// began after the account was found out, or came after this session's
+    /// own turn ended on the limit; for a model's limit, only by a turn on
+    /// that model.
     pub fn worked(&self, turn: &Turn) -> Value {
         let now = self.hands.now();
         // The usual case, at every turn's end: nothing out, nothing asked of Herdr.
@@ -848,6 +892,7 @@ impl Failover {
         if self.hands.left_alone(&t) {
             return json!({ "back": false, "why": "a session this tower leaves alone" });
         }
+        self.goes_on_itself(&address, turn, now);
         let Some(account) = self.hands.account_of(&t) else {
             return json!({ "back": false, "why": "its account isn't known" });
         };
@@ -863,42 +908,33 @@ impl Failover {
                     return json!({ "back": false, "why": "its account isn't out" });
                 };
                 let what = if windows.keys().any(|r| r.saturating_sub(now) > 5 * 3_600_000) { "weekly limit" } else { "5-hour limit" };
-                failover::Out { since_ms: since, until_ms: Some(until), limit: Limit { what: what.into(), ..Default::default() } }
+                failover::Out { since_ms: since, until_ms: Some(until), limit: Limit { what: what.into(), ..Default::default() }, ..Default::default() }
             }
         };
-        // At its limit by the record alone, no limit message seen: a turn may go
-        // through billed to usage credits. Only one right after a limit says the
-        // limit is lifted (with usage credits on, none comes).
-        if by_record && !turn.was_limited {
-            return json!({ "back": false, "why": "no limit seen: it may be billed to usage credits" });
-        }
-        if !turn.was_limited && turn.prompted_ms <= out.since_ms {
+        if turn.limited_ms == 0 && turn.prompted_ms <= out.since_ms {
             return json!({ "back": false, "why": "the turn began before the account was found out" });
         }
-        if !failover::lifted_by(&out.limit, &|| failover::last_model(&turn.transcript)) {
+        if !failover::past_limit(&out.limit, &|| failover::last_model(&turn.transcript)) {
             return json!({ "back": false, "why": format!("a turn on another model (or one not known) says nothing of the {}", out.limit.what) });
         }
+        // Counted after its latest limit. By the record alone no message says when that was: counted since this turn began.
+        let after = out.since_ms.max(out.last_ms).max(turn.limited_ms).max(if by_record { turn.prompted_ms } else { 0 });
+        let Some(used) = failover::stands_lower(&out.limit, self.hands.counted(&t), after) else {
+            self.on_credits(&account, &address, &name, &t, now);
+            return json!({ "back": false, "why": "nothing shows its usage is back: the turn may be on paid usage credits" });
+        };
         // What the mod records as spent now was refilled with it.
         let spent = self.hands.accounts().ok().and_then(|(_, u)| u.get(&account).map(|u| u.spent(now))).unwrap_or_default();
         let left = {
             let mut b = lock(&self.book);
             b.found_back(&account, &name, &spent, now);
-            // It goes on by itself: it waits no more, and nothing is typed into it.
-            let waited = b.waiting.iter().any(|w| w.address == address);
-            b.waiting.retain(|w| w.address != address);
-            if b.waiting.is_empty() {
-                self.offer(&mut b, None, now);
-            }
             self.save(&b);
-            if waited {
-                self.hands.released(&address);
-            }
             !b.waiting.is_empty()
         };
         lock(&self.seen).remove(&account);
         let space = crate::spaces::space_of(&t);
         let who = failover::called(&name, space.as_deref(), None);
-        let line = failover::told_reset(&account, &who, &out, now);
+        let line = failover::told_reset(&account, &who, &out, used, now);
         eprintln!("[failover] {line}");
         self.hands.tell(crate::history::Entry {
             kind: "account".into(),
@@ -918,21 +954,81 @@ impl Failover {
         json!({ "back": true, "account": account })
     }
 
-    /// `tower failover clear`: forget what is out and what waits.
-    pub fn clear(&self) -> Value {
+    /// A waiting session whose turn went through goes on by itself (on paid
+    /// usage credits, say): it waits no more, and nothing is typed into it.
+    /// The others still wait; the card follows at the next `tick`.
+    fn goes_on_itself(&self, address: &str, turn: &Turn, now: u64) {
+        {
+            let mut b = lock(&self.book);
+            let n = b.waiting.len();
+            b.waiting.retain(|w| w.address != address || (turn.limited_ms == 0 && turn.prompted_ms <= w.since_ms));
+            if b.waiting.len() == n {
+                return;
+            }
+            if b.waiting.is_empty() {
+                self.offer(&mut b, None, now);
+            }
+            self.save(&b);
+        }
+        self.hands.released(address);
+    }
+
+    /// A turn went through on `account`, which stays out (`Book::paid`):
+    /// the user is told so once, with how to say it is back.
+    fn on_credits(&self, account: &str, address: &str, name: &str, t: &Value, now: u64) {
+        let until = {
+            let mut b = lock(&self.book);
+            let Some(until) = failover::account_out(&b, None, account, now) else { return };
+            if b.paid.contains_key(account) {
+                return;
+            }
+            b.paid.insert(account.to_string(), now);
+            self.save(&b);
+            until
+        };
+        let space = crate::spaces::space_of(t);
+        let line = failover::told_paid(account, &failover::called(name, space.as_deref(), None), until, now);
+        eprintln!("[failover] {line}");
+        self.hands.tell(crate::history::Entry {
+            kind: "account".into(),
+            status: Some("out".into()),
+            text: line,
+            session: Some(address.to_string()),
+            name: Some(name.to_string()),
+            space,
+            account: Some(account.to_string()),
+            ..Default::default()
+        });
+    }
+
+    /// `tower failover clear [<account>]`, the user's own word that it (or
+    /// every one) has usage again, a limit reset used, say: what was found
+    /// out of it is forgotten, what the mod records as spent reads as
+    /// refilled, and what waits goes on. For every one while the mod doesn't
+    /// answer: `unread` says why what it records stays as it is.
+    pub fn clear(&self, account: &str) -> Result<Value> {
         let now = self.hands.now();
-        // The user says the accounts have usage (a limit reset, say): what the mod records as spent reads as refilled too.
-        let usage = self.hands.accounts().map(|(_, u)| u).unwrap_or_default();
+        let read = self.hands.accounts();
+        let one = match account.trim() {
+            "" => None,
+            a => Some(crate::accounts::resolve(Some(a), &read.as_ref().map_err(|e| anyhow::anyhow!("the accounts mod didn't answer: {e:#}"))?.0)?.context("no accounts")?),
+        };
+        let (usage, unread) = match read {
+            Ok((_, u)) => (u, None),
+            Err(e) => (BTreeMap::new(), Some(format!("{e:#}"))),
+        };
         let (n, waiting) = {
             let mut b = lock(&self.book);
-            let n = b.out.len();
-            let names: BTreeSet<String> = b.out.keys().chain(usage.keys()).cloned().collect();
+            let names: BTreeSet<String> = match &one {
+                Some(a) => [a.clone()].into(),
+                None => b.out.keys().chain(usage.keys()).cloned().collect(),
+            };
+            let n = names.iter().filter(|a| failover::account_out(&b, usage.get(*a), a, now).is_some()).count();
             for a in names {
                 let spent = usage.get(&a).map(|u| u.spent(now)).unwrap_or_default();
                 b.found_back(&a, failover::BY_CLEAR, &spent, now);
+                lock(&self.seen).remove(&a);
             }
-            lock(&self.seen).clear();
-            b.out.clear();
             b.hold = false;
             let mut card = None;
             std::mem::swap(&mut card, &mut b.decision);
@@ -947,7 +1043,11 @@ impl Failover {
             let me = self.clone();
             let _ = thread::Builder::new().name("failover-clear".into()).spawn(move || me.tick());
         }
-        json!({ "forgot_out": n, "going_on": waiting })
+        let mut v = json!({ "account": one, "forgot_out": n, "going_on": waiting });
+        if let Some(why) = unread {
+            v["unread"] = why.into();
+        }
+        Ok(v)
     }
 }
 
@@ -1057,7 +1157,12 @@ impl Hands for Real {
     }
 
     fn screen(&self, address: &str) -> String {
-        hc::run(&["read", address, "--lines", "15"]).ok().filter(|o| o.code == 0).map(|o| o.stdout).unwrap_or_default()
+        hc::screen(address).ok().filter(|o| o.code == 0).map(|o| o.stdout).unwrap_or_default()
+    }
+
+    fn counted(&self, t: &Value) -> Option<failover::Counted> {
+        let file = crate::questions::claude_json_of(crate::accounts::claude_pid(t)?)?;
+        failover::counted_in(&std::fs::read_to_string(file).ok()?)
     }
 }
 
@@ -1082,6 +1187,10 @@ mod tests {
         others: Vec<Value>,
         /// What the session's screen shows at its bottom.
         screen: String,
+        /// The plan's usage as Claude Code last counted it.
+        counted: Mutex<Option<failover::Counted>>,
+        /// The accounts mod doesn't answer.
+        silent: Mutex<bool>,
     }
 
     impl Fake {
@@ -1127,6 +1236,9 @@ mod tests {
             t["account"].as_str().map(String::from)
         }
         fn accounts(&self) -> Result<(Vec<Account>, BTreeMap<String, Usage>)> {
+            if *self.silent.lock().unwrap() {
+                anyhow::bail!("no answer in time");
+            }
             Ok((self.accounts.clone(), self.usage.clone()))
         }
         fn cca(&self) -> Option<String> {
@@ -1162,6 +1274,9 @@ mod tests {
         }
         fn screen(&self, _: &str) -> String {
             self.screen.clone()
+        }
+        fn counted(&self, _: &Value) -> Option<failover::Counted> {
+            *lock(&self.counted)
         }
     }
 
@@ -1481,16 +1596,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn turn(terminal: &str, prompted_ms: u64, was_limited: bool) -> Turn {
-        Turn { terminal: terminal.into(), prompted_ms, was_limited, transcript: String::new(), t: None }
+    fn turn(terminal: &str, prompted_ms: u64, limited_ms: u64) -> Turn {
+        Turn { terminal: terminal.into(), prompted_ms, limited_ms, transcript: String::new(), t: None }
     }
 
-    /// 18 Dec: the default account hit its weekly limit (out until Sunday
-    /// 2am). A limit reset the user uses refills it and keeps the reset
-    /// day, so the reset time and the mod's window (99-100 %, the highest
-    /// it saw) say nothing of it. A turn that goes through on it does.
+    /// The week as Claude Code counted it at `at_ms`.
+    fn week(at_ms: u64, used: f64) -> Option<failover::Counted> {
+        Some(failover::Counted { at_ms, five_hour: None, seven_day: Some(used) })
+    }
+
+    fn waited_out(f: &Failover, address: &str) {
+        for _ in 0..300 {
+            if !f.holding(address) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{address} still waits");
+    }
+
+    const NOT_BACK: &str = "nothing shows its usage is back: the turn may be on paid usage credits";
+
+    /// The default account is out until Sunday. A turn that goes through on
+    /// it may be on paid usage credits as well as after a limit reset, so
+    /// alone it says nothing: only the week counted lower since the limit does.
     #[test]
-    fn a_turn_that_goes_through_on_an_account_out_brings_it_back_before_its_reset() {
+    fn a_turn_on_an_account_out_brings_it_back_only_with_its_week_counted_lower() {
         let now = 1_794_580_500_000;
         let reset = now + 30 * 3_600_000;
         let mut usage = BTreeMap::new();
@@ -1499,46 +1630,164 @@ mod tests {
             setup(Fake { t: Mutex::new(session("t7", "release-notes")), accounts: vec![acc("default"), acc("spare")], usage, now, ..Default::default() });
         let weekly = Limit { what: "weekly limit".into(), resets: "Sun 2am".into(), resets_ms: Some(reset) };
         let since = now - 3_600_000;
-        assert_eq!(f.worked(&turn("t7", now, false))["why"], "no account is out");
+        assert_eq!(f.worked(&turn("t7", now, 0))["why"], "no account is out");
         lock(&f.book).mark_out("default", &weekly, Some(reset), since);
         let board = || f.board().unwrap();
-        assert_eq!((board().list[0].out_until_ms, board().starts_on.as_deref()), (Some(reset), Some("spare")));
-        // A turn already under way when the limit came proves nothing.
-        let v = f.worked(&turn("t7", since - 1, false));
+        let out = || (board().list[0].out_until_ms, board().starts_on);
+        assert_eq!(out(), (Some(reset), Some("spare".into())));
+        // A turn already under way when the limit came.
+        let v = f.worked(&turn("t7", since - 1, 0));
         assert_eq!((v["back"].as_bool(), v["why"].as_str()), (Some(false), Some("the turn began before the account was found out")), "{v}");
         // A session on another account: nothing of default's.
         lock(&fake.t)["account"] = "spare".into();
-        assert_eq!(f.worked(&turn("t7", now - 60_000, false))["why"], "its account isn't out");
+        assert_eq!(f.worked(&turn("t7", now - 60_000, 0))["why"], "its account isn't out");
         lock(&fake.t)["account"] = "default".into();
-        assert_eq!(f.worked(&turn("t9", now - 60_000, false))["why"], "no live terminal of this machine");
-        assert!(fake.calls().is_empty() && board().list[0].out_until_ms == Some(reset), "{:?}", fake.calls());
-        // Prompted after the account was found out, and it went through: default is back.
-        let v = f.worked(&turn("t7", now - 60_000, false));
+        assert_eq!(f.worked(&turn("t9", now - 60_000, 0))["why"], "no live terminal of this machine");
+        assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+        // It went through: the account stays out, and the user is told, once.
+        let told = format!(
+            "tell out A turn of release-notes went through on the default account, which is out of usage until {}. The tower can't tell a limit reset from paid usage credits, so nothing else goes there until then. If you used a limit reset, say so: tower failover clear default.",
+            failover::when(reset, now)
+        );
+        // Nor is it back by a count from before the limit (or of that moment), or one still at it.
+        for counted in [None, week(since - 60_000, 3.0), week(since, 3.0), week(now, 100.0), week(now, 99.0), week(now, 90.0)] {
+            *lock(&fake.counted) = counted;
+            for t in [turn("t7", now - 60_000, 0), turn("t7", since - 1, since)] {
+                let v = f.worked(&t);
+                assert_eq!((v["back"].as_bool(), v["why"].as_str()), (Some(false), Some(NOT_BACK)), "{counted:?}: {v}");
+            }
+            assert_eq!(out(), (Some(reset), Some("spare".into())), "{counted:?}");
+        }
+        assert_eq!(fake.calls(), [told], "once, not at each turn");
+        // It hit its limit again since: a count from between the two is an old one.
+        lock(&f.book).mark_out("default", &weekly, Some(reset), now - 30_000);
+        *lock(&fake.counted) = week(now - 40_000, 3.0);
+        assert_eq!(f.worked(&turn("t7", now - 20_000, 0))["why"], NOT_BACK);
+        assert_eq!(fake.calls().len(), 1);
+        // Counted since, and really lower: a limit reset. It is back.
+        *lock(&fake.counted) = week(now - 10_000, 3.6);
+        let v = f.worked(&turn("t7", now - 20_000, 0));
         assert_eq!((v["back"].as_bool(), v["account"].as_str()), (Some(true), Some("default")), "{v}");
         let b = board();
         assert_eq!((b.list[0].out_until_ms, b.list[0].out_why.as_str(), b.starts_on.as_deref()), (None, "", Some("default")), "{b:?}");
-        assert_eq!(b.list[0].seven_day, None, "the refilled window's 100 % is from before the reset: not known now");
+        assert_eq!(b.list[0].seven_day, None, "the mod's 100 % is from before the reset: not known now");
         assert_eq!(
-            fake.calls(),
+            fake.calls()[1..],
             [format!(
-                "tell back The default account has usage again before its weekly limit reset (it was out until {}): a turn of release-notes went through at {}. A limit reset, most likely.",
+                "tell back The default account has usage again before its weekly limit reset (it was out until {}): a turn of release-notes went through at {}, and Claude Code counts 4% used.",
                 failover::when(reset, now),
                 failover::when(now, now)
             )]
         );
         let kept = failover::load_from(&dir.join("failover.json"));
-        assert!(kept.out.is_empty() && kept.back["default"].windows == [reset], "{kept:?}");
+        assert!(kept.out.is_empty() && kept.paid.is_empty() && kept.spent.is_empty() && kept.back["default"].windows == [reset], "{kept:?}");
         let st = f.status();
         assert_eq!((st["accounts"][0]["out_until_ms"].is_null(), st["accounts"][0]["back"]["by"].as_str()), (true, Some("release-notes")), "{st}");
-        // Once is enough: it isn't out now.
-        assert_eq!(f.worked(&turn("t7", now, false))["why"], "no account is out");
-        assert_eq!(fake.calls().len(), 1);
+        assert_eq!(f.worked(&turn("t7", now, 0))["why"], "no account is out");
+        assert_eq!(fake.calls().len(), 2);
         // At its next limit it is out again, the mod's spent window with it.
         f.limited(hit("t7"));
         settled(&f, "t7");
         assert!(board().list[0].out_until_ms.is_some());
         assert_eq!(board().list[0].seven_day.as_ref().map(|w| w.used), Some(100.0), "spent again: as recorded");
         assert!(!failover::load_from(&dir.join("failover.json")).back.contains_key("default"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every account out, two sessions waiting. The user switches paid usage
+    /// credits on in one of them, and it goes on: only that one. The other
+    /// waits for the reset, and nothing new starts on that account.
+    #[test]
+    fn with_paid_credits_on_only_that_session_goes_on_and_the_rest_wait_for_the_reset() {
+        let now = 1_794_580_550_000;
+        let other = |address: &str, name: &str, account: &str| json!({
+            "address": address, "state": "live", "name": name, "keep": false, "pid": 78, "cwd": "/w/docs",
+            "foreground": { "argv": ["claude", "-n", name], "pid": 78, "cwd": "/w/docs" },
+            "status": { "state": "idle", "app": "claude-code" }, "account": account
+        });
+        let fake = |now: u64| Fake {
+            t: Mutex::new(session("t5", "fix-login")),
+            accounts: vec![acc("default"), acc("spare")],
+            now,
+            others: vec![other("t6", "docs", "default"), other("t8", "menu", "spare")],
+            ..Default::default()
+        };
+        let (f, calls, decisions, dir) = setup(fake(now));
+        lock(&f.book).mark_out("spare", &Limit { what: "weekly limit".into(), ..Default::default() }, Some(now + 90 * 3_600_000), now - 60_000);
+        assert_eq!(f.limited(hit("t5"))["waiting"], true);
+        assert_eq!(f.limited(hit("t6"))["waiting"], true);
+        let reset = lock(&f.book).out["default"].until_ms.unwrap();
+        assert_eq!(f.board().unwrap().starts_on.as_deref(), Some("default"), "all out: the first, where it waits");
+        // Its next turn goes through.
+        assert_eq!(f.worked(&turn("t5", now - 600_000, now))["why"], NOT_BACK);
+        assert!(!f.holding("t5") && f.holding("t6"));
+        f.tick();
+        assert!(f.holding("t6"), "not let go");
+        assert_eq!(decisions.list(None, false)["count"], 1, "the card stays for the one that waits");
+        let title = decisions.list(None, false)["decisions"][0]["title"].as_str().unwrap_or("").to_string();
+        assert!(title.contains("docs") && !title.contains("fix-login"), "{title}");
+        assert!(calls.calls().iter().all(|c| c.starts_with("tell out ")) && calls.calls().len() == 1, "nothing typed, nothing moved: {:?}", calls.calls());
+        let b = f.board().unwrap();
+        assert_eq!((b.list[0].out_until_ms, b.starts_on.as_deref()), (Some(reset), Some("spare")), "a new one waits on spare, it isn't paid on default");
+        // The reset it named passes: it is back by itself, and the other goes on.
+        let later = Arc::new(fake(reset + 1_000));
+        let f2 = Failover::with(dir.join("failover.json"), decisions.clone(), later.clone());
+        f2.tick();
+        assert!(!f2.holding("t6"));
+        assert!(later.calls().iter().any(|c| c.starts_with("note t6 The Claude account default has usage again after its 5-hour limit. Carry on")), "{:?}", later.calls());
+        assert!(!later.calls().iter().any(|c| c.contains("t5")), "{:?}", later.calls());
+        let kept = failover::load_from(&dir.join("failover.json"));
+        assert!(!kept.out.contains_key("default") && kept.paid.is_empty(), "{kept:?}");
+        assert_eq!(f2.board().unwrap().starts_on.as_deref(), Some("default"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A waiting session that works again, on an account still out, isn't
+    /// moved off it in the middle of its turn when another account is back.
+    #[test]
+    fn a_waiting_session_that_works_again_isnt_moved_from_under_its_turn() {
+        let now = 1_794_580_560_000;
+        let limit = "● Running the tests.\n  ⎿  You've hit your 5-hour limit · resets 3pm\n\n> ";
+        let on = "● Now the second file.\n\n> ";
+        for (state, screen, waits, moved) in [("working", on, false, false), ("working", limit, false, true), ("idle", "> ", false, true), ("working", " \n", true, false)] {
+            let fake = |now: u64, state: &str| {
+                let mut t = session("t5", "fix-login");
+                t["status"]["state"] = state.into();
+                Fake { t: Mutex::new(t), accounts: vec![acc("default"), acc("spare")], now, screen: screen.into(), ..Default::default() }
+            };
+            let (f, _, decisions, dir) = setup(fake(now, "idle"));
+            lock(&f.book).mark_out("spare", &Limit { what: "5-hour limit".into(), ..Default::default() }, Some(now + 60_000), now - 60_000);
+            assert_eq!(f.limited(hit("t5"))["waiting"], true);
+            let later = Arc::new(fake(now + 61_000, state));
+            let f2 = Failover::with(dir.join("failover.json"), decisions, later.clone());
+            assert!(failover::account_out(&lock(&f2.book), None, "default", now + 61_000).is_some(), "its own account is still out");
+            f2.tick();
+            assert_eq!(f2.holding("t5"), waits, "{state} {screen}");
+            assert_eq!(later.calls().iter().any(|c| c.starts_with("end ")), moved, "{state} {screen}: {:?}", later.calls());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Paid usage credits on before the limit: no message ever comes, the
+    /// mod's record alone reads 100 %. Nothing new starts there either, and
+    /// a turn that goes through is told once.
+    #[test]
+    fn an_account_at_its_limit_by_the_mods_record_alone_gets_nothing_new() {
+        let now = 1_794_580_570_000;
+        let reset = now + 30 * 3_600_000;
+        let mut usage = BTreeMap::new();
+        usage.insert("default".to_string(), Usage { five_hour: None, seven_day: Some(crate::accounts::Window { used: 100.0, resets_ms: Some(reset) }) });
+        let (f, fake, _, dir) =
+            setup(Fake { t: Mutex::new(session("t7", "release-notes")), accounts: vec![acc("default"), acc("spare")], usage, now, ..Default::default() });
+        let b = f.board().unwrap();
+        assert_eq!((b.list[0].out_until_ms, b.starts_on.as_deref()), (Some(reset), Some("spare")));
+        let kept = failover::load_from(&dir.join("failover.json"));
+        assert_eq!(kept.spent["default"], reset, "for what starts a session: it reads no record of the mod's");
+        for _ in 0..2 {
+            assert_eq!(f.worked(&turn("t7", now + 1, 0))["why"], NOT_BACK);
+        }
+        assert_eq!(fake.calls().len(), 1, "{:?}", fake.calls());
+        assert!(fake.calls()[0].starts_with("tell out A turn of release-notes went through on the default account, which is out of usage until "));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1562,7 +1811,9 @@ mod tests {
         // The only one waiting goes on: the card goes with it.
         assert_eq!(f.limited(hit("t5"))["waiting"], true);
         assert_eq!(decisions.list(None, false)["count"], 1);
-        assert_eq!(f.worked(&turn("t5", now - 600_000, true))["back"], true);
+        let five = |used: f64| Some(failover::Counted { at_ms: now + 1, five_hour: Some(used), seven_day: Some(40.0) });
+        *lock(&fake.counted) = five(0.0);
+        assert_eq!(f.worked(&turn("t5", now - 600_000, now))["back"], true);
         assert!(!f.holding("t5"));
         assert_eq!(decisions.list(None, false)["count"], 0, "nothing waits: the card is gone");
         // Out again, two waiting.
@@ -1570,15 +1821,9 @@ mod tests {
         assert_eq!(f.limited(hit("t6"))["waiting"], true);
         assert_eq!(decisions.list(None, false)["count"], 1);
         // Its prompt came before the limit, but its last turn ended on it: this one went through.
-        assert_eq!(f.worked(&turn("t5", now - 600_000, true))["back"], true);
+        assert_eq!(f.worked(&turn("t5", now - 600_000, now))["back"], true);
         assert!(!f.holding("t5"), "it goes on by itself");
-        for _ in 0..300 {
-            if !f.holding("t6") {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert!(!f.holding("t6"), "the other goes on at once, not at the next tick");
+        waited_out(&f, "t6"); // At once, not at the next tick.
         let calls = fake.calls();
         assert!(!calls.iter().any(|c| c.starts_with("note t5")), "nothing typed into the one already going: {calls:?}");
         assert!(calls.iter().any(|c| c.starts_with("note t6 The Claude account default has usage again after its 5-hour limit. Carry on")), "{calls:?}");
@@ -1641,14 +1886,8 @@ mod tests {
             setup(Fake { t: Mutex::new(session("t5", "fix-login")), accounts: vec![acc("default")], now, screen: waits.clone(), ..Default::default() });
         assert_eq!(f.limited(hit("t5"))["waiting"], true);
         assert!(lock(&f.book).waiting[0].limit.resets_ms.is_some_and(|r| r > now));
-        assert_eq!(f.clear()["going_on"], 1);
-        for _ in 0..300 {
-            if !f.holding("t5") {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert!(!f.holding("t5"));
+        assert_eq!(f.clear("").unwrap()["going_on"], 1);
+        waited_out(&f, "t5");
         assert!(noted(&fake.calls()), "{:?}", fake.calls());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1664,14 +1903,8 @@ mod tests {
         let (f, fake, decisions, dir) = setup(Fake { t: Mutex::new(session("t5", "fix-login")), accounts: vec![acc("default")], usage, now, ..Default::default() });
         assert_eq!(f.limited(hit("t5"))["waiting"], true);
         assert_eq!(decisions.list(None, false)["count"], 1);
-        assert_eq!(f.clear()["going_on"], 1);
-        for _ in 0..300 {
-            if !f.holding("t5") {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert!(!f.holding("t5"), "it goes on");
+        assert_eq!(f.clear("").unwrap()["going_on"], 1);
+        waited_out(&f, "t5");
         let calls = fake.calls();
         assert!(calls.iter().any(|c| c.starts_with("note t5 The Claude account default has usage again after its 5-hour limit. Carry on")), "{calls:?}");
         assert_eq!(decisions.list(None, false)["count"], 0, "the card is gone");
@@ -1679,7 +1912,49 @@ mod tests {
         assert_eq!((b.list[0].out_until_ms, b.list[0].seven_day.as_ref()), (None, None), "{b:?}");
         assert_eq!(f.status()["accounts"][0]["back"]["by"], failover::BY_CLEAR);
         assert_eq!(failover::said_back("19:20", failover::BY_CLEAR), "has usage again since 19:20, before its reset (you said so: tower failover clear)");
-        assert_eq!(failover::said_back("19:20", "fix-login"), "has usage again since 19:20, before its reset (a turn of fix-login went through)");
+        assert_eq!(failover::said_back("19:20", "fix-login"), "has usage again since 19:20, before its reset (a turn of fix-login went through, and Claude Code counts it lower)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The user used a limit reset on one account and says so: that one is
+    /// back at once, whatever Claude Code counts; the other stays out.
+    #[test]
+    fn the_users_word_brings_back_the_account_they_name_and_no_other() {
+        let now = 1_794_580_610_000;
+        let reset = now + 30 * 3_600_000;
+        let full = Usage { five_hour: None, seven_day: Some(crate::accounts::Window { used: 100.0, resets_ms: Some(reset) }) };
+        let usage: BTreeMap<String, Usage> = ["default", "spare"].map(|a| (a.to_string(), full.clone())).into();
+        let (f, fake, decisions, dir) =
+            setup(Fake { t: Mutex::new(session("t5", "fix-login")), accounts: vec![acc("default"), acc("spare"), acc("third")], usage, now, ..Default::default() });
+        for a in ["default", "third"] {
+            lock(&f.book).mark_out(a, &Limit { what: "weekly limit".into(), ..Default::default() }, Some(reset), now - 60_000);
+        }
+        f.board();
+        assert_eq!(f.worked(&turn("t5", now - 1, 0))["why"], NOT_BACK);
+        assert_eq!(f.limited(hit("t5"))["waiting"], true);
+        // A name no account has: nothing is taken back.
+        assert!(f.clear("work").unwrap_err().to_string().contains("no Claude account"));
+        assert_eq!(f.board().unwrap().list.iter().filter(|l| l.out_until_ms.is_some()).count(), 3);
+        let v = f.clear("Default").unwrap();
+        assert_eq!((v["account"].as_str(), v["forgot_out"].as_u64(), v["going_on"].as_u64()), (Some("default"), Some(1), Some(1)), "{v}");
+        waited_out(&f, "t5");
+        assert!(fake.calls().iter().any(|c| c.starts_with("note t5 The Claude account default has usage again")), "{:?}", fake.calls());
+        assert_eq!(decisions.list(None, false)["count"], 0);
+        let b = f.board().unwrap();
+        assert_eq!(b.list.iter().map(|l| l.out_until_ms).collect::<Vec<_>>(), [None, Some(reset), Some(reset)]);
+        assert_eq!(b.starts_on.as_deref(), Some("default"));
+        assert!(lock(&f.book).paid.is_empty());
+        assert_eq!(f.clear("default").unwrap()["forgot_out"], 0, "it isn't out now");
+        // None named: every one. While the mod doesn't answer, those the tower found, and it says so.
+        *lock(&fake.silent) = true;
+        assert!(f.clear("spare").unwrap_err().to_string().contains("the accounts mod didn't answer"));
+        let v = f.clear("").unwrap();
+        assert_eq!((v["forgot_out"].as_u64(), v["unread"].as_str()), (Some(1), Some("no answer in time")), "{v}");
+        *lock(&fake.silent) = false;
+        assert_eq!(f.board().unwrap().list.iter().map(|l| l.out_until_ms).collect::<Vec<_>>(), [None, Some(reset), None]);
+        let v = f.clear("").unwrap();
+        assert_eq!((v["forgot_out"].as_u64(), v.get("unread")), (Some(1), None), "{v}");
+        assert!(f.board().unwrap().list.iter().all(|l| l.out_until_ms.is_none()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1707,12 +1982,12 @@ mod tests {
             Turn::of(&e, &change, was.as_ref(), r.get(&e.terminal).as_ref())
         };
         assert_eq!(take(ev("prompt", t0)), None);
-        assert_eq!(take(ev("stop", t0 + 10)), Some(Turn { terminal: "t5".into(), prompted_ms: t0, was_limited: false, transcript: "/w/s1.jsonl".into(), t: None }));
+        assert_eq!(take(ev("stop", t0 + 10)), Some(Turn { terminal: "t5".into(), prompted_ms: t0, limited_ms: 0, transcript: "/w/s1.jsonl".into(), t: None }));
         // Its turn ended on the limit; a notice since; then one went through.
         assert_eq!(take(ev("limited", t0 + 20)), None);
         assert_eq!(take(ev("permission", t0 + 30)), None);
-        assert_eq!(take(ev("stop", t0 + 40)).map(|t| (t.prompted_ms, t.was_limited)), Some((t0, true)));
-        assert_eq!(take(ev("stop", t0 + 50)).map(|t| t.was_limited), Some(false), "once");
+        assert_eq!(take(ev("stop", t0 + 40)).map(|t| (t.prompted_ms, t.limited_ms)), Some((t0, t0 + 20)));
+        assert_eq!(take(ev("stop", t0 + 50)).map(|t| t.limited_ms), Some(0), "once");
         // A stop whose last words are the limit's message didn't go through.
         let limit = super::super::sessions::AgentEvent { text: "You've hit your weekly limit · resets Mon 9am".into(), ..ev("stop", t0 + 52) };
         assert_eq!(take(limit), None);
@@ -1725,8 +2000,8 @@ mod tests {
 
     /// Out by what the mod records alone (a limit the tower didn't see, or
     /// one whose own reset it didn't know and that it forgot after an hour):
-    /// a turn that began after the tower first saw the window spent brings
-    /// it back; `tower failover clear` does too.
+    /// back the same way, by a count since the turn began, for no message
+    /// says when it last hit its limit; `tower failover clear` does too.
     #[test]
     fn an_account_out_by_the_mods_record_alone_comes_back_the_same_way() {
         let now = 1_794_580_800_000;
@@ -1736,48 +2011,71 @@ mod tests {
         let fake = || Fake { t: Mutex::new(session("t7", "release-notes")), accounts: vec![acc("default"), acc("spare")], usage: usage.clone(), now, ..Default::default() };
         let (f, calls, _, dir) = setup(fake());
         // Not looked at yet: nothing to go by.
-        assert_eq!(f.worked(&turn("t7", now + 1, false))["why"], "no account is out");
+        assert_eq!(f.worked(&turn("t7", now + 1, 0))["why"], "no account is out");
         assert_eq!(f.board().unwrap().list[0].out_until_ms, Some(reset), "out by the record");
-        // No limit seen: a turn that goes through may be billed to usage credits, not a reset.
-        assert_eq!(f.worked(&turn("t7", now + 1, false))["why"], "no limit seen: it may be billed to usage credits");
+        *lock(&calls.counted) = week(now + 5, 2.0);
+        assert_eq!(f.worked(&turn("t7", now + 9, 0))["why"], NOT_BACK, "counted before this turn");
+        assert_eq!(f.worked(&turn("t7", now + 1, now + 7))["why"], NOT_BACK, "counted before the limit its last turn ended on");
         // A terminal Herdr (here) doesn't know, but the hook had it: that is the one read.
-        assert_eq!(f.worked(&turn("t8", now + 1, true))["why"], "no live terminal of this machine");
+        assert_eq!(f.worked(&turn("t8", now + 1, now))["why"], "no live terminal of this machine");
         let mut handed = session("t8", "release-notes");
         handed["account"] = "default".into();
-        // The next turn of a session whose turn ended on the limit: it is lifted.
-        let v = f.worked(&Turn { t: Some(handed), ..turn("t8", now - 600_000, true) });
+        let v = f.worked(&Turn { t: Some(handed), ..turn("t8", now + 1, 0) });
         assert_eq!(v["back"], true, "{v}");
         let b = f.board().unwrap();
         assert_eq!((b.list[0].out_until_ms, b.list[0].seven_day.as_ref(), b.starts_on.as_deref()), (None, None, Some("default")));
-        assert!(calls.calls()[0].starts_with("tell back The default account has usage again before its weekly limit reset (it was out until "), "{:?}", calls.calls());
+        assert!(calls.calls()[1].starts_with("tell back The default account has usage again before its weekly limit reset (it was out until "), "{:?}", calls.calls());
         let _ = std::fs::remove_dir_all(&dir);
         // `tower failover clear`: what the tower found and what the mod records as spent, both forgotten.
         let (f, _, _, dir) = setup(fake());
         lock(&f.book).mark_out("default", &Limit { what: "weekly limit".into(), ..Default::default() }, Some(reset), now - 60_000);
         assert_eq!(f.board().unwrap().list[0].out_until_ms, Some(reset));
-        assert_eq!(f.clear()["forgot_out"], 1);
+        assert_eq!(f.clear("").unwrap()["forgot_out"], 1);
         let b = f.board().unwrap();
         assert_eq!((b.list[0].out_until_ms, b.list[0].seven_day.as_ref(), b.starts_on.as_deref()), (None, None, Some("default")), "{b:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A model's limit isn't a window Claude Code's count tells of: a turn on
+    /// that model may be paid, one on another model was never held. Out until
+    /// its reset, or the user's word.
     #[test]
-    fn a_models_limit_comes_back_only_with_a_turn_on_that_model() {
+    fn a_models_limit_stays_until_its_reset_or_the_users_word() {
         let now = 1_794_580_700_000;
         let (f, fake, _, dir) =
             setup(Fake { t: Mutex::new(session("t7", "release-notes")), accounts: vec![acc("default"), acc("spare")], now, ..Default::default() });
         let fable = failover::limit_of("rate_limit", "You've reached your Fable limit for this week. Switch models?", now).unwrap();
         lock(&f.book).mark_out("default", &fable, Some(now + 86_400_000), now - 60_000);
+        *lock(&fake.counted) = week(now, 3.0);
         let transcript = dir.join("t7.jsonl");
         let reply = |model: &str| json!({ "type": "assistant", "message": { "role": "assistant", "model": model, "content": "done" } }).to_string();
         let went = |model: &str| {
             std::fs::write(&transcript, reply(model)).unwrap();
-            f.worked(&Turn { terminal: "t7".into(), prompted_ms: now, was_limited: false, transcript: transcript.display().to_string(), t: None })
+            f.worked(&Turn { terminal: "t7".into(), prompted_ms: now, limited_ms: 0, transcript: transcript.display().to_string(), t: None })
         };
         assert_eq!(went("claude-opus-5-5")["back"], false, "an Opus turn says nothing of Fable's limit");
-        assert!(lock(&f.book).out.contains_key("default") && fake.calls().is_empty());
-        assert_eq!(went("claude-fable-5-2")["back"], true);
+        assert!(fake.calls().is_empty(), "nor is it paid: {:?}", fake.calls());
+        assert_eq!(went("claude-fable-5-2")["why"], NOT_BACK);
+        assert!(lock(&f.book).out.contains_key("default") && fake.calls().len() == 1, "{:?}", fake.calls());
+        f.clear("default").unwrap();
         assert!(lock(&f.book).out.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A weekly limit whose message names no time: out until the week the
+    /// mod records resets (99 % there at the limit), not for an hour.
+    #[test]
+    fn a_limit_that_names_no_time_lasts_until_its_window_resets() {
+        let now = 1_794_580_710_000;
+        let reset = now + 30 * 3_600_000;
+        let window = |used: f64, resets_ms: u64| Some(crate::accounts::Window { used, resets_ms: Some(resets_ms) });
+        let mut usage = BTreeMap::new();
+        usage.insert("default".to_string(), Usage { five_hour: window(20.0, now + 3_600_000), seven_day: window(99.0, reset) });
+        for (text, until) in [("You've hit your weekly limit", Some(reset)), ("You've hit your 5-hour limit", Some(now + 3_600_000)), ("You're out of usage credits", None)] {
+            let (f, _, _, dir) = setup(Fake { t: Mutex::new(session("t5", "fix-login")), accounts: vec![acc("default")], usage: usage.clone(), now, ..Default::default() });
+            f.limited(Hit { text: text.into(), ..hit("t5") });
+            assert_eq!(lock(&f.book).out["default"].until_ms, until, "{text}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

@@ -137,10 +137,22 @@ pub fn list_with_usage() -> Result<(Vec<Account>, std::collections::BTreeMap<Str
 }
 
 /// The account a new session starts on when none is asked for: the first
-/// listed (the default) unless the tower found it out of usage (see
-/// `failover`), then the next one listed that has some. All out: the first.
+/// listed (the default) unless it is out of usage (see `failover`), then
+/// the next one listed that has some. All out: the first where it waits for
+/// the reset, not one that goes on with paid usage credits.
 pub fn default_of(list: &[Account]) -> Option<String> {
-    crate::failover::first_available(list, crate::history::now_ms()).or_else(|| list.first().map(|a| a.name.clone()))
+    crate::failover::starts_on(&crate::failover::load_from(&crate::failover::path()), list, crate::history::now_ms())
+}
+
+/// The account that takes the place of a setup's `own` (nobody named it for
+/// this start) while that one is out of usage: one that has some, or, when
+/// a turn went through on `own` since (it may be on paid usage credits),
+/// one on which none did. None: `own` stays.
+pub fn in_place_of(own: &str, book: &crate::failover::Book, list: &[Account], now_ms: u64) -> Option<String> {
+    let out = |a: &str| crate::failover::account_out(book, None, a, now_ms).is_some();
+    let paid = |a: &str| crate::failover::paid_until(book, a, now_ms).is_some();
+    let to = crate::failover::starts_on(book, list, now_ms)?;
+    (to != own && out(own) && (!out(&to) || (paid(own) && !paid(&to)))).then_some(to)
 }
 
 /// The `cca` script: on PATH, else where the mod installs it.
@@ -391,6 +403,21 @@ pub fn of_pid(pid: u32) -> Option<String> {
     Some(account)
 }
 
+/// Every Claude Code that runs on this Mac, in a terminal of Herdr's or not.
+/// None: `ps` didn't say.
+pub fn claudes() -> Option<Vec<u32>> {
+    let out = std::process::Command::new("ps").args(["-axo", "pid=,comm="]).output().ok().filter(|o| o.status.success())?;
+    Some(claudes_in(&String::from_utf8_lossy(&out.stdout)))
+}
+
+fn claudes_in(ps: &str) -> Vec<u32> {
+    let one = |l: &str| {
+        let (pid, comm) = l.trim().split_once(' ')?;
+        (comm.trim().rsplit('/').next() == Some("claude")).then(|| pid.parse().ok())?
+    };
+    ps.lines().filter_map(one).collect()
+}
+
 /// Whether a terminal (as `hc get` or the `hc events` snapshot has it) is a
 /// Claude Code session on this machine, and its program's pid.
 pub fn claude_pid(t: &Value) -> Option<u32> {
@@ -628,6 +655,12 @@ mod tests {
     }
 
     #[test]
+    fn the_claude_codes_that_run_are_read_from_ps() {
+        let ps = "  501 /sbin/launchd\n 7001 claude\n 7002 /opt/tools/bin/claude\n 7003 /Applications/Claude.app/Contents/MacOS/Claude\n 7004 claude-notes\n";
+        assert_eq!(claudes_in(ps), [7001, 7002]);
+    }
+
+    #[test]
     fn parses_porcelain() {
         let p = parse(OUT);
         assert_eq!(p.current.as_deref(), Some("work"));
@@ -715,6 +748,32 @@ mod tests {
         assert!(e.contains("\"nope\"") && e.contains("default, work, side"), "{e}");
         assert_eq!(resolve(None, &[]).unwrap(), None);
         assert!(resolve(Some("work"), &[]).unwrap_err().to_string().contains("isn't installed"));
+    }
+
+    /// A project's setup names its account once, for every start: while that
+    /// one is out of usage, its sessions open on another that has some.
+    #[test]
+    fn a_setups_account_that_is_out_gives_way() {
+        let now = 1_000_000_000_000;
+        let reset = now + 30 * 3_600_000;
+        let list = ["default", "work", "side"].map(|n| Account { name: n.into(), email: format!("{n}@example.com"), browser: None });
+        let mut book = crate::failover::Book::default();
+        let place = |book: &crate::failover::Book, own: &str| in_place_of(own, book, &list, now).unwrap_or_default();
+        assert_eq!(place(&book, "work"), "", "it has usage");
+        book.spent.insert("work".into(), reset);
+        assert_eq!(place(&book, "work"), "default");
+        assert_eq!(place(&book, "side"), "");
+        // Every one out: it stays, and waits there for the reset. Where it may be paid, it doesn't.
+        for a in ["default", "side"] {
+            book.mark_out(a, &Default::default(), Some(reset), now);
+        }
+        assert_eq!(place(&book, "work"), "");
+        book.paid.insert("work".into(), now);
+        assert_eq!(place(&book, "work"), "default");
+        for a in ["default", "side"] {
+            book.paid.insert(a.into(), now);
+        }
+        assert_eq!(place(&book, "work"), "", "no other is better");
     }
 
     #[test]

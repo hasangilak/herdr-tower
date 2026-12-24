@@ -139,10 +139,15 @@ impl Win<'_> {
 
     /// Number key 1.
     pub(super) fn key_1(&mut self) {
-        self.key("1");
+        self.number(1);
     }
 
-    /// A key, with nothing in the message field: another test's window may
+    /// Number key `n`, with nothing typed in the field at the bottom.
+    pub(super) fn number(&mut self, n: usize) {
+        self.key(&n.to_string());
+    }
+
+    /// A key, with nothing typed in the field at the bottom: another test's window may
     /// have left its draft there (one run, one data folder), and with words in
     /// it a number is typed, not an answer.
     pub(super) fn key(&mut self, key: &str) {
@@ -157,7 +162,7 @@ impl Win<'_> {
         self.cx.debug_bounds(Box::leak(id.to_string().into_boxed_str()))
     }
 
-    fn place(&mut self, id: &str) -> Point<Pixels> {
+    pub(super) fn place(&mut self, id: &str) -> Point<Pixels> {
         self.at(id).unwrap_or_else(|| panic!("{id} isn't drawn")).center()
     }
 
@@ -177,7 +182,7 @@ impl Win<'_> {
         self.draw();
     }
 
-    fn step(&mut self, n: u64) -> Step {
+    pub(super) fn step(&mut self, n: u64) -> Step {
         let k = format!("acme/shop#{n}");
         self.panel.read_with(self.cx, |p, cx| p.tower.read(cx).acts.steps.get(&k).cloned().unwrap_or_default())
     }
@@ -190,6 +195,28 @@ impl Win<'_> {
             cx.notify();
         });
         self.draw();
+    }
+
+    /// The PRs that the first button of the open merge card merges (as before: once it is confirmed), by number.
+    pub(super) fn about(&mut self) -> Vec<u64> {
+        use super::prchip::MergeAct::*;
+        let before = self.look == Choice::Before;
+        let keys = self.panel.update(self.cx, |p, cx| {
+            let Some(d) = p.drawn_card(cx).filter(|d| d.kind == crate::orb::model::Kind::Merge) else { return vec![] };
+            let act = if before {
+                p.merge_acts(&d, cx).into_iter().next().map(|a| a.2)
+            } else {
+                p.card_answers(&d, cx).into_iter().next().and_then(|a| if let super::card::Press::Merge(act) = a.press { Some(act) } else { None })
+            };
+            match act {
+                Some(GoAll(keys)) => keys,
+                // (It asks about all of them next.)
+                Some(Start(_)) => p.merge_lines(&d, cx).into_iter().filter(|l| l.clean()).map(|l| l.key).collect(),
+                Some(Ask(k) | Go(k, _)) => vec![k],
+                _ => vec![],
+            }
+        });
+        keys.iter().filter_map(|k| k.rsplit('#').next()?.parse().ok()).collect()
     }
 
     /// A merge was sent off: in the new card on its way (Undo takes it back),
@@ -259,7 +286,25 @@ fn write(dir: &std::path::Path, cards: Vec<Value>, prs: Vec<Value>) {
     write_sets(dir, cards, sets, prs);
 }
 
+/// Merge card `d` as the tower writes it for `prs`: its title, and an answer for each PR with what it says of it.
+fn as_written(mut d: Value, prs: &[Value]) -> Value {
+    if d["kind"] != "merge" || d["title"] != "Merge" {
+        return d;
+    }
+    let of = |r: &Value| match prs.iter().find(|p| p["number"] == r["number"]) {
+        Some(p) => crate::decisions::PrRef { session: r["session"].as_str().unwrap_or("").into(), ..crate::decisions::PrRef::of(&serde_json::from_value(p.clone()).unwrap()) },
+        None => serde_json::from_value(r.clone()).unwrap(),
+    };
+    let mut refs: Vec<_> = d["prs"].as_array().unwrap().iter().map(of).collect();
+    refs.sort_by_key(|r| (crate::prs::is_prod(&r.base), r.number));
+    let (title, options) = crate::decisions::merge_card(&refs);
+    (d["title"], d["title_full"], d["prs"]) = (json!(title), json!(title), json!(refs));
+    d["options"] = options.iter().map(|o| json!({ "label": o.label, "why": o.why, "pick": o.pick })).collect();
+    d
+}
+
 fn write_sets(dir: &std::path::Path, cards: Vec<Value>, sets: Vec<Value>, prs: Vec<Value>) {
+    let cards: Vec<Value> = cards.into_iter().map(|c| as_written(c, &prs)).collect();
     std::fs::write(dir.join("state.json"), json!({ "running": true, "decisions": cards, "questions": sets }).to_string()).unwrap();
     std::fs::write(dir.join("prs.json"), json!({ "prs": prs }).to_string()).unwrap();
 }
@@ -407,28 +452,21 @@ fn a_double_click_merges_nothing_when_the_window_hangs_as_before(cx: &mut TestAp
     hung(cx, Choice::Before, Some(Step::Confirm));
 }
 
-/// "Confirm: merge #57" became "… #57 and #58" as #58's checks passed: a
-/// click right then was meant for #57 alone.
+/// #58's checks pass while "Confirm: merge #57" stands there: the button goes
+/// on saying that, and a click right then is for #57 alone.
 #[gpui::test]
-fn a_question_that_grew_takes_no_yes_at_once_as_before(cx: &mut TestAppContext) {
+fn a_yes_to_one_never_merges_another_as_before(cx: &mut TestAppContext) {
     let mut w = Win::open(cx, "grew", Choice::Before, false, vec![merge(&[57, 58])], vec![pr(57, "dev", "passing"), pr(58, "main", "failing")]);
     wait(READ);
     let b = w.button();
     w.click(b, 1, 0);
     assert_eq!(w.step(57), Step::Confirm);
     wait(READ);
-    let at = Instant::now();
     w.now_has(vec![merge(&[57, 58])], vec![pr(57, "dev", "passing"), pr(58, "main", "passing")]);
     let b = w.button();
     w.click(b, 1, 0);
-    if stalled(at) {
-        return;
-    }
-    assert!(!w.merges(), "it merges #58 too, which nobody had read");
-    wait(READ);
-    let b = w.button();
-    w.click(b, 1, 0);
-    assert!(w.merges(), "its button is dead");
+    assert!(!matches!(w.step(58), Step::Merging | Step::Failed(_)), "it merges #58 too, which nobody had read");
+    assert!(matches!(w.step(57), Step::Merging | Step::Failed(_)), "its button is dead");
 }
 
 /// Every card is as careful as a merge's: a question, a permission, a
@@ -722,9 +760,12 @@ fn rules_page<'a>(cx: &'a mut TestAppContext, title: &str) -> Win<'a> {
     w
 }
 
-/// (One test: both change the run's one list of rules.)
+/// Whoever changes the run's one list of rules.
+static RULES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[gpui::test]
 fn a_double_click_on_a_rules_delete_only_asks_and_on_undo_undoes_one(cx: &mut TestAppContext) {
+    let _alone = RULES.lock().unwrap_or_else(|e| e.into_inner());
     add_rule("Click rule");
     {
         let mut w = rules_page(cx, "Click rule");
@@ -758,6 +799,17 @@ fn told() -> Vec<String> {
     TOLD.with_borrow(|(told, _)| told.clone())
 }
 
+/// A click of its own (not the second of a double one) on what the tower's
+/// "no" has only just put at `p`: nothing more is sent than `sent`, and it says so there.
+fn hasty(w: &mut Win, p: Point<Pixels>, sent: &[&str]) {
+    let at = Instant::now();
+    w.click(p, 1, 0);
+    if !stalled(at) {
+        assert_eq!(told(), sent, "the click after it went through");
+        assert!(w.at("not-sent").is_some(), "it isn't said");
+    }
+}
+
 /// The tower won't undo it, work would be lost: "Undo" becomes "Undo anyway" on the spot.
 #[gpui::test]
 fn a_double_click_on_undo_doesnt_undo_it_anyway(cx: &mut TestAppContext) {
@@ -774,6 +826,7 @@ fn a_double_click_on_undo_doesnt_undo_it_anyway(cx: &mut TestAppContext) {
     tower_says(Err("tower undo: not undone: shop has work in it. Undo it anyway with --force"));
     let p = double(&mut w, "undo-a1");
     assert_eq!(told(), ["undo a1 --json"]);
+    hasty(&mut w, p, &["undo a1 --json"]);
     wait(READ);
     w.click(p, 1, 0);
     assert_eq!(told().last().unwrap(), "undo a1 --json --force", "\"Undo anyway\" is dead");
@@ -788,6 +841,10 @@ fn a_double_click_on_resolve_doesnt_close_it_anyway(cx: &mut TestAppContext) {
     w.panel.clone().update(w.cx, |p, cx| p.resolve_from_start("shop", cx));
     w.draw();
     tower_says(Err("tower space: a session there works: --force closes it"));
+    // (What it would end came up only just now.)
+    let b = w.place("resolve-go");
+    hasty(&mut w, b, &[]);
+    wait(READ);
     // Its lower edge: the refusal, said above it, moves it down a little.
     let b = w.at("resolve-go").unwrap();
     let p = Point { x: b.center().x, y: b.bottom() - px(1.0) };
@@ -795,9 +852,120 @@ fn a_double_click_on_resolve_doesnt_close_it_anyway(cx: &mut TestAppContext) {
     assert!(w.at("resolve-go").unwrap().contains(&p), "\"Close anyway\" no longer comes up in its place: this test shows nothing");
     w.click(p, 2, 0);
     assert_eq!(told(), ["space resolve shop"]);
+    hasty(&mut w, p, &["space resolve shop"]);
     wait(READ);
     w.click(p, 1, 0);
     assert_eq!(told().last().unwrap(), "space resolve shop --force", "\"Close anyway\" is dead");
+}
+
+/// The tower's "no" comes a while after the press: what it says pushes the
+/// card under the box down, not "Close anyway" up to where the pointer is.
+#[gpui::test]
+fn close_anyway_doesnt_come_up_under_the_pointer(cx: &mut TestAppContext) {
+    let mut w = Win::open(cx, "late-no", Choice::Night, true, (1..14).map(|n| question(&format!("d{n}"))).collect(), vec![]);
+    space_page(&mut w);
+    w.cx.simulate_resize(size(px(960.0), px(620.0)));
+    w.draw();
+    assert!(w.at("resolve-go").is_none());
+    tower_says(Ok("{}"));
+    w.panel.clone().update(w.cx, |p, cx| p.resolve_from_start("shop", cx));
+    w.draw();
+    let p = w.place("resolve-go");
+    w.cx.simulate_mouse_move(p, None, Modifiers::default());
+    w.draw();
+    // (Longer than what moves counts as the user's own doing.)
+    wait(READ);
+    w.draw();
+    let top = w.place("resolve-asks").y - w.at("resolve-asks").unwrap().size.height / 2.0;
+    w.panel.clone().update(w.cx, |p, cx| {
+        let why = "tower space: \"shop\" isn't closed: cart (t4) is working. Wait for it, or close it anyway with --force (its work in progress is cut off).";
+        p.full.as_mut().unwrap().notes.insert("resolve:shop".into(), (false, why.into()));
+        cx.notify();
+    });
+    w.draw();
+    w.draw();
+    assert!(w.at("resolve-said").is_some(), "it isn't said");
+    assert!((w.at("resolve-asks").unwrap().origin.y - top).abs() < px(1.0), "the box went from where it was");
+    assert!(!w.at("resolve-go").unwrap().contains(&p), "\"Close anyway\" came up under the pointer");
+}
+
+/// What the tower would end, or its "no", comes a while after the press. By then the pointer is at the
+/// card under the box: that card stays, however much the box grows, and "Close anyway" isn't there.
+#[gpui::test]
+fn close_anyway_doesnt_come_up_over_an_answer(cx: &mut TestAppContext) {
+    for (look, late_no) in [(Choice::Night, false), (Choice::Before, false), (Choice::Night, true)] {
+        // (With eight sessions in its list the box grows by as much as "Close anyway" was above the answer.)
+        for n in [1, 8] {
+            let mut w = Win::open(cx, "late-list", look, true, (1..14).map(|n| question(&format!("d{n}"))).collect(), vec![]);
+            space_page(&mut w);
+            w.cx.simulate_resize(size(px(1200.0), px(700.0)));
+            w.draw();
+            tower_says(Ok("{}"));
+            let ends = |n: i32| json!({ "ends": (1..=n).map(|i| json!({ "address": format!("t{i}"), "name": format!("api {i}"), "agent": true, "status": "working" })).collect::<Vec<_>>(), "herdr_space": "closed" });
+            w.panel.clone().update(w.cx, |p, cx| p.asks_to_resolve("shop", late_no.then(|| ends(0)), cx));
+            w.draw();
+            wait(READ);
+            w.draw();
+            let was = w.answer("d1");
+            w.cx.simulate_mouse_move(was, None, Modifiers::default());
+            w.draw();
+            let high = w.at("resolve-asks").unwrap().size.height;
+            w.panel.clone().update(w.cx, |p, cx| {
+                if late_no {
+                    let who = (1..=n).map(|i| format!("cart {i} (t{i})")).collect::<Vec<_>>().join(", ");
+                    let why = format!("tower space: \"shop\" isn't closed: {who} is working. Wait for it, or close it anyway with --force (its work in progress is cut off).");
+                    p.full.as_mut().unwrap().notes.insert("resolve:shop".into(), (false, why));
+                    cx.notify();
+                } else {
+                    p.asks_to_resolve("shop", Some(ends(n)), cx);
+                }
+            });
+            w.draw();
+            w.draw();
+            assert!(w.at("resolve-asks").unwrap().size.height > high, "{look:?} {late_no} {n}: the box didn't grow");
+            assert!((w.answer("d1").y - was.y).abs() < px(1.0), "{look:?} {late_no} {n}: the answer went from under the pointer");
+            assert!(!w.at("resolve-go").unwrap().contains(&was), "{look:?} {late_no} {n}: \"Close anyway\" came up under the pointer");
+        }
+    }
+}
+
+/// The closing report's "Close anyway" comes up by itself, beside "Close this space".
+#[gpui::test]
+fn a_click_on_close_anyway_needs_its_time(cx: &mut TestAppContext) {
+    let mut w = Win::open(cx, "closing", Choice::Night, true, vec![], vec![]);
+    space_page(&mut w);
+    let f = w.dir.join("state.json");
+    let mut s: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+    s["missions"] = json!([{ "name": "shop", "state": "ready", "report": "The shop is live." }]);
+    std::fs::write(f, s.to_string()).unwrap();
+    w.read_again();
+    tower_says(Err("tower space: a session there works: --force closes it"));
+    let close = w.place("space-close");
+    w.click(close, 1, 0);
+    assert_eq!(told(), ["space close shop"]);
+    let p = w.place("space-close-anyway");
+    hasty(&mut w, p, &["space close shop"]);
+    wait(READ);
+    w.click(p, 1, 0);
+    assert_eq!(told().last().unwrap(), "space close shop --force", "\"Close anyway\" is dead");
+}
+
+/// "Stop" comes up where the merge was pressed, or near it: the click after that one stops nothing.
+#[gpui::test]
+fn a_click_on_stop_needs_its_time(cx: &mut TestAppContext) {
+    let mut w = Win::open(cx, "stop", Choice::Night, false, vec![question("d1")], vec![pr(57, "dev", "passing")]);
+    wait(READ);
+    let mut going = merge(&[57]);
+    going["state"] = json!("answering");
+    let merges = json!([{ "id": "mc1", "card": "m1", "over": false, "links": [{ "key": "acme/shop#57", "number": 57, "line": "waiting for its checks", "step": { "step": "checks" } }] }]);
+    let at = Instant::now();
+    w.has(json!({ "running": true, "decisions": [question("d1"), going], "questions": [], "merges": merges }), &[pr(57, "dev", "passing")]);
+    let p = w.place("stop-mc1");
+    w.click(p, 1, 0);
+    assert!(w.panel.read_with(w.cx, |p, _| p.still.told()) == Some(super::still::No::New) || stalled(at), "it was stopped");
+    wait(READ);
+    w.click(p, 1, 0);
+    assert_eq!(w.panel.read_with(w.cx, |p, _| p.still.told()), None, "\"Stop\" is dead");
 }
 
 /// The bugs in line: the next one's Drop (or First) comes up in the same place.
@@ -913,7 +1081,7 @@ fn a_card_whose_detail_ticks_on_takes_its_clicks(cx: &mut TestAppContext) {
         }
         for left in (30..34).rev() {
             let mut s = set("d1", "claude-permission", 1, false);
-            s["detail"] = json!(format!("Claude Code will automatically block this request in 1:{left}"));
+            s["detail"] = json!(format!("⚠ Claude Code will automatically block this request in 1:{left}"));
             let mut d = asked("d1", "permission");
             d["detail"] = s["detail"].clone();
             d["last_ms"] = json!(crate::history::now_ms());
@@ -1433,6 +1601,22 @@ fn an_answer_that_goes_in_leaves_the_next_ones_undo_unpressed(cx: &mut TestAppCo
     });
 }
 
+/// "Merge both" says what the card showed of each of its PRs, in the old look too.
+#[gpui::test]
+fn a_chain_is_started_with_what_its_card_showed(cx: &mut TestAppContext) {
+    let w = Win::open(cx, "shown", Choice::Night, false, vec![merge(&[1, 2, 3])], vec![pr(1, "dev", "passing"), pr(2, "main", "passing"), pr(3, "main", "failing")]);
+    crate::protocol::SENT.set(Some(vec![]));
+    w.panel.update(w.cx, |p, cx| {
+        let d = p.decisions(cx).into_iter().find(|d| d.id == "m1").unwrap();
+        p.merge_act(&d, super::prchip::MergeAct::GoAll(vec!["acme/shop#1".into(), "acme/shop#2".into()]), cx);
+    });
+    w.cx.run_until_parked();
+    let sent = crate::protocol::SENT.take().unwrap();
+    let start = sent.iter().find(|r| r["cmd"] == "merge_chain").expect("nothing was sent");
+    assert_eq!((&start["action"], &start["prs"]), (&json!("start"), &json!(["acme/shop#1", "acme/shop#2"])));
+    assert_eq!(start["shown"], json!({ "acme/shop#1": { "head": "sha1", "base": "dev" }, "acme/shop#2": { "head": "sha2", "base": "main" }, "acme/shop#3": { "head": "sha3", "base": "main" } }));
+}
+
 /// It went in before the tower could take it back: its line stays while the
 /// state has it, and Undo can be pressed again.
 #[gpui::test]
@@ -1600,6 +1784,16 @@ fn key(w: &mut Win, key: &'static str) {
     w.draw();
 }
 
+/// Twice, one right behind the other, in a window that hangs for `hang` ms as it draws after the first. False: the
+/// machine stalled beside that, so the second may count as a calm one.
+fn twice(w: &mut Win, k: &'static str, hang: u64) -> bool {
+    let at = Instant::now() + Duration::from_millis(hang);
+    HANG.set(hang);
+    key(w, k);
+    key(w, k);
+    !stalled(at)
+}
+
 fn tab_to(w: &mut Win, id: &str) {
     for _ in 0..90 {
         let to = w.at(id).unwrap_or_else(|| panic!("{id} isn't drawn"));
@@ -1653,11 +1847,18 @@ fn enter_twice_on_resolve_doesnt_close_it_anyway(cx: &mut TestAppContext) {
     w.draw();
     tower_says(Err("tower space: a session there works: --force closes it"));
     tab_to(&mut w, "resolve-go");
-    key(&mut w, "enter");
-    key(&mut w, "enter");
+    // (It came up only just now, as for a click.)
+    wait(READ);
+    if !twice(&mut w, "enter", 0) {
+        return;
+    }
     assert_eq!(told(), ["space resolve shop"]);
-    // A calm one is meant.
+    // One that comes before it could be read isn't meant either, a calm one is.
     wait(KEYS);
+    let at = Instant::now();
+    key(&mut w, "enter");
+    assert!(told() == ["space resolve shop"] || stalled(at), "{:?}", told());
+    wait(READ);
     tower_says(Ok("{}"));
     key(&mut w, "enter");
     assert_eq!(told(), ["space resolve shop --force"]);
@@ -1764,7 +1965,7 @@ fn enter_twice_doesnt_merge(cx: &mut TestAppContext) {
     }
 }
 
-/// Enter twice on "Remove" of a paired phone only asks.
+/// Enter twice on "Remove" of a paired phone only asks, also in a window that hangs in between.
 #[gpui::test]
 fn enter_twice_on_a_phones_remove_only_asks(cx: &mut TestAppContext) {
     use crate::daemon::lan::auth::Devices;
@@ -1776,27 +1977,35 @@ fn enter_twice_on_a_phones_remove_only_asks(cx: &mut TestAppContext) {
     d.add("A phone", 1);
     d.save_to(&path).unwrap();
     let there = || Devices::load_from(&path).unwrap().devices.len();
-    let mut w = Win::open(cx, "k-phone", Choice::Night, true, vec![], vec![]);
-    go(&mut w, crate::orb::nav::Scope::Phone);
-    tab_to(&mut w, &format!("revoke-{}", d.devices[0].id));
-    key(&mut w, "enter");
-    key(&mut w, "enter");
-    assert_eq!(there(), 1, "it was removed, unasked");
-    wait(READ);
-    key(&mut w, "enter");
-    assert_eq!(there(), 0, "a calm Enter on \"Remove it?\" is dead");
+    for hang in [0, 900] {
+        d.save_to(&path).unwrap();
+        let mut w = Win::open(cx, "k-phone", Choice::Night, true, vec![], vec![]);
+        go(&mut w, crate::orb::nav::Scope::Phone);
+        tab_to(&mut w, &format!("revoke-{}", d.devices[0].id));
+        if !twice(&mut w, "enter", hang) {
+            continue;
+        }
+        assert_eq!(there(), 1, "hangs {hang}: it was removed, unasked");
+        wait(READ);
+        key(&mut w, "enter");
+        assert_eq!(there(), 0, "hangs {hang}: a calm Enter on \"Remove it?\" is dead");
+    }
 }
 
-/// Enter twice on "Delete" of a rule only asks.
+/// Enter twice on "Delete" of a rule only asks, also in a window that hangs in between.
 #[gpui::test]
 fn enter_twice_on_a_rules_delete_only_asks(cx: &mut TestAppContext) {
-    add_rule("Key rule");
-    let mut w = rules_page(cx, "Key rule");
-    tab_to(&mut w, "behavior-delete");
-    key(&mut w, "enter");
-    key(&mut w, "enter");
-    assert_eq!(rules_named("Key rule"), 1, "it was deleted, unasked");
-    wait(READ);
-    key(&mut w, "enter");
-    assert_eq!(rules_named("Key rule"), 0, "a calm Enter on \"Delete it?\" is dead");
+    let _alone = RULES.lock().unwrap_or_else(|e| e.into_inner());
+    for (hang, rule) in [(0, "Key rule"), (900, "Slow key rule")] {
+        add_rule(rule);
+        let mut w = rules_page(cx, rule);
+        tab_to(&mut w, "behavior-delete");
+        if !twice(&mut w, "enter", hang) {
+            continue;
+        }
+        assert_eq!(rules_named(rule), 1, "{rule}: it was deleted, unasked");
+        wait(READ);
+        key(&mut w, "enter");
+        assert_eq!(rules_named(rule), 0, "{rule}: a calm Enter on \"Delete it?\" is dead");
+    }
 }

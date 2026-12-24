@@ -22,6 +22,7 @@ use gpui::prelude::*;
 use gpui::{AnyElement, Bounds, ClickEvent, Context, FontWeight, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, SharedString, Stateful, WeakEntity, anchored, canvas, deferred, div, point, px};
 use serde_json::{Value, json};
 
+use super::held::AWAY;
 use super::home::settled;
 use super::{AMBER, Panel, glass};
 use crate::orb::look::{self, rgb};
@@ -42,6 +43,9 @@ const AIMED: Duration = Duration::from_millis(600);
 const ACTS: Duration = Duration::from_millis(400);
 /// How far the pointer may go between down and up and still have meant the button.
 const SLIP: f32 = 12.0;
+/// How long whoever touches the window again has to see that other answers
+/// stand there by now: until then a press shows them, and does nothing else.
+const SEEN: Duration = Duration::from_secs(3);
 /// How long the word about a press that didn't count stays.
 const SAID: Duration = Duration::from_millis(2_600);
 
@@ -95,6 +99,9 @@ pub(super) enum Takes {
     Typed,
 }
 
+/// A button is measured inside its border, and may have moved by `OFF` since: a press on its edge is one on it.
+const EDGE: f32 = 1.0 + OFF;
+
 #[derive(Debug, Clone)]
 struct Mark {
     bounds: Bounds<Pixels>,
@@ -141,6 +148,8 @@ struct Places {
     left: Vec<(Bounds<Pixels>, Instant)>,
     /// The last time somebody moved the pointer here, turned the wheel or pressed anything.
     touched: Option<Instant>,
+    /// When somebody came back to it, after a while with nobody (`AWAY`).
+    came: Option<Instant>,
     /// The user's last press beside the open card's buttons: what moves
     /// right after moves by their own hand.
     acted: Option<Instant>,
@@ -160,6 +169,14 @@ struct Places {
 }
 
 impl Places {
+    /// Somebody is at the window.
+    fn touch(&mut self, now: Instant) {
+        if self.touched.is_none_or(|at| now.saturating_duration_since(at) >= AWAY) {
+            self.came = Some(now);
+        }
+        self.touched = Some(now);
+    }
+
     /// A drawing begins.
     fn begin(&mut self, now: Instant) {
         self.frame += 1;
@@ -210,7 +227,7 @@ impl Places {
     }
 
     fn goes_down(&mut self, at: Point<Pixels>, now: Instant) {
-        let marks: HashMap<_, _> = self.marks.iter().filter(|(_, m)| m.frame == self.frame && m.bounds.contains(&at)).map(|(id, m)| (id.clone(), (m.clone(), m.stood(now)))).collect();
+        let marks: HashMap<_, _> = self.marks.iter().filter(|(_, m)| m.frame == self.frame && m.bounds.dilate(px(EDGE)).contains(&at)).map(|(id, m)| (id.clone(), (m.clone(), m.stood(now)))).collect();
         // (Another press right behind one that counted: "not sent" would be taken for that one's.)
         let own = self.went.is_some_and(|at| now.saturating_duration_since(at) < 2 * AIMED);
         let missed = marks.is_empty() && !own && self.left.iter().any(|(b, gone)| b.contains(&at) && now.saturating_duration_since(*gone) < AIMED);
@@ -309,9 +326,25 @@ enum Place {
 pub(super) struct Still(Rc<RefCell<Places>>);
 
 impl Still {
+    /// As if `by` more had gone by: a test's clock.
+    #[cfg(test)]
+    pub(super) fn age(&self, by: Duration) {
+        let mut p = self.0.borrow_mut();
+        let old = |at: &mut Instant| *at = at.checked_sub(by).unwrap();
+        for m in p.marks.values_mut() {
+            old(&mut m.since);
+            m.scrolled.as_mut().map(old);
+        }
+        p.left.iter_mut().for_each(|(_, at)| old(at));
+        let p = &mut *p;
+        [&mut p.touched, &mut p.came, &mut p.acted, &mut p.wakes, &mut p.went, &mut p.down.when].into_iter().flatten().for_each(old);
+        p.said.iter_mut().for_each(|s| old(&mut s.at));
+        p.stood.iter_mut().for_each(|(at, _)| old(at));
+    }
+
     /// Somebody is at the window.
     pub(super) fn touch(&self) {
-        self.0.borrow_mut().touched = Some(Instant::now());
+        self.0.borrow_mut().touch(Instant::now());
     }
 
     /// Whether somebody was, in the last `within`.
@@ -319,17 +352,29 @@ impl Still {
         self.0.borrow().touched.is_some_and(|at| at.elapsed() < within)
     }
 
+    /// Other answers came at `at`, with nobody at the window: whether whoever
+    /// sat there silently, and touches it now, has yet to see that. (Somebody
+    /// who comes much later never read the ones before.)
+    pub(super) fn unseen(&self, at: Instant) -> bool {
+        match self.0.borrow().came.filter(|came| *came >= at) {
+            None => at.elapsed() < AWAY,
+            Some(came) => came.duration_since(at) < AWAY && came.elapsed() < SEEN,
+        }
+    }
+
     /// A key of the user's took them somewhere: what moves now moves by their hand.
     pub(super) fn act(&self) {
-        let now = Some(Instant::now());
+        let now = Instant::now();
         let mut p = self.0.borrow_mut();
-        (p.acted, p.touched) = (now, now);
+        p.acted = Some(now);
+        p.touch(now);
     }
 
     /// The list goes to what Tab went to, in this very drawing: as if by the wheel.
     pub(super) fn turns(&self) {
         let mut p = self.0.borrow_mut();
-        (p.turned, p.touched) = (true, Some(Instant::now()));
+        p.turned = true;
+        p.touch(Instant::now());
     }
 
     /// The user moves the view themselves just now.
@@ -344,6 +389,11 @@ impl Still {
 
     pub(super) fn begin(&self) {
         self.0.borrow_mut().begin(Instant::now());
+    }
+
+    /// Which drawing the one that shows is.
+    pub(super) fn frame(&self) -> u64 {
+        self.0.borrow().frame
     }
 
     /// Another view shows: nobody aims at the answers of the one before.
@@ -381,13 +431,13 @@ impl Still {
                 let (down, wheel, up, moved) = (places.clone(), places.clone(), places.clone(), places);
                 window.on_mouse_event(move |_: &MouseMoveEvent, phase, _, _| {
                     if phase.capture() {
-                        moved.borrow_mut().touched = Some(Instant::now());
+                        moved.borrow_mut().touch(Instant::now());
                     }
                 });
                 window.on_mouse_event(move |ev: &MouseDownEvent, phase, _, _| {
                     if phase.capture() {
                         let mut down = down.borrow_mut();
-                        down.touched = Some(Instant::now());
+                        down.touch(Instant::now());
                         down.goes_down(ev.position, Instant::now());
                         if down.down.marks.is_empty() {
                             down.acted = Some(Instant::now());
@@ -397,7 +447,8 @@ impl Still {
                 window.on_mouse_event(move |_: &ScrollEvent, phase, _, _| {
                     if phase.capture() {
                         let mut wheel = wheel.borrow_mut();
-                        (wheel.wheel, wheel.touched) = (true, Some(Instant::now()));
+                        wheel.wheel = true;
+                        wheel.touch(Instant::now());
                     }
                 });
                 window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
@@ -452,13 +503,26 @@ impl Still {
     pub(super) fn said(&self, open: Option<&str>) -> Option<AnyElement> {
         let places = self.0.borrow();
         let Said { place, no, .. } = places.said.as_ref().filter(|s| s.at.elapsed() < SAID)?;
-        let b = match place {
-            Place::Button(id, card) => places.marks.get(id).filter(|_| card.as_deref() == open)?.bounds,
-            Place::Spot(at) => Bounds::new(*at - point(px(24.0), px(14.0)), gpui::size(px(48.0), px(28.0))),
+        let last = places.marks.values().map(|m| m.frame).max();
+        let answers = || places.marks.iter().filter(|(id, m)| Some(m.frame) == last && ["answer-", "act-", "merge-", "pick-"].iter().any(|p| id.starts_with(p))).map(|(_, m)| m.bounds);
+        let (b, there) = match place {
+            Place::Button(_, card) if card.as_deref() != open => return None,
+            Place::Button(id, _) => match places.marks.get(id).filter(|m| *no != No::Changed || Some(m.frame) == last) {
+                Some(m) => (m.bounds, true),
+                // What was pressed isn't on the card any more: said all the same.
+                None => (answers().reduce(|a, b| if b.top() > a.top() { b } else { a })?, false),
+            },
+            Place::Spot(at) => (Bounds::new(*at - point(px(24.0), px(14.0)), gpui::size(px(48.0), px(28.0))), true),
         };
         let g = glass();
         let ring = anchored().position(b.origin).child(div().w(b.size.width).h(b.size.height).rounded(px(12.0)).border_2().border_color(rgb(AMBER)));
-        let word = anchored().anchor(gpui::Anchor::BottomLeft).position(point(b.origin.x, b.origin.y - px(4.0))).snap_to_window_with_margin(px(8.0)).child(
+        // Over the button; of a card that changed under its last answer, for what is there now is to be read.
+        let under = Some(no).filter(|no| **no == No::Changed).and_then(|_| answers().map(|b| b.bottom()).reduce(|a, b| a.max(b)));
+        let (corner, at) = match under {
+            Some(y) => (gpui::Anchor::TopLeft, y + px(4.0)),
+            None => (gpui::Anchor::BottomLeft, b.origin.y - px(4.0)),
+        };
+        let word = anchored().anchor(corner).position(point(b.origin.x, at)).snap_to_window_with_margin(px(8.0)).child(
             div()
                 .debug_selector(|| "not-sent".into())
                 .max_w(px(340.0))
@@ -474,7 +538,7 @@ impl Still {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(no.line()),
         );
-        Some(div().absolute().size_0().when(!matches!(no, No::Hidden | No::Gone), |el| el.child(deferred(ring).with_priority(2))).child(deferred(word).with_priority(3)).into_any_element())
+        Some(div().absolute().size_0().when(there && !matches!(no, No::Hidden | No::Gone), |el| el.child(deferred(ring).with_priority(2))).child(deferred(word).with_priority(3)).into_any_element())
     }
 
     /// The last press was refused with `no`.
@@ -534,7 +598,7 @@ impl Panel {
             _ => self.still.0.borrow_mut().comes_up(id, ev.click_count(), takes),
         };
         let counts = counts.and_then(|()| if self.fresh() && !matches!(takes, Takes::Typed | Takes::Beside) { Err(Some(No::Changed)) } else { Ok(()) });
-        let counts = counts.and_then(|()| if self.stale() && takes != Takes::Beside { Err(Some(No::Changed)) } else { Ok(()) });
+        let counts = counts.and_then(|()| if takes != Takes::Beside && self.other_by_now(cx) { Err(Some(No::Changed)) } else { Ok(()) });
         // (What is typed on a merge card is a change for its session.)
         let answers = match takes {
             Takes::Once | Takes::First => true,
@@ -542,6 +606,14 @@ impl Panel {
             Takes::Each | Takes::Beside | Takes::Away => false,
         };
         let counts = counts.and_then(|()| self.unread().filter(|_| answers).map_or(Ok(()), |no| Err(Some(no))));
+        // (Beside the card nothing of the card changed: the button itself came up there.)
+        let counts = counts.map_err(|no| {
+            no.map(|no| match (takes, no) {
+                (Takes::Beside, No::Changed) => No::New,
+                (Takes::Beside, no) => no,
+                _ => self.says_all(no, cx),
+            })
+        });
         match counts {
             Err(Some(no)) => self.not_sent(id, no, cx),
             Ok(()) => {
@@ -570,8 +642,9 @@ impl Panel {
             Err(No::Hidden) if look::before() => Ok(()),
             other => other,
         };
-        let counts = counts.and_then(|()| if self.fresh() || self.stale() { Err(No::Changed) } else { Ok(()) });
+        let counts = counts.and_then(|()| if self.fresh() || self.other_by_now(cx) { Err(No::Changed) } else { Ok(()) });
         let counts = counts.and_then(|()| self.unread().map_or(Ok(()), Err));
+        let counts = counts.map_err(|no| self.says_all(no, cx));
         match counts {
             Err(no) => self.not_sent(&id, no, cx),
             Ok(()) => {
@@ -596,6 +669,12 @@ impl Panel {
             }
         }
         body
+    }
+
+    /// Why a press didn't count: one too soon on a card that changed as well
+    /// is told that, and shown it. Else the calm press after it is refused too.
+    fn says_all(&mut self, no: No, cx: &mut Context<Self>) -> No {
+        if matches!(no, No::New | No::Moved) && self.other_by_now(cx) { No::Changed } else { no }
     }
 
     /// A press on `id` sent nothing: said there, for a moment.

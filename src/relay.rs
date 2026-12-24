@@ -38,8 +38,12 @@ pub fn to_lines(said: &str) -> Vec<(String, String)> {
         let Some(rest) = l.strip_prefix("To ").or_else(|| l.strip_prefix("to ")) else { continue };
         let Some((who, msg)) = rest.split_once(':') else { continue };
         let who = who.trim().trim_end_matches("**").trim();
-        // "t17k", "vps/t2", "t17k (api)", "api": one word or an address with its name after it.
-        let who = who.split_once(" (").map(|(a, _)| a.trim()).unwrap_or(who);
+        // "t17k", "vps/t2", "t17k (api)", "api", "api (t17k)": one word, with its name or its address after it.
+        let who = match who.split_once(" (") {
+            Some((_, b)) if is_address(b.trim_end_matches(')').trim()) => b.trim_end_matches(')').trim(),
+            Some((a, _)) => a.trim(),
+            None => who,
+        };
         if who.is_empty() || who.contains(' ') || who.len() > 64 {
             continue;
         }
@@ -50,6 +54,12 @@ pub fn to_lines(said: &str) -> Vec<(String, String)> {
         out.push((who.to_string(), msg.to_string()));
     }
     out
+}
+
+/// `t17k` or `vps/t17k`. (With a digit: `(tests)` after a name is a word.)
+fn is_address(w: &str) -> bool {
+    let a = w.rsplit('/').next().unwrap_or(w);
+    a.len() > 1 && a.starts_with('t') && a[1..].chars().all(|c| c.is_ascii_alphanumeric()) && a.chars().any(|c| c.is_ascii_digit())
 }
 
 /// What a turn's prompt says of who started it: the session (address) that
@@ -99,13 +109,15 @@ mod tests {
             to_lines(said),
             [
                 ("t17k".to_string(), "the vault endpoint is on dev, POST /cards.".to_string()),
-                ("api".to_string(), "can you add GET /cards?".to_string()),
+                ("t17m".to_string(), "can you add GET /cards?".to_string()),
                 ("do".to_string(), "tidy up".to_string()),
                 ("vps/t2".to_string(), "ping".to_string()),
             ],
             "'To do' parses, and the daemon drops it: no session is called do"
         );
         assert!(to_lines("Nothing to send.").is_empty());
+        // As a message signs its sender: the address counts, not the short name.
+        assert_eq!(to_lines("To api (t17k): done.\nTo menu (vps/t2): done.\nTo web (tests): done."), [("t17k", "done."), ("vps/t2", "done."), ("web", "done.")].map(|(a, b)| (a.to_string(), b.to_string())));
     }
 
     #[test]

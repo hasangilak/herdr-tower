@@ -31,6 +31,8 @@ fn open<'a>(cx: &'a mut TestAppContext, name: &str, look: Choice, full: bool, ca
         w.cx.simulate_resize(size(px(960.0), px(620.0)));
         w.draw();
     }
+    // (Somebody is there: of what comes while nobody is, the first press only shows it.)
+    w.here();
     w.now_has(cards, prs);
     w.draw();
     w

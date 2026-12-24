@@ -1,0 +1,12 @@
+  │ before the spring. Plank number 11 of the old pier is loose, and somebody has to say what
+  │ becomes of it before the spring. Plank number 12 of the old pier is loose, and somebody has to
+  │ say what becomes of it before the spring. Plank number 13 of the old pier is loose, and
+  │ somebody has to say what becomes of it before the spring. Plank number 14 of the old pier is
+  │ loose, and somebody has to say what becomes of it before the spring. What should happen to the
+  │ old pier?
+  ❯ 1. Repair it
+       New planks where they are loose.
+  ↓ 2. Close it
+       A chain and a sign until summer.
+ ↑ 14 more lines · +1 more option
+  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel

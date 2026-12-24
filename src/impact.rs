@@ -319,9 +319,18 @@ pub struct FileDiff {
     pub path: String,
     /// Its path before, when it was moved.
     pub was: Option<String>,
-    /// The start of its content's id before, and whether the diff deletes it.
+    /// The start of its content's id before and after, and whether the diff deletes it.
     pub old: String,
+    pub new: String,
     pub gone: bool,
+    /// Only GitHub's list of files has it, not the diff: what it changes isn't known.
+    pub unread: bool,
+    /// What the diff says of its mode (made executable, a new file, …).
+    pub mode: String,
+    /// Not text: only its content's id tells what it becomes.
+    pub binary: bool,
+    /// Its changed places, each with the lines around it (without their numbers).
+    pub hunks: String,
     pub removed: Vec<String>,
     pub added: Vec<String>,
     /// Those of them that stand in a Rust file's `mod tests`.
@@ -352,27 +361,40 @@ pub fn parse_diff(diff: &str) -> Vec<FileDiff> {
             continue;
         }
         let Some(f) = out.last_mut() else { continue };
-        if let Some(p) = line.strip_prefix("rename from ") {
+        if let Some((_, heading)) = line.strip_prefix("@@").and_then(|l| l.split_once("@@")) {
+            f.hunks.extend([heading, "\n"]);
+            continue;
+        }
+        // From its first changed place on, all of it is the file's lines, whatever they look like.
+        let heads = f.hunks.is_empty();
+        if let Some(p) = line.strip_prefix("rename from ").filter(|_| heads) {
             f.was = Some(p.to_string());
-        } else if let Some(p) = line.strip_prefix("+++ ") {
+        } else if heads && line.starts_with("--- ") {
+        } else if let Some(p) = line.strip_prefix("+++ ").filter(|_| heads) {
             if let Some(p) = p.strip_prefix("b/") {
                 // (Git ends one with a space in it with a tab.)
                 f.path = p.trim_end_matches('\t').to_string();
             }
-        } else if let Some(ids) = line.strip_prefix("index ") {
-            f.old = ids.split("..").next().unwrap_or("").to_string();
-        } else if line.starts_with("deleted file mode") {
-            f.gone = true;
-        } else if line.starts_with("--- ") || line.starts_with("@@") {
-        } else if let Some(l) = line.strip_prefix('-') {
-            f.removed.push(l.to_string());
-            if was && f.path.ends_with(".rs") {
-                f.removed_tests.push(l.to_string());
-            }
-        } else if let Some(l) = line.strip_prefix('+') {
-            f.added.push(l.to_string());
-            if is && f.path.ends_with(".rs") {
-                f.added_tests.push(l.to_string());
+        } else if let Some(ids) = line.strip_prefix("index ").filter(|_| heads) {
+            let (old, new) = ids.split(' ').next().and_then(|i| i.split_once("..")).unwrap_or((ids, ""));
+            (f.old, f.new) = (old.to_string(), new.to_string());
+        } else if heads && ["old mode ", "new mode ", "new file mode ", "deleted file mode "].iter().any(|m| line.starts_with(m)) {
+            f.gone |= line.starts_with("deleted");
+            f.mode.extend([line, "\n"]);
+        } else if heads && (line.starts_with("Binary files ") || line == "GIT binary patch") {
+            f.binary = true;
+        } else if line.starts_with(['-', '+']) || (!heads && !line.is_empty()) {
+            f.hunks.extend([line, "\n"]);
+            if let Some(l) = line.strip_prefix('-') {
+                f.removed.push(l.to_string());
+                if was && f.path.ends_with(".rs") {
+                    f.removed_tests.push(l.to_string());
+                }
+            } else if let Some(l) = line.strip_prefix('+') {
+                f.added.push(l.to_string());
+                if is && f.path.ends_with(".rs") {
+                    f.added_tests.push(l.to_string());
+                }
             }
         }
     }
@@ -1040,6 +1062,22 @@ pub fn roots() -> Vec<PathBuf> {
     crate::config::Config::live().prs.impact_roots.iter().map(|r| PathBuf::from(crate::dispatch::expand(r.trim()))).filter(|p| p.is_dir()).collect()
 }
 
+/// Whether two diffs do just the same to a file, though its base may have moved on: the same lines
+/// at the same place (as the lines around them tell), its mode, and what isn't text by its content's
+/// id. Where that can't be told, they don't.
+pub fn same(a: &FileDiff, b: &FileDiff) -> bool {
+    let id = |x: &str, y: &str| !x.is_empty() && !y.is_empty() && (x.starts_with(y) || y.starts_with(x));
+    if a.unread || b.unread || (&a.path, &a.was, a.gone, &a.mode, a.binary) != (&b.path, &b.was, b.gone, &b.mode, b.binary) {
+        return false;
+    }
+    // The same file before: the same after, or not.
+    if id(&a.old, &b.old) || a.binary {
+        return id(&a.new, &b.new);
+    }
+    // (Only moved, or only its mode: neither ids nor lines.)
+    a.hunks == b.hunks && (!a.hunks.is_empty() || (a.new.is_empty() && b.new.is_empty()))
+}
+
 /// What a diff changes, in short: the same for two that change the same lines, wherever those stand.
 pub fn fingerprint(files: &[FileDiff]) -> String {
     let mut text = String::new();
@@ -1394,6 +1432,44 @@ diff --git a/src/api/messages.ts b/src/api/messages.ts
             ("new.ts", Some("old.ts"), "", false),
             ("gr\\303\\274n.ts", None, "1a2b3c4", false),
         ]);
+    }
+
+    /// The same change on a base that moved on, and none that only looks like it.
+    #[test]
+    fn the_same_change_is_the_same_place_mode_and_content() {
+        let one = |d: &str| parse_diff(d).remove(0);
+        let both = |a: &str, b: &str| (same(&one(a), &one(b)), same(&one(b), &one(a)));
+        let pay = |ids: &str, at: &str, body: &str| format!("diff --git a/src/pay.ts b/src/pay.ts\nindex {ids} 100644\n--- a/src/pay.ts\n+++ b/src/pay.ts\n@@ -{at} @@ class Till {{\n{body}");
+        let above = "   pay(user) {\n+    allowed(user);\n     charge(user);\n   }\n";
+        let below = "   pay(user) {\n     charge(user);\n+    allowed(user);\n   }\n";
+        let was = pay("1111111..2222222", "3,3 +3,4", above);
+        // Its base changed another place of the file: further down, and with other ids.
+        assert_eq!(both(&was, &pay("3333333..4444444", "9,3 +9,4", above)), (true, true));
+        // (GitHub may give more of an id.)
+        assert_eq!(both(&was, &pay("111111122..222222233", "3,3 +3,4", above)), (true, true));
+        // The same lines at another place; the same file before, and another one after.
+        assert_eq!(both(&was, &pay("3333333..4444444", "3,3 +3,4", below)), (false, false));
+        assert_eq!(both(&was, &pay("1111111..4444444", "30,3 +30,4", above)), (false, false));
+        // Another mode besides; an id with no lines to it.
+        let mode = |m: &str| format!("diff --git a/run.sh b/run.sh\n{m}index 1111111..2222222\n--- a/run.sh\n+++ b/run.sh\n@@ -1 +1,2 @@\n one\n+two\n");
+        assert_eq!(both(&mode(""), &mode("old mode 100644\nnew mode 100755\n")), (false, false));
+        let bare = |ids: &str| format!("diff --git a/big.json b/big.json\nindex {ids} 100644\n");
+        assert_eq!(both(&bare("1111111..2222222"), &bare("3333333..4444444")), (false, false));
+        // What isn't text: by what it becomes.
+        let key = |ids: &str| format!("diff --git a/app.p12 b/app.p12\nindex {ids} 100644\nBinary files a/app.p12 and b/app.p12 differ\n");
+        assert_eq!(both(&key("1111111..2222222"), &key("1111111..3333333")), (false, false));
+        assert_eq!(both(&key("1111111..2222222"), &key("4444444..2222222")), (true, true));
+        // Only moved, and only another mode.
+        let moved = |to: &str| format!("diff --git a/old.ts b/{to}\nsimilarity index 100%\nrename from old.ts\nrename to {to}\n");
+        assert_eq!((both(&moved("new.ts"), &moved("new.ts")), both(&moved("new.ts"), &moved("other.ts"))), ((true, true), (false, false)));
+    }
+
+    /// A file's lines are its lines, also those that look like a diff's headings.
+    #[test]
+    fn a_line_that_looks_like_a_heading_is_a_line() {
+        let d = "diff --git a/db/1.sql b/db/1.sql\nindex 1111111..2222222 100644\n--- a/db/1.sql\n+++ b/db/1.sql\n@@ -1,3 +1,3 @@\n select 1;\n--- the old way\n+++ b/docs/notes.md\n select 2;\n\\ No newline at end of file\n";
+        let f = parse_diff(d);
+        assert_eq!((f.len(), f[0].path.as_str(), &f[0].removed, &f[0].added), (1, "db/1.sql", &vec!["-- the old way".to_string()], &vec!["++ b/docs/notes.md".to_string()]));
     }
 
     /// The routes `diff` takes away from a repo with these files, and which another repo's app calls.

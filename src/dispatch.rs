@@ -224,6 +224,15 @@ pub fn run(json_text: &str, dry_run: bool, force: bool) -> Result<()> {
     let stages = with_handoffs(&mut plan)?;
     let order = check(&plan)?;
     let mut live = live_sessions();
+    // A row of `hc ls` doesn't say all a task is routed by: a session's name in its space's tab,
+    // and that only background work is left of its turn. (Two of one name: a new one took the first one's worktree.)
+    for l in &mut live {
+        let Some(t) = hc::get(&l.address) else { continue };
+        l.name = hc::name(&t).unwrap_or("").to_string();
+        l.status = hc::status_word(&t).unwrap_or_default();
+    }
+    // (One that is only starting takes no task yet, but its name is taken.)
+    let taken = names_of(&hc::list_on(None).unwrap_or_default(), &hc::Row::whole);
     // The accounts' MCP servers, when a task needs one (named, or in its words).
     let cached = crate::mcps::load();
     let needs_any = plan.tasks.iter().any(|t| !crate::mcps::needs_of(&t.needs_mcp, &t.instruction, &cached).is_empty());
@@ -237,7 +246,7 @@ pub fn run(json_text: &str, dry_run: bool, force: bool) -> Result<()> {
     let accounts = if needs_any { crate::accounts::list().unwrap_or_default() } else { vec![] };
     let out = |a: &str| !crate::failover::usable(a);
     let fit = fit_of(&map, &accounts, &out);
-    let routes = route_with(&plan, &order, &live, &fit)?;
+    let routes = route_with(&plan, &order, &live, &taken, &fit)?;
     if dry_run {
         let v: Vec<Value> =
             order.iter().map(|&i| json!({ "id": plan.tasks[i].id, "route": format!("{:?}", routes[&plan.tasks[i].id]) })).collect();
@@ -397,15 +406,16 @@ pub fn fill_home(plan: &mut Plan, space: &str) {
 
 #[cfg(test)]
 pub fn route(plan: &Plan, order: &[usize], live: &[Live]) -> Result<BTreeMap<String, Route>> {
-    route_with(plan, order, live, &|_, _| None)
+    route_with(plan, order, live, &BTreeSet::new(), &|_, _| None)
 }
 
 /// `route`, with a session in a task's project passed over when its
 /// account lacks an MCP server the task needs (`fit`): the task gets a new
 /// session, in a worktree of its own beside it.
-pub fn route_with(plan: &Plan, order: &[usize], live: &[Live], fit: Fit) -> Result<BTreeMap<String, Route>> {
+/// `taken`: the names terminals here have besides.
+pub fn route_with(plan: &Plan, order: &[usize], live: &[Live], taken: &BTreeSet<String>, fit: Fit) -> Result<BTreeMap<String, Route>> {
     let mut out = BTreeMap::new();
-    let mut names: BTreeSet<String> = live.iter().map(|l| l.name.clone()).collect();
+    let mut names: BTreeSet<String> = live.iter().map(|l| l.name.clone()).chain(taken.iter().cloned()).collect();
     for &i in order {
         let t = &plan.tasks[i];
         if let Some(s) = &t.session {
@@ -624,21 +634,20 @@ fn default_name(cwd: &str, title: &str, id: &str) -> String {
     name.trim_end_matches('-').to_string()
 }
 
+/// The names the live terminals among `rows` have, a session's of a space too (its label).
+pub fn names_of(rows: &[hc::Row], whole: &dyn Fn(&hc::Row) -> Option<Value>) -> BTreeSet<String> {
+    rows.iter().filter(|r| r.live).filter_map(whole).filter_map(|t| hc::name(&t).map(String::from)).collect()
+}
+
 /// The agent sessions running here, with their folders.
 pub fn live_sessions() -> Vec<Live> {
     hc::list_on(None)
         .unwrap_or_default()
         .iter()
-        .filter(|t| t["state"].as_str().is_none_or(|s| s == "live") && hc::status_word(t).is_some())
+        .filter(|t| t.live && t.status.is_some())
         // (A brain, the main one or a space's own, takes no task.)
-        .filter(|t| crate::brain::brain_of(t).is_none())
-        .map(|t| Live {
-            address: t["address"].as_str().unwrap_or("").to_string(),
-            name: hc::name(t).unwrap_or("").to_string(),
-            cwd: t["foreground"]["cwd"].as_str().or_else(|| t["cwd"].as_str()).unwrap_or("").to_string(),
-            status: hc::status_word(t).unwrap_or_default(),
-            account: crate::accounts::of_terminal(t),
-        })
+        .filter(|t| !t.name.as_deref().is_some_and(crate::brain::is_brain_name))
+        .map(|t| Live { address: t.address.clone(), name: t.name.clone().unwrap_or_default(), cwd: t.cwd.clone(), status: t.status.clone().unwrap_or_default(), account: None })
         .collect()
 }
 
@@ -761,6 +770,12 @@ mod tests {
         assert_eq!(r["a"], Route::Queue { session: "t5".into() });
         assert!(matches!(&r["b"], Route::Start { name, worktree: false, .. } if name == "webapp-task"));
         assert!(matches!(&r["c"], Route::Start { name, worktree: true, .. } if name == "api-rewrite-auth"));
+        // One that is only starting has that name already (its tab's label): it takes no task, and shares neither name nor worktree.
+        let rows = [("t6", "live"), ("t7", "exited")].map(|(a, state)| crate::hc::row(json!({ "address": a, "agent": "claude-code", "cwd": api.clone(), "state": state, "where": "Shop / api" })));
+        let taken = names_of(&rows, &|r| Some(json!({ "address": r.address, "labels": { "tower.name": if r.live { "api-rewrite-auth" } else { "api-old" } } })));
+        assert_eq!(taken, ["api-rewrite-auth".to_string()].into());
+        let r = route_with(&plan, &order, &live, &taken, &|_, _| None).unwrap();
+        assert!(matches!(&r["c"], Route::Start { name, .. } if name == "api-rewrite-auth-2"));
         let missing = Plan { request: String::new(), agenda: None, tasks: vec![task("a", "/no/such/folder", &[])] };
         assert!(route(&missing, &[0], &live).is_err());
         let _ = std::fs::remove_dir_all(&base);
@@ -834,7 +849,7 @@ mod tests {
             tasks: vec![Task { instruction: instruction.into(), needs_mcp: needs.iter().map(|n| n.to_string()).collect(), ..task("a", &api, &[]) }],
         };
         // It names Sentry: api-main runs on default, which has it only needing sign-in: a new session (orca's), in a worktree.
-        let r = route_with(&plan_of(&["sentry"], "look at the crash"), &[0], &on("default"), &fit).unwrap();
+        let r = route_with(&plan_of(&["sentry"], "look at the crash"), &[0], &on("default"), &BTreeSet::new(), &fit).unwrap();
         match &r["a"] {
             Route::Start { worktree: true, why: Some(why), .. } => {
                 assert_eq!(why, "api-main (t5) runs on default: a new session on orca, the only account with Sentry connected (Sentry: connected on orca; needs sign-in on default)")
@@ -843,18 +858,18 @@ mod tests {
         }
         // A session with no name of its own is called by its address.
         let unnamed = vec![Live { name: String::new(), ..on("default")[0].clone() }];
-        assert!(matches!(&route_with(&plan_of(&["sentry"], "x"), &[0], &unnamed, &fit).unwrap()["a"], Route::Start { why: Some(w), .. } if w.starts_with("t5 runs on default: a new session on orca")));
+        assert!(matches!(&route_with(&plan_of(&["sentry"], "x"), &[0], &unnamed, &BTreeSet::new(), &fit).unwrap()["a"], Route::Start { why: Some(w), .. } if w.starts_with("t5 runs on default: a new session on orca")));
         // An account named for the task: queued all the same (`tower start` would keep that account anyway).
         let mut named = plan_of(&["sentry"], "x");
         named.tasks[0].account = Some("default".into());
-        assert_eq!(route_with(&named, &[0], &on("default"), &fit).unwrap()["a"], Route::Queue { session: "t5".into() });
+        assert_eq!(route_with(&named, &[0], &on("default"), &BTreeSet::new(), &fit).unwrap()["a"], Route::Queue { session: "t5".into() });
         // On orca already: queued for it, as before.
-        assert_eq!(route_with(&plan_of(&["sentry"], "x"), &[0], &on("orca"), &fit).unwrap()["a"], Route::Queue { session: "t5".into() });
+        assert_eq!(route_with(&plan_of(&["sentry"], "x"), &[0], &on("orca"), &BTreeSet::new(), &fit).unwrap()["a"], Route::Queue { session: "t5".into() });
         // Nobody has YouTrack: no other account would do better, so it is queued (and said).
-        assert_eq!(route_with(&plan_of(&["youtrack"], "x"), &[0], &on("default"), &fit).unwrap()["a"], Route::Queue { session: "t5".into() });
+        assert_eq!(route_with(&plan_of(&["youtrack"], "x"), &[0], &on("default"), &BTreeSet::new(), &fit).unwrap()["a"], Route::Queue { session: "t5".into() });
         // Only its words name Sentry: queued all the same; what its session's account lacks is said.
         let words = plan_of(&[], "look at the Sentry crash");
-        assert_eq!(route_with(&words, &[0], &on("default"), &fit).unwrap()["a"], Route::Queue { session: "t5".into() });
+        assert_eq!(route_with(&words, &[0], &on("default"), &BTreeSet::new(), &fit).unwrap()["a"], Route::Queue { session: "t5".into() });
         assert_eq!(
             mcp_note(&words.tasks[0], Some("default"), &api, &map, &list).as_deref(),
             Some("default has no Sentry connected (Sentry: connected on orca; needs sign-in on default)")

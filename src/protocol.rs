@@ -211,6 +211,9 @@ pub enum Request {
     /// base in, resolve, re-run its checks and push (`fixes::resolve`).
     ResolvePr {
         pr: String,
+        /// What its card said the button sends (`fixes::sends`): another text by now, and nothing is asked.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sends: Option<String>,
         /// Who asked: `mac`, `phone:<device>`, `cli`.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         by: String,
@@ -327,13 +330,16 @@ pub enum Request {
     Sessions,
     /// `tower progress <session> [question]`: how its turn goes, asked of
     /// it aside (`/btw`) while it works, else read from its transcript
-    /// (`daemon::progress`). `by`: user, brain or phone.
+    /// (`daemon::progress`). `by`: user, brain or phone. `from`: the session
+    /// it is asked in, where an answer that comes late goes.
     Progress {
         session: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         question: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         by: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        from: String,
     },
     /// The phone API: `on`, `off`, `pair`, `revoked` (arg: device id), `status`.
     Phone {
@@ -385,6 +391,9 @@ pub enum Request {
         /// What the question asks, in a few general words (`crate::standing`).
         #[serde(default)]
         asks: String,
+        /// The terminal it ran in (`HC_TERMINAL_ID`): which tower says it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
     /// The behaviors changed (`change`: `behaviors::Change::view`; `by`:
     /// user or brain; `from`: the terminal the command ran in, so the
@@ -403,6 +412,9 @@ pub enum Request {
         from: Option<String>,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         said: String,
+        /// The question sets its card showed (empty: whatever it has now).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        shown: Vec<String>,
     },
     /// An answer that is still on its way (to a question set, or a decision
     /// `d…`) taken back: it never goes in, and its card is open again.
@@ -434,7 +446,9 @@ pub enum Request {
         from: Option<String>,
     },
     /// A decision put on hold (`reason`: the user's words, may be empty),
-    /// or let go from hold (`unhold`; `reason`: what brought it back). `by`:
+    /// or let go from hold (`unhold`; `reason`: what brought it back). `id`
+    /// may be a PR's key too (`tower pr hold`): that PR isn't merged yet, card
+    /// or not; let go, it goes its way again (`reason`: the user's words). `by`:
     /// who (`mac`, `phone:<device>`); none: the caller's terminal (`from`)
     /// says (a brain's name), else `cli`.
     Hold {
@@ -468,7 +482,8 @@ pub enum Request {
     },
     /// "Merge all N" on a merge card (see `crate::merges`): `start` merges
     /// `prs` (keys, in order) of the merge decision `card` one after the
-    /// other, by itself, as `by` (`mac`, `phone:<device>`) confirmed them;
+    /// other, by itself, as `by` (`mac`, `phone:<device>`) confirmed them:
+    /// `shown` is what the card showed of each of its PRs at the press;
     /// `stop` (`id`, or the card's running one) merges nothing more; `list`.
     MergeChain {
         action: String,
@@ -478,6 +493,8 @@ pub enum Request {
         card: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         prs: Vec<String>,
+        #[serde(default, skip_serializing_if = "crate::merges::Shown::is_empty")]
+        shown: crate::merges::Shown,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         by: String,
     },
@@ -542,6 +559,11 @@ pub struct Response {
 }
 
 impl Response {
+    /// What it says to the user of what it did, if anything (a merge's PRs that it left out).
+    pub fn says(&self) -> String {
+        self.state.as_ref().and_then(|s| s["says"].as_str()).unwrap_or_default().to_string()
+    }
+
     pub fn err(e: impl ToString) -> Self {
         Self { ok: false, error: Some(e.to_string()), state: None }
     }
@@ -555,11 +577,15 @@ pub fn send(req: &Request) -> Result<Response> {
 thread_local! {
     /// What a test's window sends to the tower, when it listens (`Some`): it says yes to all of it.
     pub static SENT: std::cell::RefCell<Option<Vec<serde_json::Value>>> = const { std::cell::RefCell::new(None) };
+    /// ... and this with the next yes.
+    pub static WITH: std::cell::RefCell<Option<serde_json::Value>> = const { std::cell::RefCell::new(None) };
+    /// ... or it takes it, and says nothing to it in time.
+    pub static SILENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// How long an answer may take: typing a dialog's answers, a queue that
 /// reaches another machine, and a dispatch take longer than the rest.
-fn wait_for(req: &Request) -> Duration {
+pub(crate) fn wait_for(req: &Request) -> Duration {
     match req {
         Request::Answer { .. } => Duration::from_secs(180),
         // Typed in, answered aside, read off its screen.
@@ -575,6 +601,8 @@ fn wait_for(req: &Request) -> Duration {
         Request::Model { .. } | Request::Brains { .. } | Request::Plan { .. } => Duration::from_secs(45),
         // A PR the tower doesn't know yet is looked up on GitHub first.
         Request::Validate { .. } | Request::Impact { .. } | Request::CantFix { .. } => Duration::from_secs(30),
+        // GitHub is asked about each of its PRs first.
+        Request::MergeChain { .. } => Duration::from_secs(75),
         // A session may be started for it (`tower start` takes a while).
         Request::ResolvePr { .. } => Duration::from_secs(200),
         // GitHub asked, its files read and who depends on it searched.
@@ -588,7 +616,10 @@ pub fn send_within(req: &Request, wait: Duration) -> Result<Response> {
     #[cfg(test)]
     if let Some(sent) = SENT.with_borrow_mut(|s| s.as_mut().map(|s| s.push(serde_json::to_value(req).unwrap_or_default()))) {
         let () = sent;
-        return Ok(Response { ok: true, error: None, state: None });
+        if SILENT.get() {
+            return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into());
+        }
+        return Ok(Response { ok: true, error: None, state: WITH.take() });
     }
     let path = config::socket_path();
     let mut stream = UnixStream::connect(&path)
@@ -602,10 +633,19 @@ pub fn send_within(req: &Request, wait: Duration) -> Result<Response> {
     let mut answer = String::new();
     reader.read_line(&mut answer)?;
     if answer.trim().is_empty() {
-        bail!("the daemon closed the connection without answering");
+        bail!(CLOSED);
     }
     Ok(serde_json::from_str(&answer)?)
 }
+
+/// `send` reached the tower, and it said nothing in time or ended before it
+/// did: whether it does what it was asked isn't known.
+pub fn unanswered(e: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset, TimedOut, WouldBlock};
+    e.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.kind(), TimedOut | WouldBlock | ConnectionReset | BrokenPipe)) || e.to_string() == CLOSED
+}
+
+const CLOSED: &str = "the daemon closed the connection without answering";
 
 pub fn is_running() -> bool {
     UnixStream::connect(config::socket_path()).is_ok()

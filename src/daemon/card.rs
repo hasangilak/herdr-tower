@@ -280,7 +280,8 @@ impl SetState {
 /// Writes the wire strings (`status`, `decision`, `error`) from `set.state`.
 pub fn sync(set: &mut QuestionSet) {
     set.status = set.state.phase.wire().to_string();
-    set.decision = set.state.decision.wire().map(String::from);
+    // (One that is still to come reads as undecided: no panel and no phone shows it.)
+    set.decision = set.state.decision.wire().filter(|_| set.coming.is_none()).map(String::from);
     set.error = match &set.state.phase {
         Phase::Failed { error } => Some(error.clone()),
         _ => None,

@@ -244,6 +244,11 @@ pub struct PrsCfg {
     /// merge. Anything that needs review, and every merge into main or
     /// prod, is the user's either way.
     pub auto_merge_low_risk: bool,
+    /// The tower asks a PR's session by itself to repair a check that really
+    /// ran and failed: once for each commit, twice at most, then the PR is
+    /// the user's (`crate::failed`). Off until the file says `true`: the
+    /// card says what failed, and the user has it repaired by a press.
+    pub repair_failed_checks: bool,
     /// Where a PR's dependents are looked for (`crate::impact`): every git
     /// checkout under these folders (`~` allowed).
     pub impact_roots: Vec<String>,
@@ -251,8 +256,20 @@ pub struct PrsCfg {
 
 impl Default for PrsCfg {
     fn default() -> Self {
-        Self { auto_merge_low_risk: false, impact_roots: vec!["~/Work".into()] }
+        Self { auto_merge_low_risk: false, repair_failed_checks: false, impact_roots: vec!["~/Work".into()] }
     }
+}
+
+/// `[prs] repair_failed_checks` as config.toml's `text` has it now, for what
+/// the tower starts by itself: on only while the file says so. One that isn't
+/// there or can't be read is off, so that a failed check gets its card.
+pub fn repairs_checks(text: Result<String>) -> bool {
+    text.and_then(|t| Config::from_text(&t)).is_ok_and(|c| c.prs.repair_failed_checks)
+}
+
+/// `repairs_checks` of the file as it is now.
+pub fn repairs_checks_now() -> bool {
+    repairs_checks(std::fs::read_to_string(config_file()).map_err(Into::into))
 }
 
 /// `[youtrack]` in config.toml: a YouTrack ticket for each PR a session
@@ -448,11 +465,15 @@ pub struct Agenda {
     /// itself (at `tower tell decisions|results`). Off: nothing is sent
     /// again unasked; the brain hears of the failure and puts it to the user.
     pub retry_failed: bool,
+    /// Whether a task the tower handed out is finished is read in its
+    /// session's last message by a model (`crate::reading`), in the
+    /// background. Off: by the words the two share, as before.
+    pub read_claims: bool,
 }
 
 impl Default for Agenda {
     fn default() -> Self {
-        Self { retry_failed: true }
+        Self { retry_failed: true, read_claims: true }
     }
 }
 
@@ -645,6 +666,10 @@ pub struct Sessions {
     /// TaskCreate/TaskUpdate only with it), so their progress shows as step N
     /// of M (`crate::progress`). `tower todo-tools on|off`, the panel's Settings.
     pub todo_tools: bool,
+    /// Restart a Claude Code session on an installed update once it is idle,
+    /// and turn ultracode on again if it was on (`crate::restart`). `tower
+    /// auto-restart on|off`, the panel's Settings.
+    pub restart_on_update: bool,
     /// The model the Claude sessions the tower opens ask for advice
     /// (`claude --advisor <model>`, as `/advisor <model>` sets it): fable
     /// unless set; "" or "off": none. `tower advisor <model>|off`.
@@ -672,7 +697,7 @@ impl Sessions {
 
 impl Default for Sessions {
     fn default() -> Self {
-        Self { introduce: true, todo_tools: true, advisor: DEFAULT_ADVISOR.into(), model: DEFAULT_SESSION_MODEL.into(), effort: DEFAULT_SESSION_EFFORT.into() }
+        Self { introduce: true, todo_tools: true, restart_on_update: true, advisor: DEFAULT_ADVISOR.into(), model: DEFAULT_SESSION_MODEL.into(), effort: DEFAULT_SESSION_EFFORT.into() }
     }
 }
 
@@ -799,6 +824,12 @@ pub fn todo_tools() -> bool {
         return true;
     }
     Config::load().map(|c| c.sessions.todo_tools).unwrap_or(true)
+}
+
+/// `[sessions] restart_on_update` now, for the Settings (the daemon reads it
+/// with its other looks; on when config.toml can't be read, and in tests).
+pub fn restart_on_update() -> bool {
+    cfg!(test) || Config::load().map(|c| c.sessions.restart_on_update).unwrap_or(true)
 }
 
 /// The phone API, for the Android app (docs/mobile-api.md).
@@ -968,6 +999,30 @@ pub fn with_table_key(text: &str, table: &str, key: &str, value: &str) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tower has failed checks repaired by itself only while the file says exactly `[prs] repair_failed_checks = true`.
+    #[test]
+    fn restarting_on_an_update_is_on_until_it_is_turned_off() {
+        assert!(Config::default().sessions.restart_on_update);
+        let old = "[sessions]\ntodo_tools = false # as it was\n";
+        assert!(Config::from_text(old).unwrap().sessions.restart_on_update, "a config.toml from before it");
+        let off = with_table_key(old, "sessions", "restart_on_update", "false");
+        let c = Config::from_text(&off).unwrap().sessions;
+        assert_eq!((c.restart_on_update, c.todo_tools, off.contains("# as it was")), (false, false, true));
+    }
+
+    #[test]
+    fn r24_failed_checks_are_repaired_by_itself_only_if_the_file_says_so() {
+        for t in ["", "[prs]\n", "[prs]\nauto_merge_low_risk = true\n", "[prs]\nrepair_failed_checks = false\n", "[prs]\nrepair_failed_check = true\n", "repair_failed_checks = true\n"] {
+            assert!(!repairs_checks(Ok(t.into())), "{t:?}");
+        }
+        for t in ["[prs]\nrepair_failed_checks = \"true\"\n", "[prs]\nrepair_failed_checks = 1\n", "[prs]\nrepair_failed_checks = tr"] {
+            assert!(!repairs_checks(Ok(t.into())), "{t:?}");
+        }
+        assert!(!repairs_checks(Err(anyhow::anyhow!("no"))));
+        assert!(repairs_checks(Ok("[prs]\nrepair_failed_checks = true\n".into())));
+        assert!(!Config::default().prs.repair_failed_checks);
+    }
 
     #[test]
     fn a_file_that_stops_reading_keeps_what_the_user_turned_off() {

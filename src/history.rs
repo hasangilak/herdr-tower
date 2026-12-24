@@ -36,7 +36,9 @@ pub struct Entry {
     /// names that message), `unanswered` (no answer will come to the
     /// request `reply_to` names: `status` says why, `empty`, `failed` or
     /// `taken-back`), and others (`queue`, `screenshot`, `pr`,
-    /// `behavior`, `introduce`, `answered`).
+    /// `behavior`, `introduce`, `answered`, `restart`: a session restarted on
+    /// a Claude Code update, or not: `status` is `restarted`, `refused` or
+    /// `failed`; always `record`).
     pub kind: String,
     /// The session's address (`t3`, `vps/t2`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -238,20 +240,26 @@ pub fn record_said(kind: &str, text: &str, space: Option<String>, reply_to: Opti
 /// The history's last `max_bytes` (whole lines): enough to find what a
 /// turn that ends now was given, without reading it all.
 pub fn load_tail(max_bytes: u64) -> Vec<Entry> {
+    tail_of(&path(), max_bytes)
+}
+
+/// `load_tail`, of the history in `path`.
+fn tail_of(path: &std::path::Path, max_bytes: u64) -> Vec<Entry> {
     use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut f) = std::fs::File::open(path()) else { return vec![] };
+    let Ok(mut f) = std::fs::File::open(path) else { return vec![] };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     let start = len.saturating_sub(max_bytes);
     if f.seek(SeekFrom::Start(start)).is_err() {
         return vec![];
     }
-    let mut buf = String::new();
-    if f.read_to_string(&mut buf).is_err() {
+    // (Bytes: the cut can fall inside a letter that has several.)
+    let mut buf = vec![];
+    if f.read_to_end(&mut buf).is_err() {
         return vec![];
     }
     // A line cut at the start is left out.
-    let body = if start > 0 { buf.split_once('\n').map(|(_, rest)| rest).unwrap_or("") } else { &buf };
-    body.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+    let from = if start > 0 { buf.iter().position(|b| *b == b'\n').map_or(buf.len(), |i| i + 1) } else { 0 };
+    String::from_utf8_lossy(&buf[from..]).lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
 }
 
 /// Words compared loosely: case, punctuation and spacing aside.
@@ -714,6 +722,28 @@ mod tests {
 
     fn queue(at: u64, status: &str, session: &str, text: &str) -> super::Entry {
         super::Entry { at, kind: "queue".into(), status: Some(status.into()), session: Some(session.into()), text: text.into(), ..Default::default() }
+    }
+
+    /// Wherever the cut falls, inside a letter of several bytes too, the whole lines after it are there.
+    #[test]
+    fn the_end_of_the_history_is_read_wherever_it_is_cut() {
+        let dir = std::env::temp_dir().join(format!("tower-history-tail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.jsonl");
+        let lines: Vec<String> = ["Für die Tür: grün", "The boats → the shed ⛵", "Öl fürs Tor"].iter().map(|t| serde_json::to_string(&Entry { kind: "said".into(), text: (*t).into(), ..Default::default() }).unwrap() + "\n").collect();
+        let all = lines.concat();
+        std::fs::write(&path, &all).unwrap();
+        let mut inside = 0;
+        for max in 0..=all.len() + 1 {
+            let cut = all.len().saturating_sub(max);
+            inside += usize::from(!all.is_char_boundary(cut));
+            // (One that begins right at the cut can't be told from the rest of one.)
+            let whole = lines.iter().enumerate().filter(|(i, _)| cut == 0 || lines[..*i].concat().len() > cut).count();
+            let read: Vec<String> = tail_of(&path, max as u64).iter().map(|e| serde_json::to_string(e).unwrap() + "\n").collect();
+            assert_eq!(read, lines[lines.len() - whole..], "the last {max} of {} bytes", all.len());
+        }
+        assert_eq!(inside, 9, "the cuts inside a letter: ü four times, Ö, and two each in the arrow and the boat");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A brain's answer is to the request its turn began with: the one whose

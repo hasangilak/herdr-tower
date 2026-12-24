@@ -82,6 +82,8 @@ mod gallery;
 mod held;
 #[cfg(test)]
 mod held_tests;
+#[cfg(test)]
+mod press_tests;
 mod hold;
 mod home;
 #[cfg(test)]
@@ -102,6 +104,10 @@ mod settings;
 mod space;
 mod stay;
 mod still;
+#[cfg(test)]
+mod meant_tests;
+#[cfg(test)]
+mod swap_tests;
 mod talk;
 pub(crate) use talk::words_at;
 mod typed;
@@ -130,6 +136,8 @@ pub struct Acts {
     sent: HashSet<String>,
     /// Decisions (and question sets) the user took off the queue.
     dismissed: HashSet<String>,
+    /// What those question sets asked, as far as it was read (`dismissals`).
+    away: HashMap<String, crate::questions::QuestionSet>,
     /// PRs merged from here, until `prs.json` says so too.
     merged: HashSet<String>,
     /// Merge cards whose "merge all" is under way: after each merge the next PR asks.
@@ -195,6 +203,46 @@ impl Acts {
     pub fn prs_changed(&mut self, was: &std::collections::BTreeMap<String, crate::prs::Pr>, now: &std::collections::BTreeMap<String, crate::prs::Pr>) {
         self.steps.retain(|k, step| prchip::keep_step(step, was.get(k), now.get(k)));
     }
+
+    /// `state.json` was read again: a card taken off here stays away until the tower has it off its queue too, and is
+    /// forgotten then. The same can be asked again, word for word: that is another card, with the same question set.
+    pub fn dismissals(&mut self, state: &serde_json::Value) {
+        if self.dismissed.is_empty() {
+            return;
+        }
+        let cards: Vec<super::model::Decision> = super::model::from_state(state).unwrap_or_default().into_iter().filter(|d| d.live()).collect();
+        let sets = super::model::escalated(state);
+        let asks = |d: &super::model::Decision| -> Vec<String> { d.question_id.iter().chain(d.sessions.iter().filter_map(|s| s.question_id.as_ref())).cloned().collect() };
+        // A dialog that is only read again has another id: it stays away like the one it was, and its card with it.
+        // One that asks something else (the titles of its tabs are the same) is new to the user, also on the same card.
+        let (mut read_again, mut another) = (vec![], vec![]);
+        for s in &sets {
+            let Some(old) = s.replaces.as_ref().filter(|old| self.dismissed.contains(*old)) else { continue };
+            let was = self.away.get(old);
+            if was.is_some_and(|was| !crate::questions::same_dialog(was, s)) {
+                another.push(s.id.clone());
+                continue;
+            }
+            // (What this read missed is known from the one before.)
+            let mut now = s.clone();
+            for (t, w) in now.tabs.iter_mut().zip(was.iter().flat_map(|w| &w.tabs)).filter(|(t, _)| t.question.trim().is_empty()) {
+                *t = w.clone();
+            }
+            self.away.insert(s.id.clone(), now);
+            read_again.push(s.id.clone());
+        }
+        let with = |ids: &[String]| -> Vec<String> { cards.iter().filter(|d| asks(d).iter().any(|q| ids.contains(q))).map(|d| d.id.clone()).collect() };
+        for id in with(&another) {
+            self.dismissed.remove(&id);
+        }
+        self.dismissed.extend(with(&read_again));
+        self.dismissed.extend(read_again);
+        let anew: HashSet<String> = cards.iter().filter(|d| !self.dismissed.contains(&d.id)).flat_map(asks).collect();
+        let held = super::model::held(state);
+        let open: HashSet<&String> = cards.iter().chain(&held).map(|d| &d.id).chain(sets.iter().map(|s| &s.id)).collect();
+        self.dismissed.retain(|id| open.contains(id) && !anew.contains(id));
+        self.away.retain(|id, _| self.dismissed.contains(id));
+    }
 }
 
 pub struct Panel {
@@ -206,6 +254,8 @@ pub struct Panel {
     full: Option<window::FullUi>,
     /// The open card as last drawn: the one the number keys answer.
     shown_open: Option<String>,
+    /// The drawing that had it: in one without it nothing takes a number key (`Panel::on_screen`).
+    shown_in: u64,
     /// The queue as last drawn, for the arrows.
     shown_queue: Vec<String>,
     /// The record's field and what it found.
@@ -222,6 +272,8 @@ pub struct Panel {
     day: day::DayUi,
     /// The open card as it came up: what comes later waits (`held`).
     held: Option<held::Held>,
+    /// When it left and no other took its place.
+    emptied: Option<Instant>,
     /// What stands in the place of the card before, for a moment (`over`), and for how long.
     over: Option<over::Over>,
     says: std::time::Duration,
@@ -467,11 +519,13 @@ impl Panel {
             peek,
             full: None,
             shown_open: None,
+            shown_in: 0,
             shown_queue: vec![],
             find: Default::default(),
             shown_face: None,
             taking_back: Default::default(),
             held: None,
+            emptied: None,
             over: None,
             says: over::says(),
             kept: Default::default(),
@@ -987,7 +1041,7 @@ impl Panel {
         }
         let counts = |this: &mut Self, cx: &mut Context<Self>| match this.key_counts(n, cx) {
             Some(counts) => counts,
-            None => !(this.fresh() && this.shown_open.is_some()),
+            None => !(this.fresh() && this.on_screen().is_some()),
         };
         if self.keyed.is_some_and(|at| ev.is_held || at.elapsed() < Duration::from_millis(home::KEY_GAP_MS)) || !ev.is_held && !counts(self, cx) {
             // Held, pressed twice, or meant for what was there a moment ago (`still`, which says so): no answer.

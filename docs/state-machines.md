@@ -178,7 +178,7 @@ don't change in step 1.
 |---|---|---|---|
 | (none) | Reading | the radar sees the session blocked with a new status line | `seen` → spawned thread |
 | Reading | Deciding | the set is whole (`exact`), or ~8 s passed | the re-read loop in `seen` (today's fix), then `refresh` → `upsert` |
-| Deciding | Escalated | the brain says `escalate`, the 90/10 rule or policy says so, or no word in 40 s | `recommend` + `questions::decide`, the timer in `upsert` |
+| Deciding | Escalated | the brain says `escalate`, the 90/10 rule or policy says so, or no word in time (a dialog 40 s; what is asked of the tower that gave the work, ten minutes) | `recommend` + `questions::decide`, the timer in `upsert` |
 | Deciding | Auto | the brain says `auto` and the rules allow it | `recommend` |
 | Auto | Answering{Tower} | auto-answer starts | `auto_answer` → `answer_as(auto)` |
 | Auto / Answering{Tower} | Escalated | the screen now needs the user (`Held`), or typing failed | `escalate` |
@@ -191,6 +191,7 @@ don't change in step 1.
 | Queued | Closed{SessionGone/TimedOut} | gone, too old (`REPLY_TTL_MS`), or the session moved on | `due_reply` → `Reply::stale` |
 | any open | Dismissed | the user dismisses | `dismiss` |
 | Queued, or closed as answered while its reply waits | Open | its answer is taken back | `take_back` |
+| Answered, or closed as answered | Open, the user's | their answer isn't in the session's transcript, and nobody else answered it there | `landed.rs`: `look_for` → `not_there` |
 | any but Answering | Closed{Replaced{by}} | the same dialog read again under a new id (same session, kind, tab titles) | `upsert` with `questions::redrawn` (today's fix). Today it replaces even an Answering set: the new rule waits for the typing to end |
 | any | Closed{Unblocked / AnsweredElsewhere} | the radar sees the session not blocked; or an answer finds no dialog | `seen` → `close_where`; `answer_as` "already answered" (today's fix) |
 | any | Closed{SessionGone} | the session ended | `Radar::gone` → `seen(.., "")` |
@@ -242,12 +243,12 @@ pub enum ItemState {
     WaitingFor(Vec<u64>),
     /// Waits for its session to be ready (idle/done, gap and take rules).
     Waiting,
-    /// Claimed on disk before typing; `turn_before` decides after a crash.
+    /// Claimed on disk before typing; the transcript, else `turn_before`, decides after a crash.
     Claimed { since_ms: u64, turn_before: Option<u64> },
     /// Won't go on its own; the brain was told once.
     Parked(ParkWhy),
 }
-pub enum ParkWhy { Gone, Replaced, AfterCancelled, StartFailed }
+pub enum ParkWhy { Gone, Replaced, AfterCancelled, StartFailed, NotTaken }
 
 pub enum DeliveryState { Sent, Taken, Finished }   // Delivered{taken, finished}
 // Removed from `items`: Delivered (moved to `delivered`) or Cancelled (id in `cancelled`).
@@ -262,20 +263,24 @@ pub enum DeliveryState { Sent, Taken, Finished }   // Delivered{taken, finished}
 | ToStart | ToStart | too little room on the disk, without `--force` (`tower queue force`): it waits, its space's tower is told once | `start_round` |
 | ToStart | Delivered / Parked(StartFailed) | started, or `tower start` failed | `start_round` |
 | Waiting | Claimed | the session is ready and may take it (`may_send`) | `deliver` |
-| Claimed | Delivered(Sent) | `hc send` succeeded | `went_in` |
+| Claimed | Delivered(Sent) | typed, and it is in the session's transcript (`arrived`); where no transcript can say: `hc send` succeeded and saw a turn start | `went_in` |
 | Claimed | Waiting (tries+1) | `hc send` failed | `deliver` |
-| Claimed | Delivered / Waiting | at start: did the turn count move? | `recover` |
+| Claimed | Waiting (`lost`+1) | typed, and it didn't reach the session | `lost` |
+| Claimed | Delivered / Waiting | at start: is it in the transcript? (none to ask: did the turn count move?) | `recover` |
+| Waiting (tried before) | Delivered(Sent) | before it is typed again: it is in the transcript after all | `deliver` |
+| Waiting | Parked(NotTaken) | lost three times (a message goes back to its sender, a note is let go) | `lost` |
 | Waiting / WaitingFor | Parked(Gone) | the session is exited or gone | `session_round` → `park` |
 | Waiting / WaitingFor | Parked(Replaced) | same address, other `created_ms` | `session_round` |
-| Parked | Waiting | `tower queue retarget <id> <session>` | `retarget_with` |
-| Waiting / Parked | Cancelled | `tower queue cancel` (refused while Claimed) | `cancel` |
+| Parked | Waiting | `tower queue retarget <id> <session>` | `retarget_by` |
+| Parked(Gone) | Waiting / WaitingFor | its session was reopened in another terminal (tried before: its transcript is asked first) | `follow` |
+| Waiting / Parked | Cancelled | `tower queue cancel` (refused while Claimed; the user's answer to a card, while it goes in by itself, is only theirs to take back) | `cancel_by` |
 | Sent → Taken → Finished | | turn count moved; then the session was ready again; or the session ended | `follow`, `session_round` |
 
 **Stale and external cases are handled:**
 - Unreachable machines keep waiting; the brain hears after 10 min.
 - A session in `error` keeps its instructions, and the brain hears it once (`stuck`); a Claude Code or Codex session in `error` sits at its prompt and takes them at once (`Session::ready`).
 - A message from another session to a Claude Code session working longer than `[queue] busy_deliver_minutes` is typed in while it works (claimed with the turn count that turn ends on, so a restart never types it twice), one at a time (`Book::busy_pick`).
-- A retry within 10 min is the same item.
+- A retry within 10 min is the same item. The user's answer to a card is one only on that card, and only while the card hasn't asked again since.
 - A session gone or replaced parks its items.
 
 **Gaps:**
@@ -378,6 +383,7 @@ broke today. Steps 3–5 are independent of each other.
 | Job | `history.rs`: `JobState`, `JobState::next(&JobEv)`, `follow`/`job_follow` | `history.jsonl` as before (job words) |
 | Session status | `hc.rs`: `SessionStatus`, `status`, `status_live`, `block_kind` | its word everywhere (`watches.json`, `sessions.json`, `questions.json`, the state's agents) |
 | Decision | `decisions.rs`: `Book` (`sync_questions`, `sync_merges`, `raise`, `failed`, `session_gone`, `space_over`, `answered`, `dismiss`), `State` | `decisions.json` (new): the open ones, the last 50 closed, `settled_prs` |
+| Restart on an update (a conversation) | `restart.rs`: `Entry`, `Stage` (later, restarting, back, mending, done, refused, failed); `daemon/restart.rs` takes each step | `restarts.json` (new), by the conversation's id, written before each step |
 | Mission (a space) | `missions.rs`: `State` (open, quiet, ready, closed), `step` (one look at every space: its sessions, requests and decisions in, `Effect`s out), `close` | `spaces.json`: `missions`, by space name |
 
 Where it differs from the design above:
@@ -406,10 +412,22 @@ Where it differs from the design above:
   session's own terminal".
 - **Restart**: a restored set the brain never decided gets its 40 s wait
   again; one decided `auto` but not typed goes to the user (the tower doesn't
-  type after a restart without a fresh look); one being typed comes back
-  `failed`, to try again. Any dropped waiting reply (too old, moved on,
-  gone, other terminal) is told, not only logged: the user's answer to the
-  user, one the tower gave itself to the brain (`Asks::not_in`).
+  type after a restart without a fresh look); a dialog being answered comes
+  back `failed`: the user's own answer is on its card, to try again, and one the
+  tower was answering goes to the user after five seconds. An answer in words is
+  noted before it is typed (`asks/landed.rs`), and the session's transcript says
+  whether its question is over or open again. Any dropped waiting
+  reply (too old, moved on, gone, other terminal, not typed) is told, not only
+  logged: the user's answer to the user, one the tower gave itself to the
+  brain (`Asks::not_in`); and when its session still waits, the question is
+  the user's card again. Only one of the tower's own that steps back because
+  another answer to the same question goes in is just logged.
+- **No word from Herdr** (`hc::Lookup::Unreachable`, `Shown::Unknown`: too
+  slow, not running) is neither "gone" nor "answered": no set closes for it.
+  The tower's own answer then goes to the user as a card; the user's own says
+  that it didn't go in, and its card stays. A dialog that couldn't be looked at
+  is looked at on the radar's next round (`Asks::look_due`), and one that can't
+  be read as the tower answers it goes to the user.
 - **SessionStatus::Blocked has no kind inside**: the kind is read with
   `hc::block_kind`, so a status compares equal exactly when the old strings
   did. Unknown words are kept (`Other(String)`) rather than mapped away, in
@@ -456,7 +474,8 @@ pub enum AgendaState { Open, Done, Closed, Abandoned }
 | queued, running, blocked, stalled | the session works (Herdr, hooks) | running |
 | any open | the session is blocked (dialog), or its turn ends asking the user | blocked |
 | any open | its turn ends with a message (Stop hook); another instruction went in after it | done-claimed |
-| done-claimed | the message says it's done and names what it was asked | verified |
+| done-claimed, handed out by the tower | the message, read by a model, says all of it is finished (`reading::Says::Finished`) | verified |
+| done-claimed, handed out, `[agenda] read_claims = false` | the message says it's done and names what it was asked | verified |
 | any open | `tower job done`, `tower agenda verify` | verified |
 | any but verified, abandoned | it says it couldn't, StopFailure (but at the account's usage limit: see below), `tower job failed`, `tower agenda fail` | failed |
 | any open | its turn ends at its account's usage limit (StopFailure, read as `limited`) | as it was: not judged while its session moves to another account or waits for one (`daemon::failover::holds`); its next turn there decides |
@@ -473,12 +492,44 @@ of origin `terminal`) is never news for a brain (`Ledger::news` skips it),
 is never sent again or made a decision when it fails (`failures`), and
 doesn't count as work asked of its session (`at_work_on`, the idle check).
 What a tower hands out for such a request is listed in the same agenda and
-is a task like any other: checked, sent again, told. The agenda owes no
-receipt.
+is a task like any other: checked, sent again, told. Once all of it is
+settled, the tower of its space hears so (`owes_last_word`): two minutes
+after the last task, and not while the user talks with that tower or is at
+the window they typed it in (`news_while`). What is handed out after that is
+told once it is done too, only what is new, and never without new work in
+between (`last_word_ms`). A typed turn that broke off (its window was closed,
+or it said it couldn't) holds none of this up. What was only typed, and so
+seen, owes nothing. A request has one receipt, and one more when more was
+handed out for it since and is done (`Ledger::receipt`).
 
 The words a turn ends with count only for a task that went in before that
 turn began. The user's answer on a card waits while its session works; it
 becomes their request there as it is typed in, not as they tap.
+
+**Reading the claim** (`src/reading.rs`; `[agenda] read_claims`, on by
+default). What a session says at the end of a turn is read beside the task
+it was handed, by the model the tower reads other messages with
+(`Ledger::next_to_read`, `was_read`), on a thread of its own: the
+reconciler and the sessions never wait for it, and the ledger isn't locked
+meanwhile. The answer is one of five:
+
+| It says | The task |
+|---|---|
+| finished | verified |
+| part: some of it is still to come | done-claimed, and each later message of the session is read for it too, also after another instruction went in (what that turn asks or couldn't do is not this task's). The space's tower gets one note only when nothing has followed for 30 minutes with the session at rest (`GRACE_PART_MS`) |
+| failed: it couldn't be done, or not all of it, or was given up | done-claimed; one note after 3 minutes, with `tower agenda fail` in it: only the tower's look makes it a failed task. Later messages are read as well |
+| other: about different work | done-claimed; one note after 3 minutes; later messages are read as well |
+| unsure, or no answer in two tries | done-claimed; one note after 3 minutes |
+
+An answer about a message that isn't the session's last any more, or about a
+task settled or sent again meanwhile, says nothing. A session that ends with
+a part still to come leaves the task stalled, and that is one more note. A
+task that is in trouble only by what was read (`Task::towers_own`) is the
+space's tower's to settle: its note never shares a line with anything else
+and ends with `TOWERS_ONLY`, nothing is said aloud, it is never in a
+reminder, never sent again by itself and never a decision. (Stalled for any
+other reason, an error or no progress, it is told as ever.) What the user
+typed themselves isn't read.
 
 Refused moves are values (`Refused::Same`, `Settled`, `NotNow`): once a
 task is failed, verified or abandoned, what its session does next is the

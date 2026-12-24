@@ -621,6 +621,10 @@ fn is_prod(w: &str) -> bool {
 /// the user something has to be that ask, so nothing else it asks is lost
 /// behind the yes.
 pub fn asked(set: &QuestionSet) -> Option<Ask> {
+    // (A yes to it spends money as well: the user's.)
+    if crate::spend::asked(set) {
+        return None;
+    }
     match set.kind.as_str() {
         "claude-permission" => command_of(&questions::whole_command(set)?),
         "claude-ask" => {
@@ -709,7 +713,7 @@ pub fn read(set: &QuestionSet, at: &Place) -> Option<Read> {
             } else {
                 let i = tab.options.iter().position(|o| {
                     let text = format!("{} {}", o.label, o.description);
-                    questions::plain_yes(o) || (said(&text, true) == Some(Said::Go) && ask_of(&format!("{text}, on dev?")).is_some_and(|a| !a.merge && !a.migration))
+                    questions::says_yes(o) || (said(&text, true) == Some(Said::Go) && ask_of(&format!("{text}, on dev?")).is_some_and(|a| !a.merge && !a.migration))
                 })?;
                 RuleYes { label: tab.options[i].label.clone(), choice: json!(i), why: why.into() }
             }

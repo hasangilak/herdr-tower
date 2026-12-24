@@ -125,7 +125,7 @@ impl Introducer {
             }
         }
         let mut full = lock(&self.full);
-        let here: std::collections::HashSet<String> = list.iter().filter_map(|t| t["address"].as_str().map(String::from)).collect();
+        let here: std::collections::HashSet<String> = list.iter().map(|t| t.address.clone()).collect();
         full.retain(|a, _| here.contains(a));
         let mut members = vec![];
         for t in &list {
@@ -133,7 +133,7 @@ impl Introducer {
             if introduce::member_of(t, None).is_none() {
                 continue;
             }
-            let Some(address) = t["address"].as_str() else { continue };
+            let address = t.address.as_str();
             if !full.contains_key(address)
                 && let Some(f) = crate::hc::get(address)
             {
@@ -141,7 +141,7 @@ impl Introducer {
             }
             let f = full.get(address);
             // The real tower and a test one never introduce each other's sessions.
-            if f.is_some_and(super::watch::left_alone) || (f.is_none() && super::watch::left_alone(t)) {
+            if f.is_some_and(super::watch::left_alone) || (f.is_none() && super::watch::left_alone(&t.thin())) {
                 continue;
             }
             if let Some(m) = introduce::member_of(t, f) {
