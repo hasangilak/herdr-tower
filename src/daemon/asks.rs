@@ -646,6 +646,9 @@ struct Inner {
     /// Sets that are over (closed, or dismissed while still up), newest
     /// last, in their last state: what a late answer to one is told.
     past: Vec<QuestionSet>,
+    /// Those of the last run that showed only their end, with their command known: the id of their lines, and the one
+    /// by that command (`own_id_of`). The next prompt can show the same lines, and is none of them.
+    past_ends: Vec<(String, String)>,
     /// Sessions whose dialog is being read (the status line it was read
     /// for): one reader per screen.
     reading: HashMap<String, String>,
@@ -757,8 +760,22 @@ impl Inner {
     fn own_id(&self, set: &QuestionSet) -> Option<String> {
         let own = |command: &str| own_id_of(&set.id, command);
         let again = self.sets.iter().find(|s| !questions::another_command(s, set) && (s.id == own(&s.command) || s.id == own("")));
-        let taken = || self.sets.iter().chain(&self.past).any(|s| s.id == set.id && questions::another_command(s, set));
+        let open_here = || self.sets.iter().any(|s| s.id == set.id);
+        let taken = || {
+            self.sets.iter().chain(&self.past).any(|s| s.id == set.id && questions::another_command(s, set))
+                || !set.command.is_empty() && !open_here() && self.past_ends.iter().any(|(lines, its)| *lines == set.id && *its != own(&set.command))
+        };
         again.map(|s| s.id.clone()).or_else(|| taken().then(|| own(&set.command)))
+    }
+
+    /// `past_ends`, and those that are over since.
+    fn ends_so_far(&self) -> Vec<(String, String)> {
+        // (One with an id of its own is told from the next by the one that had that of the lines.)
+        let now = self.past.iter().filter(|s| s.cut && !s.command.is_empty()).map(|s| (s.id.clone(), own_id_of(&s.id, &s.command)));
+        let mut all: Vec<(String, String)> = self.past_ends.iter().cloned().chain(now).collect();
+        let over = all.len().saturating_sub(KEEP_PAST);
+        all.drain(..over);
+        all
     }
 
     fn remember(&mut self, set: QuestionSet) {
@@ -796,6 +813,8 @@ struct Saved {
     going: Vec<landed::Going>,
     /// Kept by a tower that has its own answers there too (false: an older one's file, which says nothing of those).
     own_going: bool,
+    /// The prompts that are over and showed only their end (`Inner::past_ends`), the latest last.
+    past_ends: Vec<(String, String)>,
 }
 
 /// A session's last turn looked at: its terminal (created), its turn count, when.
@@ -1275,6 +1294,7 @@ impl Asks {
                 withdrawn: i.withdrawn.clone(),
                 going: i.going.clone(),
                 own_going: true,
+                past_ends: i.ends_so_far(),
             }
         };
         if let Err(e) = saved.write(&store.0) {
@@ -1310,6 +1330,7 @@ impl Asks {
                 i.turns_at_start = saved.turns.clone();
                 i.turns = saved.turns;
                 i.withdrawn = saved.withdrawn;
+                i.past_ends = saved.past_ends;
             }
             self.publish();
             return;
@@ -1409,6 +1430,7 @@ impl Asks {
             i.turns = saved.turns;
             i.withdrawn = saved.withdrawn;
             i.going = saved.going.clone();
+            i.past_ends = saved.past_ends;
             let now = self.clock.now();
             for (address, turn) in in_a_turn {
                 i.went_on.insert(address.clone(), WentOn::Kept);
@@ -11096,6 +11118,42 @@ pub(super) mod tests {
         assert!(a.list().iter().all(|s| s.state.phase != Phase::Open));
         a.upsert(two.clone());
         assert!(a.list().iter().any(|s| s.command == two.command && s.state.phase == Phase::Open));
+    }
+
+    /// The word of the tower's brain on a prompt can come after the tower started anew, with that prompt over by then, and
+    /// the session's next one can show the same lines. It is another all the same, with an id of its own: the word is
+    /// about nothing that is open. So it stays over each start after that, and the first command, asked again, is the first.
+    #[test]
+    fn a_word_from_before_a_restart_is_for_no_other_prompt() {
+        for over_by_then in [true, false] {
+            let dir = tmp(&format!("late-word-{over_by_then}"));
+            let path = dir.0.join("questions.json");
+            let (one, two) = (tall_prompt("node scripts/list.js", "", false), tall_prompt("node scripts/seed.js --all", "", false));
+            assert_eq!(one.id, two.id);
+            {
+                let (a, _) = stored(&path);
+                a.upsert(one.clone());
+                if over_by_then {
+                    a.seen("t37", &json!({ "address": "t37", "state": "live", "status": { "state": "working" } }), &SessionStatus::Working);
+                }
+                assert_eq!(a.get(&one.id).is_none(), over_by_then);
+            }
+            // (Started twice: what the first one doesn't use, the second one still has.)
+            for start in 0..2 {
+                let (b, _, _) = started_in(&dir.0, &mut |_| Terminal::Live { created_ms: None, status: SessionStatus::Working, turn: None });
+                if start == 0 {
+                    b.publish();
+                    b.save();
+                    continue;
+                }
+                let now = b.upsert(two.clone());
+                assert!(now.id != one.id && now.command == two.command, "{over_by_then}");
+                let recs = json!([{ "tab": 0, "options": [{ "label": "Yes", "why": "it only lists", "choice": 0 }] }]);
+                assert!(b.recommend(&one.id, &recs, Some("auto"), "it only lists", false).is_err(), "{over_by_then}");
+                assert_eq!(b.get(&now.id).map(|s| (s.state.decision, s.recommendations.is_none())), Some((Decision::Deciding, true)), "{over_by_then}");
+                assert_eq!((b.upsert(two.clone()).id, b.upsert(one.clone()).id), (now.id, one.id.clone()), "{over_by_then}");
+            }
+        }
     }
 
     /// The command of a prompt was known and isn't found as the answer comes: the next prompt can stand there by then,
