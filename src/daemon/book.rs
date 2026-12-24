@@ -6,7 +6,8 @@
 //! - `seen`: the last status of every agent session, so a restarted voice can
 //!   tell which ones stopped working while it was down.
 //! - `outbox`: reports decided but not yet taken by the brain (it may be
-//!   restarting too). A watch moves into the outbox the moment it fires, in
+//!   restarting too), and whatever else was meant for a brain that wasn't
+//!   there (`KEPT`, `ASKED`), in one order. A watch moves into the outbox the moment it fires, in
 //!   one write, so a finish is reported once: never lost, never twice.
 //!
 //! `reconcile` is the startup check: given the book, the open jobs in the
@@ -66,6 +67,11 @@ impl Watch {
     }
 }
 
+/// `Pending::kind` of a note nobody has again: kept because its brain wasn't there.
+pub const KEPT: &str = "kept";
+/// `Pending::kind` of the user's own words, kept for the same reason.
+pub const ASKED: &str = "asked";
+
 /// A report owed to the brain.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -79,11 +85,32 @@ pub struct Pending {
     pub msg: String,
     /// The short line to say out loud when the brain can't take it.
     pub speech: String,
-    /// `watch` (asked for) or `job` (an open job, no watch).
+    /// `watch` (asked for) or `job` (an open job, no watch); `KEPT` and `ASKED`.
     pub kind: String,
     pub at_ms: u64,
     /// Already said out loud once (the brain was away).
     pub spoken: bool,
+    /// Kept for the one brain of this name, and no other (else: its space's, or the main one).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub to: String,
+    /// A kept note that is for the record only.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub record: bool,
+    /// The user's words: where they were said (`mac`, `phone:<device>`), the
+    /// phone that hears the answer, and whether they were spoken.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phone: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub aloud: bool,
+}
+
+impl Pending {
+    /// Meant for a brain that wasn't there (no report of the radar's).
+    pub fn kept(&self) -> bool {
+        self.kind == KEPT || self.kind == ASKED
+    }
 }
 
 /// A session that stood at a prompt when its report went out. The line about
@@ -195,8 +222,14 @@ impl Book {
     /// status; a note (the send queue's) once per text.
     pub fn owe(&mut self, p: Pending) -> bool {
         // Notes (the send queue's, the agenda ledger's) and PR news are each their own; a session's status is told once.
-        let own = |k: &str| k == "queue" || k == "pr" || k == "agenda";
-        let same = |o: &Pending| if own(&p.kind) { o.msg == p.msg } else { o.address == p.address && o.status == p.status && !own(&o.kind) };
+        let own = |k: &str| k == "queue" || k == "pr" || k == "agenda" || k == KEPT || k == ASKED;
+        // (The user's words are theirs each time they say them.)
+        let same = |o: &Pending| match p.kind.as_str() {
+            ASKED => false,
+            KEPT => o.kind == KEPT && o.msg == p.msg && o.to == p.to,
+            k if own(k) => o.msg == p.msg,
+            _ => o.address == p.address && o.status == p.status && !own(&o.kind),
+        };
         if self.outbox.iter().any(same) {
             return false;
         }
@@ -228,7 +261,8 @@ impl Book {
     /// Returns whether anything changed.
     pub fn deliver(&mut self, now_ms: u64, mut send: impl FnMut(&mut Pending) -> bool) -> bool {
         let before = self.outbox.clone();
-        self.outbox.retain(|p| now_ms.saturating_sub(p.at_ms) < STALE_MS);
+        // (What the user said is never dropped: it says when that was.)
+        self.outbox.retain(|p| p.kind == ASKED || now_ms.saturating_sub(p.at_ms) < STALE_MS);
         let mut keep = vec![];
         for mut p in std::mem::take(&mut self.outbox) {
             if !send(&mut p) {

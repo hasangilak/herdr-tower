@@ -608,7 +608,7 @@ pub fn cmd_model(model: Option<String>, effort: Option<String>, restart: bool, a
         if restart {
             // The voice isn't running: the main brain here and now; the spaces' own when it starts.
             let stopped = stop_space_brains();
-            let main = crate::hc::is_live(brain::NAME);
+            let main = brain::is_up(brain::NAME);
             if main {
                 brain::stop(brain::NAME);
                 brain::launch(&cfg, &cfg.brain)?;
@@ -776,6 +776,80 @@ pub struct Known {
     /// What its terminal was started with (`hc get`'s `argv`, not its
     /// agent's own): in the user's login shell, or not (`old_start`).
     pub launched: Vec<String>,
+    /// Its terminal stands, and no agent of it runs there: a shell that Herdr
+    /// kept, or what the user runs in one (`brain::inside`). Not `live` then.
+    pub empty: bool,
+    /// Its terminal's own process, and the shell its agent was last seen to
+    /// run under, when it was started in one by hand.
+    pub pid: Option<u64>,
+    pub under: Option<u64>,
+}
+
+impl Known {
+    /// Somebody started it by hand in the shell that stands there, and ended
+    /// it: nothing was lost, and it isn't started again by itself.
+    pub fn left(&self) -> bool {
+        self.empty && self.pid.is_some() && self.under == self.pid
+    }
+}
+
+/// Whether the main brain is started again now: its terminal stands without
+/// it. One that was never started here, or was stopped, has no terminal, and
+/// stays off (`tower up --no-brain`, `tower down`).
+pub fn main_due(life: &mut Life, main: Option<&Known>, now: u64) -> bool {
+    let Some(k) = main else {
+        *life = Life::default();
+        return false;
+    };
+    if k.live {
+        if now.saturating_sub(*life.up_since_ms.get_or_insert(now)) >= STEADY_MS {
+            (life.tries, life.next_try_ms) = (0, 0);
+        }
+        return false;
+    }
+    life.up_since_ms = None;
+    if !k.empty || k.left() || now < life.next_try_ms {
+        return false;
+    }
+    life.tries += 1;
+    life.next_try_ms = now + backoff_ms(life.tries);
+    true
+}
+
+/// After how many tries in a row that came to nothing the user is told.
+pub const TELL_AFTER: u32 = 3;
+/// How long a brain may be on its way up before the user is told.
+pub const STARTING_MS: u64 = 3 * 60_000;
+
+/// A brain that should run and doesn't.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Down {
+    pub name: String,
+    pub space: Option<String>,
+    pub why: String,
+}
+
+/// The one card about all of them.
+pub fn down_card(all: &[Down]) -> Option<crate::failover::Card> {
+    let who = |d: &Down| match (&d.space, crate::plans::is_planner(&d.name)) {
+        (_, true) => format!("the planner {}", d.name),
+        (Some(s), _) => format!("{s}'s own tower ({})", d.name),
+        (None, _) => format!("the main tower ({})", d.name),
+    };
+    let title = match all {
+        [] => return None,
+        [one] => {
+            let w = who(one);
+            format!("{}{} doesn't start", w[..1].to_uppercase(), &w[1..])
+        }
+        _ => format!("{} of the tower's own agents don't start", all.len()),
+    };
+    let list: Vec<String> = all.iter().map(|d| format!("- {}: {}", who(d), d.why)).collect();
+    let detail = format!(
+        "{}\n\nWhat is meant for them is kept, and goes in once they run. The tower goes on trying, less and less often. `tower up` starts the main one at once, and `hc read <name>` shows what stands in its terminal.",
+        list.join("\n")
+    );
+    Some(crate::failover::Card { title, detail, options: vec![("Noted".into(), "nothing is sent; this card goes by itself once they run".into(), "brains:noted".into(), false)] })
 }
 
 impl Known {
@@ -1161,6 +1235,47 @@ mod tests {
         assert!(lives.is_empty(), "nothing is kept of a space that is over");
         // A standing space gets one like any other; one without a goal too (`step` doesn't ask).
         assert_eq!(look(&mut lives, &[("Ops", space(3)), ("Docs", space(0))], &[], t0), [Do::Start("Ops".into())]);
+    }
+
+    #[test]
+    fn the_main_brain_is_started_again_where_only_its_terminal_is_left() {
+        let k = |live: bool, empty: bool| Known { name: "tower".into(), address: "t1".into(), live, empty, pid: Some(7), ..Default::default() };
+        let (mut life, t0) = (Life::default(), 1_000_000);
+        // Never started, or stopped: it has no terminal, and stays off.
+        assert!(!main_due(&mut life, None, t0));
+        // It runs, or is on its way up.
+        assert!(!main_due(&mut life, Some(&k(true, false)), t0));
+        // A shell stands there: at once, then with longer and longer pauses.
+        let shell = k(false, true);
+        assert!(main_due(&mut life, Some(&shell), t0 + 1));
+        assert!(!main_due(&mut life, Some(&shell), t0 + 2), "one try at a time");
+        assert!(main_due(&mut life, Some(&shell), t0 + 1 + backoff_ms(1)));
+        assert!(!main_due(&mut life, Some(&shell), t0 + 1 + backoff_ms(1) + backoff_ms(1)));
+        assert_eq!(life.tries, 2);
+        // Up, but not for long: the next pause isn't the first again. Once it has lasted, it is.
+        let up = t0 + 100_000;
+        assert!(!main_due(&mut life, Some(&k(true, false)), up) && life.tries == 2);
+        assert!(!main_due(&mut life, Some(&k(true, false)), up + STEADY_MS) && life.tries == 0);
+        // Its terminal ended with it: as it was ended.
+        assert!(!main_due(&mut life, Some(&k(false, false)), up + STEADY_MS + 1));
+        // Started by hand in that very shell, and ended there: the user's doing.
+        let left = Known { under: Some(7), ..shell.clone() };
+        assert!(left.left() && !main_due(&mut life, Some(&left), up + STEADY_MS + 2));
+        // Herdr lost that shell too, and put another there.
+        assert!(main_due(&mut life, Some(&Known { pid: Some(8), ..left }), up + STEADY_MS + 3));
+    }
+
+    #[test]
+    fn one_card_names_every_tower_that_does_not_start() {
+        let d = |name: &str, space: Option<&str>, why: &str| Down { name: name.into(), space: space.map(String::from), why: why.into() };
+        assert!(down_card(&[]).is_none());
+        let one = down_card(&[d("tower", None, "vim runs in its terminal (t1)")]).unwrap();
+        assert_eq!(one.title, "The main tower (tower) doesn't start");
+        assert!(one.detail.contains("vim runs in its terminal (t1)") && one.detail.contains("is kept"));
+        let more = down_card(&[d("tower", None, "a"), d("tower-shop", Some("Shop"), "b"), d("tower-planner-p3", None, "c")]).unwrap();
+        assert_eq!(more.title, "3 of the tower's own agents don't start");
+        assert!(more.detail.contains("Shop's own tower (tower-shop): b") && more.detail.contains("the planner tower-planner-p3: c"));
+        assert_eq!(more.options.len(), 1);
     }
 
     #[test]

@@ -12,6 +12,9 @@ use crate::config::{self, Config};
 use crate::hc;
 
 pub mod inside;
+pub mod start;
+
+use inside::{Inside, inside};
 
 pub const NAME: &str = "tower";
 pub const VOICE_NAME: &str = "tower-voice";
@@ -101,18 +104,38 @@ fn run(name: &str, dir: &str, argv: &[String], labels: &[String]) -> Result<Stri
     Ok(v["address"].as_str().unwrap_or(name).to_string())
 }
 
+/// Whether a brain's agent runs in the terminal, or is on its way there: a
+/// shell that Herdr kept under its name is none (`inside`).
+pub fn is_up(terminal: &str) -> bool {
+    hc::get(terminal).is_some_and(|t| up(&t))
+}
+
+/// `is_up`, of a terminal as `hc get` has it. (A look that doesn't say: it is live.)
+pub fn up(t: &serde_json::Value) -> bool {
+    !inside(t).absent().unwrap_or(false)
+}
+
+/// Starts a brain's program unless it runs: in the terminal it has, when
+/// only a shell stands there, else in a new one (`start`).
+fn bring_up(name: &str, dir: &str, argv: &[String], labels: &[String]) -> Result<start::Up> {
+    let make = || run(name, dir, argv, labels);
+    start::start(&start::Real { make: &make }, name, &crate::failover::resume_line(dir, argv))
+}
+
 /// Starts the brain unless it runs. Returns its address.
 pub fn launch(cfg: &Config, which: &str) -> Result<String> {
-    if let Some(t) = hc::get(NAME).filter(|t| t["state"] == "live") {
-        return Ok(t["address"].as_str().unwrap_or(NAME).to_string());
+    let name = name();
+    let _alone = start::alone(&name)?;
+    if let Some(t) = hc::get(&name).filter(up) {
+        return Ok(t["address"].as_str().unwrap_or(&name).to_string());
     }
     write_files()?;
     let dir = config::brain_dir().display().to_string();
     let tower = config::tower_bin().display().to_string();
     // Its model and effort are the brains' setting (`tower model`); every
     // step the brain takes is silence for the user.
-    let argv = on_available_account(crate::brains::argv(which, NAME, &dir, &tower, cfg)?);
-    let address = run(NAME, &dir, &argv, &[])?;
+    let argv = on_available_account(crate::brains::argv(which, &name, &dir, &tower, cfg)?);
+    let address = bring_up(&name, &dir, &argv, &[])?.address();
     settle(&address);
     Ok(address)
 }
@@ -123,14 +146,15 @@ pub fn launch(cfg: &Config, which: &str) -> Result<String> {
 /// sees it past its first-run question.
 pub fn launch_space(space: &str, mission: &serde_json::Value, cfg: &Config) -> Result<String> {
     let name = crate::brains::name_for(space);
-    if let Some(t) = hc::get(&name).filter(|t| t["state"] == "live") {
+    let _alone = start::alone(&name)?;
+    if let Some(t) = hc::get(&name).filter(up) {
         return Ok(t["address"].as_str().unwrap_or(&name).to_string());
     }
     let (dir, _) = crate::brains::write_space_files(space, mission)?;
     let dir = dir.display().to_string();
     let tower = config::tower_bin().display().to_string();
     let argv = on_available_account(crate::brains::argv(&cfg.brain, &name, &dir, &tower, cfg)?);
-    run(&name, &dir, &argv, &[format!("{}={space}", crate::brains::LABEL_SPACE)])
+    Ok(bring_up(&name, &dir, &argv, &[format!("{}={space}", crate::brains::LABEL_SPACE)])?.address())
 }
 
 /// A brain runs plain `claude`, on the default account, unless the tower
@@ -293,6 +317,26 @@ pub fn ask(text: &str, radar: &str, source: &str) -> Result<()> {
 /// `ask`, of the brain `to`. What is asked of a space's own brain is kept
 /// in the history as that space's request.
 pub fn ask_as(to: &Target, text: &str, radar: &str, source: &str) -> Result<()> {
+    let msg = request(text, radar, source);
+    note_to(to, &msg, false)?;
+    asked(to, text, crate::history::now_ms());
+    let (text, source, space) = (text.to_string(), source.to_string(), to.space.clone());
+    crate::history::later(move || crate::history::record_request(&text, &source, space));
+    Ok(())
+}
+
+/// Hands the main brain what the user said at `at`, when it wasn't there: it
+/// is in the history since then. `hc::NotFree`: somebody is at its terminal.
+pub fn ask_late(text: &str, radar: &str, source: &str, at: u64) -> Result<()> {
+    let to = Target::main();
+    let late = format!("(Said {}, when no tower ran: handed on now.) {radar}", crate::failover::when(at, crate::history::now_ms()));
+    note_soon(&to, &request(text, late.trim_end(), source), false)?;
+    asked(&to, text, at);
+    Ok(())
+}
+
+/// What the user said, as a brain gets it: their words begin it.
+fn request(text: &str, radar: &str, source: &str) -> String {
     // From the phone: the user is away from the Mac (`[phone]`, after their words, which begin the prompt).
     let words = match source_tag(source) {
         Some(tag) => format!("{text} {tag}"),
@@ -303,16 +347,17 @@ pub fn ask_as(to: &Target, text: &str, radar: &str, source: &str) -> Result<()> 
         msg.push(' ');
         msg.push_str(&hint);
     }
-    note_to(to, &msg, false)?;
+    msg
+}
+
+/// `to` has what the user said at `at`: it works on that now.
+fn asked(to: &Target, text: &str, at: u64) {
     set_turn(&to.name, Turn { question: false, ..turn_of(&to.name) });
     // The orb's working line is the main brain's.
     if to.space.is_none() {
         crate::activity::start();
     }
-    told(&to.name, text, crate::history::now_ms());
-    let (text, source, space) = (text.to_string(), source.to_string(), to.space.clone());
-    crate::history::later(move || crate::history::record_request(&text, &source, space));
-    Ok(())
+    told(&to.name, text, at);
 }
 
 /// The last things the user said to each brain (by its name) and to each
@@ -538,23 +583,105 @@ pub fn note_as(text: &str, record: bool) -> Result<()> {
 
 /// `note_as`, for the brain `to` (the main one, or a space's own).
 pub fn note_to(to: &Target, text: &str, record: bool) -> Result<()> {
-    note_by(to, text, record, hc::send)
+    note_by(to, text, record, &Herdrs(hc::HISTORY_ENDS))
 }
 
 /// `note_to`, for a caller that has notes for others too (`hc::NotFree`: again at its next round).
 pub fn note_soon(to: &Target, text: &str, record: bool) -> Result<()> {
-    note_by(to, text, record, hc::send_soon)
+    note_by(to, text, record, &Herdrs(hc::SOON))
 }
 
-fn note_by(to: &Target, text: &str, record: bool, send: impl Fn(&str, &str) -> Result<()>) -> Result<()> {
-    let Some(t) = hc::get(&to.terminal).filter(|t| t["state"] == "live") else {
-        bail!("brain-absent");
-    };
-    let status = hc::status_word(&t);
-    if status.as_deref() == Some("blocked") {
-        bail!("brain-blocked");
+/// What a note needs of Herdr.
+trait Hands {
+    /// The terminal for this note alone, once nobody else is at it.
+    fn typing(&self, terminal: &str) -> Result<Box<dyn std::any::Any>>;
+    fn get(&self, terminal: &str) -> Option<serde_json::Value>;
+    /// Types there while it stands exactly so (None: however it stands).
+    /// (Asked while the terminal is its caller's: `typing`.)
+    fn send(&self, terminal: &str, text: &str, status: Option<&str>) -> Result<()>;
+}
+
+/// Herdr's own, and how long a note waits for whoever is at the terminal.
+struct Herdrs(Duration);
+
+impl Hands for Herdrs {
+    fn typing(&self, terminal: &str) -> Result<Box<dyn std::any::Any>> {
+        Ok(Box::new(hc::typing_within(terminal, self.0)?))
     }
-    send(&to.terminal, text)?;
+
+    fn get(&self, terminal: &str) -> Option<serde_json::Value> {
+        hc::get(terminal)
+    }
+
+    fn send(&self, terminal: &str, text: &str, status: Option<&str>) -> Result<()> {
+        let text = hc::clean(text);
+        let held: Vec<&str> = status.map_or(vec![], |s| vec!["--if", s]);
+        let out = hc::run(&[&["send", "--json"][..], &held, &["--", terminal, &text]].concat())?;
+        if out.code != 0 {
+            bail!("{}", if out.stderr.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() });
+        }
+        Ok(())
+    }
+}
+
+/// Why a brain took nothing: none is there (only a shell, or a program of
+/// the user's), or it is only starting. What was meant for it is kept
+/// (`crate::daemon::brains::note`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Away {
+    Absent,
+    Starting,
+}
+
+impl std::fmt::Display for Away {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Away::Absent => "brain-absent",
+            Away::Starting => "brain-starting",
+        })
+    }
+}
+
+impl std::error::Error for Away {}
+
+/// How often a note is tried at a brain whose status changes under it.
+const TRIES: u32 = 3;
+
+/// Types `text` for the brain in `terminal`, if its agent runs there. How it
+/// stood then. Looked at once nobody else is at that terminal (that can take
+/// a while), and hc looks once more as it types: it refuses when the status
+/// changed meanwhile (its program ended, and a shell stands there).
+fn hand_over(terminal: &str, text: &str, h: &dyn Hands) -> Result<Option<String>> {
+    // (Where no brain is, nobody is waited for.)
+    if !h.get(terminal).is_some_and(|t| up(&t)) {
+        return Err(Away::Absent.into());
+    }
+    let _typing = h.typing(terminal)?;
+    let mut tries = 0;
+    loop {
+        let Some(t) = h.get(terminal) else { return Err(Away::Absent.into()) };
+        match inside(&t) {
+            Inside::Agent => {}
+            Inside::Starting | Inside::Unknown => return Err(Away::Starting.into()),
+            Inside::Shell | Inside::Other(_) | Inside::Ended => return Err(Away::Absent.into()),
+        }
+        let status = hc::status_word(&t);
+        if status.as_deref() == Some("blocked") {
+            bail!("brain-blocked");
+        }
+        // (The two that hc can hold it to, in its own words.)
+        let own = t["status"]["state"].as_str().or_else(|| t["status"].as_str());
+        let exactly = own.filter(|s| matches!(*s, "idle" | "working"));
+        match h.send(terminal, text, exactly) {
+            Ok(()) => return Ok(status),
+            Err(e) if exactly.is_some() && tries + 1 < TRIES && e.to_string().contains("status_mismatch") => tries += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn note_by(to: &Target, text: &str, record: bool, h: &dyn Hands) -> Result<()> {
+    let status = hand_over(&to.terminal, text, h)?;
     if let Some(report) = text.strip_prefix("[watch] ") {
         // Without what only the brain is told (that it is for the record).
         let report = report.strip_suffix(crate::tell::NOTE_TAIL).unwrap_or(report).to_string();
@@ -573,6 +700,8 @@ fn note_by(to: &Target, text: &str, record: bool, send: impl Fn(&str, &str) -> R
 pub fn spoken_error(msg: &str) -> String {
     if msg.contains("brain-absent") {
         "The tower isn't running. Start it with tower up.".into()
+    } else if msg.contains("brain-starting") {
+        "The tower is only just starting. Try again in a moment.".into()
     } else if msg.contains("brain-blocked") {
         "I'm waiting on a permission question on my own screen. Have a look at the tower terminal.".into()
     } else {
@@ -646,6 +775,94 @@ pub fn brain_dir_exists() -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::inside::tests::{BARE, brain, shell, starting, term};
+
+    /// A made-up terminal: what each look says in turn (the last one stays), and what was typed, at which status.
+    struct Fake {
+        looks: std::cell::RefCell<Vec<serde_json::Value>>,
+        typed: std::cell::RefCell<Vec<(String, Option<String>)>>,
+        /// How hc refuses, the first time it is asked to type.
+        refuses: std::cell::Cell<bool>,
+    }
+
+    fn fake(looks: &[serde_json::Value]) -> Fake {
+        Fake { looks: looks.to_vec().into(), typed: Default::default(), refuses: false.into() }
+    }
+
+    impl super::Hands for Fake {
+        fn typing(&self, _: &str) -> anyhow::Result<Box<dyn std::any::Any>> {
+            Ok(Box::new(()))
+        }
+        fn get(&self, _: &str) -> Option<serde_json::Value> {
+            let mut l = self.looks.borrow_mut();
+            if l.len() > 1 { Some(l.remove(0)) } else { l.first().cloned() }
+        }
+        fn send(&self, _: &str, text: &str, status: Option<&str>) -> anyhow::Result<()> {
+            if self.refuses.take() {
+                anyhow::bail!("{{\"error\":{{\"hint\":\"nothing was typed\",\"kind\":\"status_mismatch\"}}}}");
+            }
+            self.typed.borrow_mut().push((text.into(), status.map(String::from)));
+            Ok(())
+        }
+    }
+
+    fn told(f: &Fake) -> Result<(), String> {
+        let to = super::Target { name: "tower-gate-test".into(), terminal: "t1".into(), space: None };
+        super::note_by(&to, "[question] t5 `rm x`?", false, f).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn nothing_is_typed_into_a_shell_under_the_brains_name() {
+        for t in [shell(), term(&BARE, &["vim", "a.md"], 140, serde_json::Value::Null), serde_json::json!({ "state": "finished" })] {
+            let f = fake(std::slice::from_ref(&t));
+            assert_eq!((told(&f), f.typed.borrow().len()), (Err("brain-absent".into()), 0), "{t}");
+        }
+        let f = fake(&[]);
+        assert_eq!(told(&f), Err("brain-absent".into()), "no terminal at all");
+        // Its program ended while somebody else was at the terminal: seen once it is free.
+        let f = fake(&[brain("done"), shell()]);
+        assert_eq!((told(&f), f.typed.borrow().len()), (Err("brain-absent".into()), 0));
+    }
+
+    #[test]
+    fn a_brain_that_only_starts_is_not_typed_at_and_not_absent() {
+        for t in [starting(), term(&BARE, &["claude", "-n", "tower"], 100, serde_json::Value::Null)] {
+            let f = fake(&[t]);
+            assert_eq!((told(&f), f.typed.borrow().len()), (Err("brain-starting".into()), 0));
+        }
+    }
+
+    #[test]
+    fn a_brain_that_runs_is_told_at_the_status_it_has() {
+        for (status, held) in [("idle", Some("idle")), ("working", Some("working")), ("done", None), ("error", None)] {
+            let f = fake(&[brain(status)]);
+            assert_eq!(told(&f), Ok(()), "{status}");
+            assert_eq!(*f.typed.borrow(), [("[question] t5 `rm x`?".to_string(), held.map(String::from))]);
+        }
+        let f = fake(&[brain("blocked")]);
+        assert_eq!((told(&f), f.typed.borrow().len()), (Err("brain-blocked".into()), 0));
+    }
+
+    #[test]
+    fn words_handed_on_late_are_still_paired_with_their_request() {
+        use crate::history::{Entry, request_for_prompt};
+        let asked = Entry { at: 40, kind: "request".into(), text: "Deploy the shop, please".into(), source: Some("mac".into()), ..Default::default() };
+        let typed = super::request("Deploy the shop, please", "(Said 18:50, when no tower ran: handed on now.) [radar] no agents running", "phone:x");
+        assert!(typed.starts_with("[voice] Deploy the shop, please [phone] (Said 18:50"), "{typed}");
+        assert_eq!(request_for_prompt(&[asked], &typed, None), Some(40));
+        assert!(super::spoken_error("brain-starting").contains("starting"));
+    }
+
+    #[test]
+    fn a_status_that_changed_as_it_was_typed_is_looked_at_again() {
+        // It began a turn: told then, once.
+        let f = Fake { refuses: true.into(), ..fake(&[brain("idle"), brain("idle"), brain("working")]) };
+        assert_eq!((told(&f), f.typed.borrow().len()), (Ok(()), 1));
+        // Its program ended in that moment.
+        let f = Fake { refuses: true.into(), ..fake(&[brain("idle"), brain("idle"), shell()]) };
+        assert_eq!((told(&f), f.typed.borrow().len()), (Err("brain-absent".into()), 0));
+    }
+
     #[test]
     fn the_last_things_the_user_said_are_kept_for_each() {
         use crate::brain::{TOLD_KEPT, heard, last_asked, told};

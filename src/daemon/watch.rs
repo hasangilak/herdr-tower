@@ -221,7 +221,7 @@ impl Watches {
             speech: note.speech,
             kind: "queue".into(),
             at_ms: crate::history::now_ms(),
-            spoken: false,
+            ..Default::default()
         };
         if self.owe(p) {
             self.kick();
@@ -241,7 +241,7 @@ impl Watches {
             speech,
             kind: "pr".into(),
             at_ms: crate::history::now_ms(),
-            spoken: false,
+            ..Default::default()
         };
         if self.owe(p) {
             self.kick();
@@ -261,7 +261,7 @@ impl Watches {
             speech: note.speech,
             kind: "agenda".into(),
             at_ms: crate::history::now_ms(),
-            spoken: false,
+            ..Default::default()
         };
         if self.owe(p) {
             self.kick();
@@ -289,7 +289,7 @@ impl Watches {
     }
 
     /// The outbox thread: deliver now.
-    fn kick(&self) {
+    pub(super) fn kick(&self) {
         let (m, cv) = &*self.kick;
         *lock(m) = true;
         cv.notify_all();
@@ -312,6 +312,33 @@ impl Watches {
             Self::save(&b);
         }
         added
+    }
+
+    /// Keeps what a brain wasn't there for (`book::KEPT`, `book::ASKED`): it
+    /// goes in once that brain runs, after what is owed already.
+    pub(super) fn keep_for_brain(&self, p: Pending) {
+        if self.owe(p) {
+            self.kick();
+        }
+    }
+
+    /// Whether something is kept for a brain that `whose` picks.
+    pub(super) fn keeps(&self, whose: impl Fn(&Pending) -> bool) -> bool {
+        // (`whose` may look at the brains: not while the book is held.)
+        let kept: Vec<Pending> = lock(&self.book).outbox.iter().filter(|p| p.kept()).cloned().collect();
+        kept.iter().any(whose)
+    }
+
+    /// The user takes back what they said at `at`, while it is still kept.
+    pub(super) fn unkeep(&self, at: u64) -> bool {
+        let mut b = lock(&self.book);
+        let before = b.outbox.len();
+        b.outbox.retain(|p| p.kind != book::ASKED || p.at_ms != at);
+        let gone = b.outbox.len() < before;
+        if gone {
+            Self::save(&b);
+        }
+        gone
     }
 
     /// Remembers a session's status (for the next start's reconcile).
@@ -400,9 +427,11 @@ impl Watches {
             return;
         }
         let mut b = lock(&self.book);
+        let mut rest = pending.outbox;
+        // What the user took back meanwhile isn't put in again.
+        rest.retain(|p| p.kind != book::ASKED || b.outbox.iter().any(|o| o.kind == p.kind && o.at_ms == p.at_ms));
         // Keep reports added meanwhile; drop the ones taken (or gone stale).
         b.outbox.retain(|p| !tried.contains(p));
-        let mut rest = pending.outbox;
         rest.append(&mut b.outbox);
         b.outbox = rest;
         Self::save(&b);
@@ -447,6 +476,7 @@ pub fn start(shared: Shared, mouth: Mouth, alerts: Alerts, watches: Watches, ask
     let radar =
         Radar { shared, mouth, alerts, watches: watches.clone(), asks, decisions, seen: Arc::new(Mutex::new(HashMap::new())), waiting: Arc::default(), written: Arc::default(), prompts: Arc::default() };
     let _ = watches.radar.set(radar.clone());
+    super::brains::keep_in(watches.clone(), radar.decisions.clone());
     let r = radar.clone();
     radar.asks.set_notify(move |address, text| r.announce(address, text));
     // The cards the last run left, settled before the first look reads the dialogs again.
@@ -826,7 +856,12 @@ impl Radar {
             super::brains::seen(&brain_name, t);
             if brain_name == brain::NAME {
                 self.shared.update(|s| {
-                    s.brain = if live { if status == SessionStatus::Starting { "starting".into() } else { status.word().to_string() } } else { "absent".into() };
+                    // (A shell under its name is no brain. A look that doesn't say leaves it as it was.)
+                    let there = match brain::inside::inside(t).absent() {
+                        Some(absent) => !absent,
+                        None => live && s.brain != "absent",
+                    };
+                    s.brain = if !there { "absent".into() } else if status == SessionStatus::Starting { "starting".into() } else { status.word().to_string() };
                     s.brain_app = app.clone();
                 });
             }
@@ -1176,7 +1211,7 @@ impl Radar {
             speech: format!("{name} is asking whether to trust its folder."),
             kind: "alert".into(),
             at_ms: crate::history::now_ms(),
-            spoken: false,
+            ..Default::default()
         };
         let r = report.clone();
         let watched = self.watches.watched(address);
@@ -1199,9 +1234,7 @@ impl Radar {
         super::sessions::registry().forget(address);
         self.asks.forget_turn(address);
         let removed = lock(&self.seen).remove(address);
-        if (address == brain::NAME || removed.as_ref().is_some_and(|_| hc::get(brain::NAME).is_none()))
-            && hc::get(brain::NAME).filter(|t| t["state"] == "live").is_none()
-        {
+        if (address == brain::NAME || removed.as_ref().is_some_and(|_| hc::get(brain::NAME).is_none())) && !brain::is_up(brain::NAME) {
             self.shared.update(|s| s.brain = "absent".into());
         }
         // Gone while the tower looked: nothing owed at the next start for it.
@@ -1294,13 +1327,45 @@ impl Radar {
     /// (said out loud once meanwhile). From a space out of focus, a report
     /// on work the user asked for goes through, marked so; other news is held.
     fn deliver_now(&self) {
-        self.deliver_with(crate::tell::level(), &super::brains::note_soon);
+        self.deliver_by(crate::tell::level(), &super::brains::Handing { shared: &self.shared, mouth: &self.mouth });
     }
 
-    /// `deliver_now` at `level`, `note` handing each report to a brain (its
+    /// `deliver_by`, `note` handing each report to the one brain there is (its
     /// space, the words, whether they are for the record only).
+    #[cfg(test)]
     fn deliver_with(&self, level: crate::tell::Level, note: &dyn Fn(Option<&str>, &str, bool) -> anyhow::Result<()>) {
+        self.deliver_by(level, &note);
+    }
+
+    /// `deliver_now` at `level`, `to` handing each on. In order: once a brain
+    /// couldn't take one, those after it for that brain wait too.
+    fn deliver_by(&self, level: crate::tell::Level, to: &dyn super::brains::Hands) {
+        // The brains one waits for already, and whether that is only somebody at their terminal.
+        let mut waits = HashMap::<String, bool>::new();
         self.watches.deliver(|p| {
+            if p.kept() {
+                let brain = to.whose(&p.to, p.space.as_deref());
+                if waits.contains_key(&brain) {
+                    return false;
+                }
+                // (Taken back since this round began.)
+                if p.kind == book::ASKED && !self.watches.keeps(|o| o.kind == p.kind && o.at_ms == p.at_ms) {
+                    return true;
+                }
+                return match to.kept(p) {
+                    Ok(()) => {
+                        eprintln!("[radar] {brain} has what was kept for it since {}: {}", crate::failover::when(p.at_ms, crate::history::now_ms()), crate::running::clip(&p.msg, 80));
+                        true
+                    }
+                    Err(e) => {
+                        if !std::mem::replace(&mut p.spoken, true) {
+                            eprintln!("[radar] kept for {brain} ({e:#}): {}", crate::running::clip(&p.msg, 80));
+                        }
+                        waits.insert(brain, e.is::<hc::NotFree>());
+                        false
+                    }
+                };
+            }
             // At its usage limit, a session is no error and doesn't wait for the user: the failover moves it, and says so once.
             if p.kind != "queue" && p.kind != "agenda" && matches!(p.status.as_str(), "error" | "blocked") && super::failover::at_limit(&p.address) {
                 eprintln!("[radar] {} ({}) is at its usage limit: the failover has it; not told", p.address, p.name);
@@ -1353,7 +1418,16 @@ impl Radar {
             };
             // To the brain of its space, when that space has one that can take it; else the main brain.
             let space = p.space.clone().or_else(|| lock(&self.seen).get(&p.address).and_then(|s| s.space.clone()));
-            match note(space.as_deref(), &crate::tell::note_at(level, &msg), record) {
+            let brain = to.whose("", space.as_deref());
+            let handed = match waits.get(&brain) {
+                Some(true) => return false,
+                Some(false) => Err(anyhow::anyhow!("what came before it waits too")),
+                None => to.note(space.as_deref(), &crate::tell::note_at(level, &msg), record),
+            };
+            if let Err(e) = &handed {
+                waits.entry(brain).or_insert(e.is::<hc::NotFree>());
+            }
+            match handed {
                 Ok(()) => {
                     if !p.spoken {
                         status_line(p);
@@ -1602,7 +1676,7 @@ fn report(address: &str, name: &str, space: Option<String>, status: &SessionStat
         speech,
         kind: kind.into(),
         at_ms: crate::history::now_ms(),
-        spoken: false,
+        ..Default::default()
     }
 }
 
@@ -1763,6 +1837,82 @@ mod tests {
         assert_eq!(round(false), [("tw-n1".to_string(), false)]);
         assert!(said.try_recv().is_err(), "nothing is said for it");
         assert_eq!((round(true).len(), given.into_inner()), (0, vec!["site".to_string(), "shop".to_string()]));
+    }
+
+    /// The Mac restarted, and only a shell stands under the main tower's name: what is meant for it is kept, and
+    /// goes in once it runs, in the order it came, once. Another space's tower has its own meanwhile.
+    #[test]
+    fn what_is_kept_for_a_tower_goes_in_once_it_runs_in_order_and_once() {
+        use super::super::book::{ASKED, KEPT, Pending};
+        let (r, said) = radar();
+        let p = |kind: &str, space: Option<&str>, msg: &str, at_ms: u64| Pending { kind: kind.into(), space: space.map(String::from), msg: msg.into(), at_ms, ..Default::default() };
+        let now = crate::history::now_ms();
+        r.watches.keep_for_brain(p(KEPT, None, "[question] one", now - 9));
+        r.watches.keep_for_brain(p(ASKED, None, "deploy it", now - 8));
+        r.watches.keep_for_brain(p(KEPT, Some("shop"), "[question] shop's", now - 7));
+        assert!(r.watches.owe(Pending { status: "done".into(), address: "tw-k1".into(), ..p("watch", None, "[watch] tw-k1 is now done", now - 6) }));
+        r.watches.keep_for_brain(p(ASKED, None, "deploy it", now - 5));
+        r.watches.keep_for_brain(p(ASKED, None, "and tell me", now - 4));
+        let given = std::cell::RefCell::new(vec![]);
+        // `free`: how many the main tower takes before it is gone again.
+        let round = |free: usize| {
+            let left = std::cell::Cell::new(free);
+            r.deliver_with(crate::tell::Level::Decisions, &|space, text, _| {
+                if space.is_none() {
+                    if left.get() == 0 {
+                        return Err(crate::brain::Away::Absent.into());
+                    }
+                    left.set(left.get() - 1);
+                }
+                given.borrow_mut().push(text.to_string());
+                Ok(())
+            });
+            given.take()
+        };
+        assert_eq!(round(0), ["[question] shop's"]);
+        assert!(round(0).is_empty(), "tried again, and nothing goes in twice");
+        // The user takes one back meanwhile.
+        assert!(r.watches.unkeep(now - 5) && !r.watches.unkeep(now - 5));
+        // It is there for one, and gone: the others wait on, and don't overtake.
+        assert_eq!(round(1), ["[question] one"]);
+        let rest = round(9);
+        assert_eq!(rest.iter().map(|t| t.split(" (").next().unwrap()).collect::<Vec<_>>()[..1], ["deploy it"]);
+        assert!(rest[1].starts_with("[watch] tw-k1 is now done") && rest[2] == "and tell me" && rest.len() == 3, "{rest:?}");
+        assert!(round(9).is_empty(), "once");
+        assert!(said.try_recv().is_err(), "nothing of it is said out loud");
+    }
+
+    /// What the user said waits however long; a note is stale after a day, as every report.
+    #[test]
+    fn the_users_kept_words_are_never_dropped() {
+        use super::super::book::{ASKED, Book, KEPT, Pending, STALE_MS};
+        let mut b = Book::default();
+        for kind in [ASKED, KEPT] {
+            b.owe(Pending { kind: kind.into(), msg: kind.into(), at_ms: 1, ..Default::default() });
+        }
+        b.deliver(STALE_MS * 3, |_| false);
+        assert_eq!(b.outbox.iter().map(|p| p.kind.as_str()).collect::<Vec<_>>(), [ASKED]);
+        // On disk as it is, and read back; a report has nothing of it.
+        let text = serde_json::to_string(&Pending { kind: "watch".into(), ..Default::default() }).unwrap();
+        assert!(!text.contains("aloud") && !text.contains("record"), "{text}");
+        let one = Pending { kind: ASKED.into(), to: "tower".into(), source: "phone:x".into(), phone: Some("x".into()), aloud: true, ..Default::default() };
+        assert_eq!(serde_json::from_str::<Pending>(&serde_json::to_string(&one).unwrap()).unwrap(), one);
+    }
+
+    /// The state's word for the main tower, as the orb and the phones show it.
+    #[test]
+    fn a_shell_under_the_towers_name_reads_as_absent() {
+        use crate::brain::inside::tests::{brain, shell, starting};
+        let (r, _said) = radar();
+        let word = |t: serde_json::Value| {
+            r.observe(&t, None, false);
+            r.shared.with(|s| s.brain.clone())
+        };
+        assert_eq!(word(brain("idle")), "idle");
+        assert_eq!(word(shell()), "absent");
+        assert_eq!(word(serde_json::json!({ "address": "t1", "name": "tower", "state": "live" })), "absent", "a look that says less");
+        assert_eq!(word(starting()), "starting");
+        assert_eq!(word(brain("working")), "working");
     }
 
     /// A radar of a test's own: what the user is shown (its state), and what is said.

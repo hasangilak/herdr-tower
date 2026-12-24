@@ -313,13 +313,21 @@ pub fn deliver_to(shared: &Shared, mouth: &Mouth, text: &str, ack: Option<Durati
     match super::brains::ask(space, text, shared, source) {
         Ok(()) => {
             timing::mark("sent to the brain");
-            mouth.asked(text, phone, spoken);
+            mouth.asked(text, phone.clone(), spoken);
             if let Some(delay) = ack {
                 mouth.ack(delay);
             }
             Ok(())
         }
         Err(e) => {
+            // No brain is there, or only a shell: it is kept, and goes in once one runs.
+            if let Some(says) = super::brains::keep_words(shared, space, text, phone, source, spoken, &e) {
+                eprintln!("[brain] {e:#}: kept until it runs");
+                shared.update(|s| s.error = says.clone());
+                mouth.nothing_asked();
+                mouth.say(says, true);
+                return Ok(());
+            }
             eprintln!("[brain] {e:#}");
             let msg = format!("{e:#}");
             shared.update(|s| s.error = msg.clone());
