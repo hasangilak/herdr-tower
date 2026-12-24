@@ -899,7 +899,8 @@ card, means the card is still the user's but not now. Holding it
     would merge by itself.
   - Put on hold a moment after its card went (the tower takes its PR over, say),
     that word counts all the same (`Decisions::hold_over`): what of it is still
-    open is held from then on and has its card again, on hold. From a tower or a
+    open is held from then on and has its card again, on hold; one that another
+    card has by then is held there, and the rest on this one. From a tower or a
     session only on the user's word, as on an open card.
   - The last question before `gh pr merge` and the merge are one step
     (`Prs::sets_out`): a hold either stops it or finds it out. Then the answer

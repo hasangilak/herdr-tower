@@ -4390,9 +4390,15 @@ impl Book {
     /// its PRs that are still open (`prs`, as they are now), whatever it went for. Neither counted nor said.
     pub fn hold_over(&mut self, id: &str, prs: &[Pr], reason: &str, by: &str, now: u64) -> Result<Decision> {
         let has = |d: &Decision| d.kind == Kind::Merge && d.held() && d.prs.iter().any(|r| prs.iter().any(|p| p.key() == r.key));
-        // (Open again by now, or another card has them on hold already.)
+        // (Open again by now, or another card has them on hold already. What that one doesn't have is held here, on the
+        // card that went: else it would wait for a press with nothing to press on.)
         if let Some(at) = self.open.iter().find(|d| d.id == id || has(d)).map(|d| d.id.clone()) {
-            return self.hold(&at, reason, by, now);
+            let d = self.hold(&at, reason, by, now)?;
+            let rest: Vec<Pr> = prs.iter().filter(|p| !self.open.iter().any(|d| d.kind == Kind::Merge && d.prs.iter().any(|r| r.key == p.key()))).cloned().collect();
+            if at != id && !rest.is_empty() && self.closed.iter().any(|d| d.id == id) {
+                self.hold_over(id, &rest, reason, by, now)?;
+            }
+            return Ok(d);
         }
         let Some(i) = self.closed.iter().rposition(|d| d.id == id) else { bail!("no decision {id} (`tower decisions` lists them)") };
         let old = self.closed.remove(i);
@@ -7925,6 +7931,34 @@ mod tests {
         assert_eq!((d.id.as_str(), d.hold.unwrap().reason.as_str(), b.open.len()), (other.as_str(), "after the boats are in", 1));
         assert_ne!(id, other);
         assert!(b.hold_over("d000000000000", &[own(7)], "", "mac", later + 3).is_ok_and(|d| d.id == other) && b.hold_over("d000000000000", &[own(8)], "", "mac", later + 4).is_err());
+    }
+
+    /// The card that went had two PRs, and only one of them is on another card on hold by now: the other one is held on the
+    /// card that went. Each has a card to press on, none is on two, and one that waits on a card of its own stays there.
+    #[test]
+    fn a_hold_on_a_card_that_went_leaves_none_of_its_prs_without_a_card() {
+        let own = |n: u64| Pr { waiting: true, ..pr(n, "dev", "t1", "shop", "passing") };
+        for dismissed in [true, false] {
+            let mut b = Book::default();
+            let id = b.sync_merges(&[own(7), own(8)], MIN).fresh[0].clone();
+            if dismissed {
+                b.dismiss(&id, 2 * MIN).unwrap();
+            }
+            b.sync_merges(&[Pr { waiting: false, ..own(7) }, Pr { waiting: dismissed, ..own(8) }], 3 * MIN);
+            let at = 5 * AGAIN_MS;
+            let there = if dismissed { vec![own(7), own(8), own(9)] } else { vec![own(7), own(9)] };
+            let other = b.sync_merges(&there, at).fresh[0].clone();
+            b.hold(&other, "not now", "mac", at + 1).unwrap();
+            let d = b.hold_over(&id, &[own(7), own(8)], "not yet", "mac", at + 2).unwrap();
+            assert_eq!(d.id, other, "{dismissed}");
+            b.sync_merges(&[own(7), own(8), own(9)], at + MIN);
+            let mut cards: Vec<(bool, String, Vec<u64>)> = b.open.iter().map(|d| (d.held(), d.hold.as_ref().unwrap().reason.clone(), d.prs.iter().map(|p| p.number).collect())).collect();
+            cards.sort_by_key(|c| c.2.clone());
+            assert_eq!(cards, [(true, "not yet".to_string(), vec![7, 9]), (true, "not yet".to_string(), vec![8])], "{dismissed}");
+            // (Said once more: nothing changes.)
+            b.hold_over(&id, &[own(7), own(8)], "not yet", "mac", at + 2 * MIN).unwrap();
+            assert_eq!(b.open.len(), 2, "{dismissed}");
+        }
     }
 
     /// What brings it back while its PR isn't ready is kept until it is: its session writes of it, a tower lets it go,
