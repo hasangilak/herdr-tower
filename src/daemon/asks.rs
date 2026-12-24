@@ -34,6 +34,8 @@ mod landed;
 #[cfg(test)]
 mod stopped;
 mod withdrawn;
+#[cfg(test)]
+mod question_tests;
 
 use landed::Went;
 
@@ -1744,8 +1746,16 @@ impl Asks {
             // have no question), and the set's id changes once the rest is. It
             // isn't shown, nor given to the brain, until it is whole (or after a
             // few seconds, as much as there is).
-            for _ in 0..10 {
-                if !matches!((me.looks)(&address), Shown::Dialog(s) if s.kind == "claude-ask" && !s.exact) {
+            // (Nor while Herdr says that it is a question, and the screen doesn't show it: half drawn, or
+            // a look the tower doesn't know.)
+            for tries in 0..10 {
+                let soon = match (me.looks)(&address) {
+                    Shown::Dialog(s) if questions::only_there(&s) => tries < 3,
+                    Shown::Dialog(s) => s.kind == "claude-ask" && !s.exact,
+                    Shown::Unread(t) => tries < 3 && asks_a_question(&t["status"]),
+                    _ => false,
+                };
+                if !soon {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(800));
@@ -1866,7 +1876,7 @@ impl Asks {
         };
         for set in open {
             let Ok(out) = hc::run(&["read", &set.session]) else { continue };
-            let Some(screen) = questions::parse_screen(&out.stdout) else { continue };
+            let Some(screen) = questions::shown(&set, &out.stdout) else { continue };
             if questions::dialog_moved(&set, &screen) {
                 eprintln!("[questions] {} ({}): its dialog moved on in the terminal; reading it again", set.id, set.session);
                 self.refresh(&set.session);
@@ -2495,6 +2505,7 @@ impl Asks {
                         (set.command, set.dir, set.held, set.own) = (o.command.clone(), o.dir.clone(), o.held.clone(), o.own.clone());
                     }
                     set.reason = questions::reason_now(&set, &set.reason);
+                    questions::keep_ticks(&mut set, o);
                     (set.does, set.reading) = (o.does.clone(), o.reading);
                     // What a tab was answered with stays known after the screen stops showing it.
                     for (t, was) in set.tabs.iter_mut().zip(&o.tabs) {
@@ -2602,6 +2613,11 @@ impl Asks {
         if new && set.coming.is_some() {
             self.give_buttons(&set);
             set = self.get(&set.id).unwrap_or(set);
+        }
+        // Its dialog takes no answer from here: the user's at once, with all it asks.
+        if set.state.decision == Decision::Deciding && questions::only_there(&set) {
+            self.escalate(&set.id, questions::ONLY_THERE);
+            return self.get(&set.id).unwrap_or(set);
         }
         // Not all of it can be read: the user's at once, with no recommendation (it would go by a part of it).
         if set.state.decision == Decision::Deciding && questions::unread(&set) {
@@ -3564,7 +3580,7 @@ impl Asks {
     /// The tower's own yes to `set` (`own_yes`), when it has one.
     /// None for one it can't read whole.
     fn own_yes_of(&self, set: &QuestionSet) -> Option<questions::RuleYes> {
-        if questions::unread(set) {
+        if questions::out_of_reach(set).is_some() {
             return None;
         }
         if let Some(yes) = questions::memory_yes(set) {
@@ -3964,6 +3980,16 @@ impl Asks {
                 }
                 bail!("the questions changed since they were shown (now {}); the card shows them now: check it and submit again", shown.id);
             }
+        }
+        if questions::only_there(&now) {
+            if auto {
+                bail!(Held(questions::ONLY_THERE.into()));
+            }
+            self.upsert(now);
+            bail!("nothing was typed: {}", questions::ONLY_THERE);
+        }
+        if let Some(k) = &known {
+            questions::keep_ticks(&mut now, k);
         }
         // The user is in the dialog, answering it in the terminal: the tower's own answer stays out.
         let there = questions::answered_there(&now);
@@ -4638,13 +4664,56 @@ fn look(address: &str) -> Shown {
     }
 }
 
+/// Herdr says that the session asks a question of its own: its hook heard Claude Code ask for `AskUserQuestion`.
+fn asks_a_question(status: &Value) -> bool {
+    status["kind"] == "question" || status["msg"].as_str().is_some_and(|m| m.trim_start().starts_with("answer: "))
+}
+
+/// What a blocked Claude Code session shows on its screen (`text`), with the questions of its open `AskUserQuestion`
+/// call, where that is what it shows (`asked` looks for them in its transcript).
+///
+/// Whether it is a question comes from there and from `status` (Herdr's), before any word on the screen: a question
+/// never becomes a permission, however its dialog looks. Matched to the screen, it is answered from here; else it
+/// shows whole, to be answered in the session. `covered`: something of the user's stands in front of it (a side chat).
+/// A command of the same message can have its own prompt up first, with the question still to come: that one is it
+/// when it reads as one and Herdr doesn't speak of a question.
+fn claudes_dialog(
+    text: &str,
+    status: &Value,
+    failover: bool,
+    asked: impl FnOnce() -> Option<Vec<questions::Tab>>,
+    covered: impl FnOnce() -> bool,
+) -> Option<(questions::Screen, Option<Vec<questions::Tab>>)> {
+    let screen = dialog_on(text, failover);
+    let its = asks_a_question(status);
+    let kind = screen.as_ref().map_or("", |s| s.kind.as_str());
+    let prompt = matches!(kind, "permission" | "plan");
+    if prompt && !its {
+        return screen.map(|s| (s, None));
+    }
+    let approves = status["kind"] == "permission" || status["msg"].as_str().is_some_and(|m| m.trim_start().starts_with("approve "));
+    match asked() {
+        Some(tabs) => match questions::asked_on(text, &tabs) {
+            Some(s) => Some((s, Some(tabs))),
+            None if approves && !its => screen.map(|s| (s, None)),
+            None if covered() => None,
+            None => Some((questions::unmatched(&tabs), Some(tabs))),
+        },
+        // Its call isn't in the transcript (yet): a question by its look, or by nothing at all. Or that question is
+        // over, and the prompt after it stands there already, whole.
+        None => screen.filter(|s| !its || matches!(s.kind.as_str(), "ask" | "review") || prompt && !s.cut).map(|s| (s, None)),
+    }
+}
+
 fn read_dialog(address: &str, t: &Value, screen_text: &str, read_ms: u64) -> Option<QuestionSet> {
-    let screen = dialog_on(screen_text, super::failover::get().is_some())?;
+    let failover = super::failover::get().is_some();
     let app = hc::agent_app(t).unwrap_or_default();
-    let transcript = if matches!(screen.kind.as_str(), "ask" | "review") && app == "claude-code" {
-        t["foreground"]["pid"].as_u64().and_then(|p| questions::transcript_of(p as u32)).and_then(|j| questions::transcript_questions(&j))
+    let (screen, transcript) = if app == "claude-code" {
+        let asked = || t["foreground"]["pid"].as_u64().and_then(|p| questions::transcript_of(p as u32)).and_then(|j| questions::transcript_questions(&j));
+        let covered = || super::aside::needs_nobody(address, Some(screen_text)) || behind_a_line(screen_text);
+        claudes_dialog(screen_text, &t["status"], failover, asked, covered)?
     } else {
-        None
+        (dialog_on(screen_text, failover)?, None)
     };
     let addr = t["address"].as_str().unwrap_or(address).to_string();
     let context = crate::history::jobs(&crate::history::load()).into_iter().find(|j| j.session == addr && j.open()).map(|j| j.title).unwrap_or_default();

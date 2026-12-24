@@ -1,0 +1,183 @@
+//! Claude's questions: told from the transcript and Herdr's word before the
+//! screen, one card for one dialog, answered where they can be.
+
+use super::command_tests::until;
+use super::tests::{deciding, perm};
+use super::*;
+use crate::questions::dialog_tests::{ALL, Dialog, all, asked, screen};
+
+fn prompt_screen() -> String {
+    std::fs::read_to_string(format!("{}/tests/fixtures/questions/claude-permission.txt", env!("CARGO_MANIFEST_DIR"))).unwrap()
+}
+
+/// What Herdr says of a session that asks, one that wants a permission, and one it knows nothing of.
+fn says(kind: &str) -> Value {
+    match kind {
+        "question" => json!({ "state": "blocked", "kind": "question", "msg": "answer: Which colour should the garden gate get? (Dark green · Sea blue)" }),
+        "permission" => json!({ "state": "blocked", "kind": "permission", "msg": "approve Bash: touch it" }),
+        _ => json!({ "state": "blocked", "msg": "needs you" }),
+    }
+}
+
+/// Another look, as no Claude Code has drawn it so far: no tabs, no numbers' places, other key hints.
+const NEXT_LOOK: &str = "────────────────────\n Claude would like to know (1 of 3)\n\n Which colour should the garden gate get?\n\n ❯ 1. Dark green (Recommended)\n   2. Sea blue\n   3. Leave it\n\n enter to choose · esc to cancel\n";
+
+/// A question is never a permission: the open call says what it asks, whatever the screen looks like. A real prompt
+/// stays one, also with a question of the same message still to come.
+#[test]
+fn an_open_question_is_told_from_the_transcript_before_the_screen() {
+    let three = asked("three");
+    let odd = "Something is drawn here that nobody knows.\n".to_string();
+    // (What shows; what Herdr says; is a question open; something in front) -> (kind, all known, only to be answered there).
+    let ask = |there: bool| Some(("claude-ask", true, there));
+    let only_seen = Some(("claude-ask", false, false));
+    let prompt = Some(("claude-permission", false, false));
+    for (what, text, says_it, open, covered, want) in [
+        ("the newer look", screen("tools"), "question", true, false, ask(false)),
+        ("Herdr says nothing of it", screen("tools"), "", true, false, ask(false)),
+        ("Herdr is a step behind", screen("tools"), "permission", true, false, ask(false)),
+        ("a question put as a permission is", screen("first"), "question", true, false, ask(false)),
+        ("the next look", NEXT_LOOK.into(), "question", true, false, ask(true)),
+        ("the next look, and Herdr says nothing of it", NEXT_LOOK.into(), "", true, false, ask(true)),
+        ("half drawn", odd.clone(), "question", true, false, ask(true)),
+        ("nothing at all", String::new(), "question", true, false, ask(true)),
+        ("other words in the dialog", screen("first").replace("garden gate", "front door"), "question", true, false, ask(true)),
+        ("a side chat in front of it", odd.clone(), "question", true, true, None),
+        ("not in the transcript yet", screen("tools"), "question", false, false, only_seen),
+        ("not in the transcript yet, in the next look", NEXT_LOOK.into(), "question", false, false, None),
+        ("a command of the same message comes first", prompt_screen(), "permission", true, false, prompt),
+        ("Herdr says nothing of that prompt", prompt_screen(), "", true, false, prompt),
+        ("a prompt after a question that is over", prompt_screen(), "question", false, false, prompt),
+        ("a permission in a look nobody knows, a question to come", NEXT_LOOK.into(), "permission", true, false, prompt),
+        ("a menu, no question anywhere", NEXT_LOOK.into(), "", false, false, prompt),
+    ] {
+        let got = claudes_dialog(&text, &says(says_it), false, || open.then(|| three.clone()), || covered).map(|(s, tabs)| questions::build("t21", "shed", false, &s, tabs, "", ""));
+        assert_eq!(got.as_ref().map(|s| (s.kind.as_str(), s.exact, questions::only_there(s))), want, "{what}");
+        if let Some(s) = got.filter(|s| s.exact) {
+            assert!(s.tabs.iter().zip(&three).all(|(a, b)| questions::same_tab(a, b)) && s.tabs.len() == 3, "{what}: every tab, with its options");
+        }
+    }
+}
+
+type Shows = Arc<Mutex<(String, &'static str)>>;
+
+/// A tower whose session `t21` asks the made-up questions, and shows what `Shows` holds. What its brain and the user hear.
+#[allow(clippy::type_complexity)]
+fn asking(first: &str) -> (Asks, super::super::decisions::Decisions, Shows, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<String>>>) {
+    let (mut a, d, user) = deciding(|| crate::tell::Level::Decisions);
+    let told = Arc::new(Mutex::new(vec![]));
+    let (t, shows) = (told.clone(), Arc::new(Mutex::new((first.to_string(), "question"))));
+    a.brain = Arc::new(move |text: &str| t.lock().unwrap().push(text.to_string()));
+    let s = shows.clone();
+    a.looks = Arc::new(move |_: &str| {
+        let (text, says_it) = s.lock().unwrap().clone();
+        let status = says(says_it);
+        match claudes_dialog(&text, &status, false, || Some(asked("three")), || false) {
+            Some((s, tabs)) => Shown::Dialog(Box::new(QuestionSet { at_ms: crate::history::now_ms(), ..questions::build("t21", "shed", false, &s, tabs, "", "") })),
+            None => Shown::Unread(json!({ "status": status })),
+        }
+    });
+    (a, d, shows, told, user)
+}
+
+/// Three questions in one dialog, answered one after the other in the terminal: one set and one card all the way,
+/// which the tower's brain hears of first.
+#[test]
+fn three_questions_in_one_dialog_are_one_card() {
+    let (a, d, shows, told, user) = asking(&screen("first"));
+    let first = a.refresh("t21").unwrap();
+    assert_eq!((first.kind.as_str(), first.title.as_str(), first.state.decision.clone()), ("claude-ask", "3 questions: Paint, Tools, When", Decision::Deciding));
+    until(|| !told.lock().unwrap().is_empty());
+    let heard = told.lock().unwrap().clone();
+    assert!(heard.len() == 1 && heard[0].starts_with(&format!("[question] t21 {}", first.id)), "{heard:?}");
+    for words in ["Which colour should the garden gate get?", "Which tools go into the shed?", "When should the work start?", "Rain is likely."] {
+        assert!(heard[0].contains(words), "the brain hears all of it: {words}");
+    }
+    assert!(user.lock().unwrap().is_empty(), "nobody but the brain so far");
+    a.escalate(&first.id, "the user decides");
+    let card = d.for_question(&first.id);
+    assert_eq!(card.len(), 1);
+    for (name, at) in [("picked-back", 0), ("tools", 1), ("tools-ticked", 1), ("own-typed", 1), ("low", 1), ("review-empty", 3), ("review", 3)] {
+        shows.lock().unwrap().0 = screen(name);
+        let now = a.refresh("t21").unwrap();
+        assert_eq!((now.id.as_str(), now.current_tab, now.replaces.as_ref()), (first.id.as_str(), at, None), "{name}");
+        assert_eq!((a.list().len(), d.for_question(&first.id)), (1, card.clone()), "{name}");
+    }
+    assert_eq!((told.lock().unwrap().len(), user.lock().unwrap().len()), (1, 1), "told once");
+}
+
+/// A look the tower doesn't know: the card has the whole question and says where it can be answered; nothing is pressed.
+/// Once the screen can be matched, it is a card as any other.
+#[test]
+fn a_question_in_an_unknown_look_shows_whole_and_says_where_to_answer_it() {
+    let (mut a, d, shows, told, _) = asking(NEXT_LOOK);
+    let term = Arc::new(Mutex::new(Dialog::new(&asked("three"))));
+    let t = term.clone();
+    a.keys = Arc::new(move |_: &str| Box::new(Terminal(t.clone())));
+    let set = a.refresh("t21").unwrap();
+    assert_eq!((set.kind.as_str(), set.tabs.len(), set.state.decision.clone(), set.reason.as_str()), ("claude-ask", 3, Decision::Escalated, questions::ONLY_THERE));
+    assert!(told.lock().unwrap().is_empty(), "there is nothing the brain could press");
+    let card = d.listed(None, false)["decisions"][0].clone();
+    assert_eq!((card["kind"].as_str(), card["title"].as_str()), (Some("question"), Some("Which colour should the garden gate get? (and 2 more)")));
+    assert_eq!((card["why"].as_str(), card["question_id"].as_str()), (Some(questions::ONLY_THERE), Some(set.id.as_str())));
+    assert!(set.tabs.iter().zip(asked("three")).all(|(a, b)| questions::same_tab(a, &b)), "all of it is on the card");
+    let e = a.answer(&set.id, &all(), true).unwrap_err().to_string();
+    assert!(e.contains("nothing was typed") && e.contains("in the session itself"), "{e}");
+    assert!(term.lock().unwrap().log.is_empty(), "not one key");
+    assert_eq!(a.list().len(), 1, "its card stays");
+    shows.lock().unwrap().0 = screen("first");
+    let now = a.refresh("t21").unwrap();
+    assert_eq!((now.id.as_str(), now.cut, now.state.decision.clone(), now.reason.as_str()), (set.id.as_str(), false, Decision::Escalated, "it needs your call"));
+}
+
+struct Terminal(Arc<Mutex<Dialog>>);
+
+impl questions::Term for Terminal {
+    fn read(&mut self) -> String {
+        self.0.lock().unwrap().show()
+    }
+    fn keys(&mut self, keys: &[&str]) -> Result<()> {
+        questions::Term::keys(&mut *self.0.lock().unwrap(), keys)
+    }
+    fn paste(&mut self, text: &str) -> Result<()> {
+        questions::Term::paste(&mut *self.0.lock().unwrap(), text)
+    }
+}
+
+/// The user's answers on the card go into the dialog, all of them and nothing else; what they had answered in the
+/// terminal before stands.
+#[test]
+fn answers_on_the_card_go_into_the_newer_dialog() {
+    for there in [false, true] {
+        let (mut a, _d, shows, ..) = asking("");
+        let term = Arc::new(Mutex::new(Dialog::new(&asked("three"))));
+        if there {
+            term.lock().unwrap().key("2");
+        }
+        shows.lock().unwrap().0 = term.lock().unwrap().show();
+        let t = term.clone();
+        a.keys = Arc::new(move |_: &str| Box::new(Terminal(t.clone())));
+        let set = a.refresh("t21").unwrap();
+        a.escalate(&set.id, "the user decides");
+        a.answer(&set.id, &all(), true).unwrap();
+        let sent = term.lock().unwrap().sent.clone().unwrap();
+        assert_eq!(sent[1..], ALL[1..], "there: {there}");
+        assert_eq!(sent[0], if there { "Sea blue" } else { ALL[0] }, "there: {there}");
+    }
+}
+
+/// The tower's own answer stays out of a dialog it can't press, and out of one of a command.
+#[test]
+fn a_question_only_to_be_answered_there_is_the_users() {
+    let there = questions::build("t21", "shed", false, &questions::unmatched(&asked("three")), Some(asked("three")), "", "");
+    assert_eq!(questions::must_escalate(&there), Some(questions::ONLY_THERE));
+    for policy in ["normal", "keep-moving", "ask-everything"] {
+        assert_eq!(questions::decide(&there, Some("auto"), "it is small", policy), ("escalate".to_string(), questions::ONLY_THERE.to_string()), "{policy}");
+    }
+    // A card's reason follows what its screen says; that of a prompt isn't touched.
+    let matched = QuestionSet { cut: false, ..there.clone() };
+    assert_eq!(questions::reason_now(&there, "it costs money"), questions::ONLY_THERE);
+    assert_eq!(questions::reason_now(&matched, "it costs money"), "it costs money");
+    let cut = QuestionSet { cut: true, ..perm("approve Bash: x") };
+    assert_eq!((questions::reason_now(&cut, "it needs your call"), questions::out_of_reach(&perm("approve Bash: x"))), (questions::UNREAD.to_string(), None));
+}
