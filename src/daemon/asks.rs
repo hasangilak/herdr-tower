@@ -677,6 +677,9 @@ struct Inner {
     withdrawn: Vec<withdrawn::Withdrawn>,
     /// The answers that were typed, until each is known to be in its session (kept: `Saved::going`).
     going: Vec<landed::Going>,
+    /// What they answered beside one that is looked for no longer, per question, until the next answer has it
+    /// (`Inner::stands_on`).
+    beside: HashMap<String, Vec<String>>,
 }
 
 impl Inner {
@@ -1358,6 +1361,7 @@ impl Asks {
     fn restore_from(&self, saved: Saved, look: &mut dyn FnMut(&str) -> Terminal, asked: &dyn Fn(&str) -> bool, now_ms: u64) {
         let mut kept: Vec<QuestionSet> = vec![];
         let mut over: Vec<QuestionSet> = vec![];
+        let mut stood_there: Vec<landed::Left> = vec![];
         // An older tower made a "waits for you" card of a turn that only said its session was ready.
         // This one never does, so its own cards are never looked through for that.
         let older = !saved.ready_checked;
@@ -1397,6 +1401,12 @@ impl Asks {
             };
             match why {
                 Some(why) => {
+                    // (What they answered since stood on it only. The one noted beside its first answer: `going_on`.)
+                    if why == CloseWhy::SessionGone && !set.state.answered_here() {
+                        let first = || saved.going.iter().filter(|g| g.is_to(&set.id));
+                        let noted: Vec<&str> = first().filter_map(|g| g.also()).collect();
+                        stood_there.extend(landed::Left::of(&set, first().flat_map(|g| g.stood_with()).collect(), &noted));
+                    }
                     let _ = card::apply(&mut set, &Ev::Close(why));
                     over.push(set);
                 }
@@ -1456,6 +1466,7 @@ impl Asks {
         for (a, r, why) in dropped {
             self.not_in(&a, &r, why);
         }
+        stood_there.iter().for_each(|l| self.newer_back(l, ENDED));
         let left = saved.going.clone();
         self.going_on(saved.going, &mut |a: &str, created_ms: Option<u64>| look(a).same(created_ms));
         // Whoever read its answers is gone with the last run: it comes as it is.
@@ -1515,7 +1526,7 @@ impl Asks {
             return (self.brain)(&format!("[queue] {address} ({who}) didn't get your own answer{asked}: {why}. {now} It said: \"{words}\"."));
         }
         self.other_not_in(&r.set, &format!("that one didn't reach {who} either"));
-        self.tell(address, &format!("Your reply to {who} didn't go in: {why}.\n\nYou wrote: \"{words}\""));
+        self.tell(address, &format!("Your reply to {who} didn't go in: {why}.\n\nYou wrote: \"{words}\"{}", r.stood_before(None)));
     }
 
     /// The user's answer to `set` isn't in, and its question is over: what they
@@ -2606,7 +2617,7 @@ impl Asks {
                     i.sets[k] = set.clone();
                     i.noted.retain(|n| *n != old.id);
                     i.remember(over.clone());
-                    left = if redrawn { None } else { i.left_on(&over.id) };
+                    left = if redrawn { None } else { i.left_on(&old) };
                     closed = Some(over);
                     true
                 }
@@ -2821,7 +2832,7 @@ impl Asks {
     /// the user answered in its terminal, which are kept as such (`There`) in
     /// the same step, so a word about them finds them here or there.
     fn take_out(&self, address: &str, which: impl Fn(&QuestionSet) -> bool, why: impl Fn(&QuestionSet) -> CloseWhy, over: bool, since: u64) -> (Vec<String>, Vec<QuestionSet>) {
-        let (mut there, mut left): (Vec<QuestionSet>, Vec<landed::Going>) = (vec![], vec![]);
+        let (mut there, mut left): (Vec<QuestionSet>, Vec<landed::Left>) = (vec![], vec![]);
         let gone: Vec<String> = {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let now = self.clock.now();
@@ -2838,13 +2849,14 @@ impl Asks {
                 // The session went on without the tower: the user answered it in its own terminal.
                 let answered_there = matches!(w, CloseWhy::Unblocked | CloseWhy::AnsweredElsewhere);
                 // Closing never fails but for a re-read while typing, which isn't closed here.
+                let was = s.clone();
                 let _ = card::apply(&mut s, &Ev::Close(w));
                 if answered_there {
                     i.went_there(&s, now, since);
                     there.push(s.clone());
                 }
                 if s.state.phase == (Phase::Closed { why: CloseWhy::SessionGone }) {
-                    left.extend(i.left_on(&s.id));
+                    left.extend(i.left_on(&was));
                 }
                 i.remember(s);
             }
@@ -2946,7 +2958,11 @@ impl Asks {
         if let Some(d) = self.decisions.get() {
             d.settled(id, what);
         }
-        let left = self.inner.lock().unwrap_or_else(|e| e.into_inner()).left_on(id);
+        let left = {
+            let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let open = i.sets.iter().find(|s| s.id == id).cloned();
+            open.and_then(|s| i.left_on(&s))
+        };
         let w = what.to_string();
         self.close_where(session, |s| s.id == id, move |_| CloseWhy::Settled { what: w.clone() }, true);
         if let Some(g) = &left {
@@ -4300,9 +4316,13 @@ impl Asks {
         }
         if queued {
             let mut before = None;
-            let wait = |i: &mut Inner| before = i.replies.insert(set.session.clone(), r);
+            let mut r = r;
+            let wait = |i: &mut Inner, stood: &[String]| {
+                r.has_the_place_of(stood);
+                before = i.replies.insert(set.session.clone(), r);
+            };
             if !by_user {
-                wait(&mut self.inner.lock().unwrap_or_else(|e| e.into_inner()));
+                wait(&mut self.inner.lock().unwrap_or_else(|e| e.into_inner()), &[]);
             } else if let Some(done) = self.the_one(set, &text, false, wait)? {
                 return Ok(done);
             }
