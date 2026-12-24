@@ -916,7 +916,9 @@ card, means the card is still the user's but not now. Holding it
     any more.
   - It asks for a merge when it, its message or an answer says so ("merge",
     "be merged"), and in other words ("go in", "land", "into dev", …) where a PR
-    is named. A PR that another question names waits with that one, alone.
+    is named. A PR that another question names waits with that one, alone; so
+    does one that the message names in one sentence with such other words ("#61
+    can land now").
   - Its row under "On hold", `tower hold`'s answer and the phone's `hold` say
     which. They are looked up again at each look, so a PR that comes later is
     held too, and while none is known, each one it may mean is.

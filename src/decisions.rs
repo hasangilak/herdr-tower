@@ -921,8 +921,19 @@ impl Decision {
     }
 
     /// What it asks, with its answers and its message, speaks of a merge that may be to come. (In other words than
-    /// "merge" only where it or its message names a PR.)
+    /// "merge" only where it or its message names a PR; where only its message has them, in one sentence.)
     pub fn speaks_of_a_merge(&self) -> bool {
+        self.asks_of_a_merge() || !self.tells().is_empty()
+    }
+
+    /// The sentences of its message that name a PR and speak of its merge in other words: "#61 can land now." (A
+    /// prompt's message is its command, which says nothing of the kind.)
+    fn tells(&self) -> Vec<String> {
+        let all = if self.kind == Kind::Permission { vec![] } else { message_sentences(self.read()) };
+        all.into_iter().filter(|s| brings_in(s) && named_prs(s) != Default::default()).collect()
+    }
+
+    fn asks_of_a_merge(&self) -> bool {
         let asks = || self.answers_say().chain([self.title.as_str()]);
         let names = |text: &str| named_prs(text) != Default::default();
         asks().chain([self.read()]).any(speaks_of_a_merge) || asks().any(brings_in) && asks().chain([self.read()]).any(names)
@@ -937,7 +948,8 @@ impl Decision {
     /// `merge_asked`, which is sure of what it takes. Here a PR too many waits for the user's press, and one too few
     /// is merged against their word.) The one it asks for, when that is sure (`asks_just_that_merge`) and it is known. Else,
     /// when it speaks of a merge at all, each one it or its message names and each open one of its sessions; of its
-    /// space, when there is none of those. And one it names in another question ("which colour for the door in #61?").
+    /// space, when there is none of those. And one it names in another question ("which colour for the door in #61?"),
+    /// or its message in one sentence with other words for a merge ("#61 can land now").
     pub fn merges_meant<'a>(&self, prs: &'a [Pr]) -> Vec<&'a Pr> {
         self.merge_meant(prs).0
     }
@@ -963,13 +975,19 @@ impl Decision {
             out
         };
         let asked = named(&self.title);
-        let speaks = self.speaks_of_a_merge();
+        let speaks = self.asks_of_a_merge();
         let asks = speaks_of_a_merge(&self.title) || brings_in(&self.title);
         let sure = |p: &&Pr| asks && asks_just_that_merge(&self.title, p, &[]) && self.answers_say().all(|a| is_of_that_merge(a, p));
         // (Cut off, what it asks may name another.)
         let whole = self.tabs <= 1 && !self.title.contains('…') && !self.title.contains("...");
         if !speaks || whole && asked.iter().any(|p| p.open() && sure(p)) {
-            return (asked.into_iter().filter(|p| p.open()).collect(), vec![]);
+            let mut out: Vec<&Pr> = asked.into_iter().filter(|p| p.open()).collect();
+            for p in self.tells().iter().filter(|_| !speaks).flat_map(|s| named(s)).filter(|p| p.open()) {
+                if !out.iter().any(|o| o.key() == p.key()) {
+                    out.push(p);
+                }
+            }
+            return (out, vec![]);
         }
         if whole && !asked.is_empty() && asked.iter().all(|p| p.state == "merged" && sure(p)) {
             return (vec![], asked);
@@ -2424,6 +2442,44 @@ fn is_of_that_merge(text: &str, pr: &Pr) -> bool {
     let others = words.iter().any(|w| ["prs", "both", "all"].contains(&w.as_str())) || words.iter().any(|w| w == "pr") && links.is_empty() && numbers.is_empty();
     let yes = words.iter().find(|w| !w.is_empty()).is_some_and(|w| ["yes", "yeah", "yep", "ja", "ok", "okay", "sure", "go", "do", "please", "bitte"].contains(&w.as_str()));
     !others && links.iter().all(|k| *k == pr.key().to_lowercase()) && numbers.iter().all(|n| *n == pr.number) && (!yes && !speaks_of_a_merge(text) && !brings_in(text) || asks_just_that_merge(text, pr, FINE))
+}
+
+/// The sentences of a message: a wrapped line goes on, a list's item, a heading and a table's row each stand alone. A
+/// code block says nothing.
+fn message_sentences(text: &str) -> Vec<String> {
+    let fence = |l: &str| l.starts_with("```") || l.starts_with("~~~");
+    // (Cut off within one, what is in it can't be told.)
+    let fenced = text.lines().filter(|l| fence(l.trim())).count() % 2 == 0;
+    let (mut blocks, mut code, mut goes_on) = (Vec::<String>::new(), false, false);
+    for line in text.lines().map(str::trim) {
+        if fence(line) || line.is_empty() || code {
+            code ^= fenced && fence(line);
+            goes_on = false;
+            continue;
+        }
+        let alone = line.starts_with('|') || line.starts_with('#') && line.trim_start_matches('#').starts_with(' ');
+        match blocks.last_mut().filter(|_| goes_on && !alone && !crate::describe::listed(line)) {
+            Some(b) => {
+                b.push(' ');
+                b.push_str(line);
+            }
+            None => blocks.push(line.into()),
+        }
+        goes_on = !alone;
+    }
+    let mut out = vec![];
+    for b in &blocks {
+        let mut from = 0;
+        for (i, c) in b.char_indices() {
+            let end = i + c.len_utf8();
+            if matches!(c, '.' | '!' | '?' | '؟') && b[end..].starts_with(char::is_whitespace) {
+                out.push(b[from..end].trim().to_string());
+                from = end;
+            }
+        }
+        out.push(b[from..].trim().to_string());
+    }
+    out
 }
 
 /// `text`, about a PR, speaks of its merge in other words: "Can #61 go in?", "Shall it land?", "#61 into dev?", "Is it
@@ -8044,6 +8100,10 @@ mod tests {
             ("Merge #61 for the docs?", "", "t7", vec![61, 62]),
             ("#61 is in: merge now?", "", "t7", vec![61, 62]),
             ("Is #61 ready?", "I would merge both now.", "t7", vec![61, 62]),
+            // Only its message speaks of it, in other words: the one named there.
+            ("Shall I proceed?", "PR #61 can land now.", "t7", vec![61]),
+            ("Shall I go on?", "The cart is done. #61 is approved and good to go into dev.", "t7", vec![61]),
+            ("Which colour for the door in #61?", "#62 can land now.", "t7", vec![61, 62]),
             // None, or several, or one that isn't known, or not open any more.
             ("Shall I merge it?", "The cart is done: #61.", "t7", vec![61, 62]),
             ("Merge #61 and #62?", "", "t7", vec![61, 62]),
@@ -8130,6 +8190,47 @@ mod tests {
         assert_eq!(in_numbers(&["acme/shop#61".into(), "acme/shop#62".into()]), "#61 and #62");
         assert_eq!(in_numbers(&["acme/shop#61".into(), "acme/docs#4".into(), "acme/shop#7".into()]), "shop#61, docs#4 and shop#7");
         assert_eq!(in_numbers(&["acme/shop#61".into()]), "#61");
+    }
+
+    /// A message that has other words for a merge: the PRs in the same sentence wait, and no others.
+    #[test]
+    fn a_message_holds_the_pr_that_it_says_can_go_in() {
+        let one = |n: u64, state: &str| Pr { repo: "acme/shop".into(), state: state.into(), ..pr(n, "dev", "t7", "Shop", "passing") };
+        let all = [one(60, "merged"), one(61, "open"), one(62, "open")];
+        let of = |kind: Kind, message: &str| Decision { kind, title: "Shall I go on?".into(), detail: message.into(), space: Some("Shop".into()), sessions: vec![Who::new("t7", "web")], ..Default::default() };
+        let means = |d: &Decision| d.merges_meant(&all).iter().map(|p| p.number).collect::<Vec<_>>();
+        for (message, holds) in [
+            ("#61 can land now.", vec![61]),
+            ("PR #61\ncan land now.", vec![61]),
+            ("## PR #61 is good to go into dev\nThe doors are painted.", vec![61]),
+            ("#61 can\nland now.", vec![61]),
+            ("## PR #61\nThe paint goes into main next week.", vec![]),
+            ("- the notes\n- https://github.com/acme/shop/pull/61 can go in\n- the shed", vec![61]),
+            ("| #61 | ready to land |\n| #62 | a draft |", vec![61]),
+            ("```\ncargo test\n```\n#61 can land now.", vec![61]),
+            ("test result: ok\n```\n#61 can land now.", vec![61]),
+            // In already, or not known: that one alone would wait.
+            ("#60 is in dev now.", vec![]),
+            ("#60 is in dev now, #61 comes next.", vec![61]),
+            ("#99 is in main since Monday.", vec![]),
+            // The words and the PR are in two sentences, or in a command.
+            ("#61 is still a draft. The paint goes into main next week.", vec![]),
+            ("What is done:\n- #61 is up\n- the notes are in main\n- the shed is ready to ship", vec![]),
+            ("| #61 | a draft |\n| the shed | in main |", vec![]),
+            ("I wrote it down:\n```\necho '#61 is up, the rest is in main' >> notes.md\n```", vec![]),
+        ] {
+            let d = of(Kind::Question, message);
+            assert_eq!(means(&d), holds, "{message}");
+            assert!(d.speaks_of_a_merge() || holds.is_empty(), "{message}");
+            assert!(d.merge_made(&all).is_empty(), "{message}");
+        }
+        assert_eq!(means(&of(Kind::Permission, "echo '#61 is up, the rest is in main' >> notes.md")), Vec::<u64>::new());
+        // One that comes later waits too, and one that is in by then no more.
+        let mut b = Book { open: vec![Decision { hold: Some(Hold { by: "mac".into(), since_ms: 5, ..Default::default() }), ..of(Kind::Question, "#61 can land now.") }], ..Default::default() };
+        for (prs, held) in [(&all[2..], false), (&all[..], true), (&[one(61, "merged")][..], false)] {
+            b.look_up_held(prs);
+            assert_eq!((b.open[0].holds(&prs[prs.len() - 1]), b.open[0].held_keys().is_empty()), (false, !held));
+        }
     }
 
     /// It is looked up again: a PR that comes later is held too, one that isn't known for a while stays, one that is
