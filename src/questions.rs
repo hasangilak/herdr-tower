@@ -225,12 +225,33 @@ pub fn same_tab(a: &Tab, b: &Tab) -> bool {
 /// `new` is `old`'s dialog read again: the same session, kind and tabs (by
 /// title), whatever more is known of their questions now. A menu (a
 /// permission, a plan, Codex's approval) is about one command or plan: the
-/// next one, after the user answered this one in the terminal, is another.
+/// next one, after the user answered this one in the terminal, is another,
+/// also when the lines that show of it are the same (`another_command`).
 pub fn redrawn(old: &QuestionSet, new: &QuestionSet) -> bool {
     old.session == new.session
         && old.kind == new.kind
         && old.tabs.iter().map(|t| &t.title).eq(new.tabs.iter().map(|t| &t.title))
-        && (old.kind == "claude-ask" || same_words(&old.detail, &new.detail))
+        && (old.kind == "claude-ask" || same_words(&old.detail, &new.detail) && !another_command(old, new))
+}
+
+/// The whole command of both is known, and it isn't the same. (A prompt too
+/// tall for its terminal shows only its end, and two can end the same.)
+pub fn another_command(a: &QuestionSet, b: &QuestionSet) -> bool {
+    !a.command.is_empty() && !b.command.is_empty() && a.command != b.command
+}
+
+/// An answer given to `old` is for the command `new` asks about, as far as
+/// both can be read. Where one of them isn't known, by the lines that show:
+/// the same but for the countdown, and not one more. In doubt it isn't: it is
+/// given again then, to what shows.
+pub fn same_command(old: &QuestionSet, new: &QuestionSet) -> bool {
+    match (old.command.is_empty(), new.command.is_empty()) {
+        _ if old.kind == "claude-ask" => true,
+        (false, false) => old.command == new.command,
+        // (Only its end was there to read for whoever answered, and all of it is now: they see that first.)
+        (true, false) if new.cut => false,
+        _ => steady(&old.detail).trim() == steady(&new.detail).trim(),
+    }
 }
 
 /// Two readings of a prompt say the same but for its countdown.
@@ -259,11 +280,11 @@ pub fn same_dialog(old: &QuestionSet, new: &QuestionSet) -> bool {
     redrawn(old, new) && (old.kind != "claude-ask" || old.tabs.iter().zip(&new.tabs).all(|(a, b)| unread(a, b) || no_options(a, b) || same_tab(a, b)))
 }
 
-/// Answers given to `old` are good for `new`: it is the same dialog and every
-/// tab they answer asks just what it asked (so nobody answers a question
-/// they didn't see).
+/// Answers given to `old` are good for `new`: it is the same dialog, about the
+/// same command, and every tab they answer asks just what it asked (so nobody
+/// answers a question they didn't see).
 pub fn answers_still_fit(old: &QuestionSet, new: &QuestionSet, answers: &[Answer]) -> bool {
-    redrawn(old, new) && answers.iter().all(|a| matches!((old.tabs.get(a.tab), new.tabs.get(a.tab)), (Some(o), Some(n)) if same_tab(o, n)))
+    redrawn(old, new) && same_command(old, new) && answers.iter().all(|a| matches!((old.tabs.get(a.tab), new.tabs.get(a.tab)), (Some(o), Some(n)) if same_tab(o, n)))
 }
 
 // ---- reading the screen ----
@@ -7987,7 +8008,7 @@ mod file_risk {
 /// Claude Code's countdown ("will automatically block this request in 1:41")
 /// ticks every second: still the same dialog, its answer typed in once.
 #[cfg(test)]
-mod countdown {
+pub(crate) mod countdown {
     use super::*;
 
     /// A permission prompt on screen, as Herdr reads it, `secs` left on its countdown.
@@ -8018,7 +8039,7 @@ mod countdown {
     }
 
     /// The countdown as Claude Code 2.1.357 draws it in a terminal of 144, 70 and 44 columns.
-    const DRAWN: [&str; 3] = [
+    pub(crate) const DRAWN: [&str; 3] = [
         " ⚠ Claude Code will automatically block this request in 1:41, to avoid holding up an unattended session\n",
         " ⚠ Claude Code will automatically block this request in 1:41, to\n avoid holding up an unattended session\n",
         " ⚠ Claude Code will automatically block\n this request in 1:41, to avoid holding up\n an unattended session\n",
@@ -8141,7 +8162,7 @@ mod countdown {
 
     /// A command of `n` lines (`line`: its line `i`) in a terminal of 24 rows, its countdown drawn like `ends` ("": gone):
     /// only the end of it shows, and one line more of its start for each row that is free (2.1.357).
-    fn tall(n: usize, line: &dyn Fn(usize) -> String, ends: &str) -> String {
+    pub(crate) fn tall(n: usize, line: &dyn Fn(usize) -> String, ends: &str) -> String {
         let (rule, dash) = ("─".repeat(100), "╌".repeat(100));
         let command = (1..=n).map(|i| format!(" │ {}\n", line(i))).collect::<String>();
         let ends = if ends.is_empty() { String::new() } else { format!("\n{ends}") };
@@ -8157,7 +8178,7 @@ mod countdown {
     }
 
     /// Too tall for its terminal, a prompt shows more of its start once its countdown is gone: the same prompt, whose card
-    /// goes on and whose answer goes in. Another line in it is another prompt all the same.
+    /// goes on and whose answer goes in where its command is known. Another line in it is another prompt all the same.
     #[test]
     fn a_tall_prompt_whose_countdown_goes_is_no_other_prompt() {
         // (From all of it to none of its start: with 7 lines its header is there, with 9 only once the countdown is gone.)
@@ -8166,7 +8187,9 @@ mod countdown {
             let what = format!("{n} lines, {lines}");
             assert!(withdraws_ms(&counts).is_some() && withdraws_ms(&gone).is_none(), "{what}");
             assert!(redrawn(&counts, &gone) && same_dialog(&counts, &gone) && redrawn(&gone, &counts), "{what}: {}\n--\n{}", counts.detail, gone.detail);
-            assert!(answers_still_fit(&counts, &gone, &[Answer { tab: 0, choice: json!(0), attachments: vec![] }]), "{what}");
+            let (yes, known) = ([Answer { tab: 0, choice: json!(0), attachments: vec![] }], |s: &QuestionSet| QuestionSet { command: "make".into(), ..s.clone() });
+            assert!(answers_still_fit(&known(&counts), &known(&gone), &yes), "{what}");
+            assert_eq!(answers_still_fit(&counts, &gone, &yes), steady(&counts.detail) == gone.detail, "{what}: more of it shows than there was to read");
             assert_eq!(chosen_on_screen(&counts, &tall(n, &step, "")), None, "{what}");
             // The same length, and one of the lines that show both times is another; one more under them; the warning gone.
             let last = |i: usize| if i == n { "rm -rf build".to_string() } else { step(i) };
@@ -8398,5 +8421,38 @@ mod countdown {
         let set = build("t1p9", "app", false, &parse_screen(&Cursor(Ticking { secs: 91, gone: false, keys: vec![] }, false).read()).unwrap(), None, "", "");
         drive(&mut term, &set, &[Answer { tab: 0, choice: json!(0), attachments: vec![] }], true).expect("typed into the open dialog");
         assert_eq!(term.0.keys, ["1", "enter"]);
+    }
+
+    /// The end of two commands can be the same, and all that shows of them: what tells them apart then is the command
+    /// itself, where it is known. Where it isn't, an answer goes by the lines: the same ones but for the countdown.
+    #[test]
+    fn an_answer_is_only_for_the_command_it_was_given_for() {
+        let yes = [Answer { tab: 0, choice: json!(0), attachments: vec![] }];
+        let known = |n: usize, first: &str, ends: &str| {
+            let line = |i: usize| if i == 1 { first.to_string() } else { step(i) };
+            let mut set = read(&tall(n, &line, ends));
+            let command = (1..=n).map(line).collect::<Vec<_>>().join("\n");
+            set_command(&mut set, crate::calls::Call { command, dir: "/tmp/shop".into(), ..Default::default() });
+            set
+        };
+        let unknown = |set: &QuestionSet| QuestionSet { command: String::new(), ..set.clone() };
+        for (n, was, is) in (24..40).flat_map(|n| [("", ""), ("", DRAWN[0]), (DRAWN[0], ""), (DRAWN[1], DRAWN[1])].map(|(a, b)| (n, a, b))) {
+            let what = format!("{n} lines, {was:?}, then {is:?}");
+            let (one, again, other) = (known(n, "node scripts/list.js", was), known(n, "node scripts/list.js", is), known(n, "rm -rf build", is));
+            let counted = (was.is_empty(), is.is_empty());
+            assert!(one.cut && other.cut && same_words(&one.detail, &other.detail), "{what}: nothing on the screen tells them apart");
+            assert!(another_command(&one, &other) && !redrawn(&one, &other) && !same_dialog(&one, &other) && !answers_still_fit(&one, &other, &yes), "{what}");
+            assert!(redrawn(&one, &again) && same_dialog(&one, &again) && answers_still_fit(&one, &again, &yes), "{what}");
+            // One of them isn't known: the same prompt read again, for all anybody can tell. An answer goes in where not
+            // one line more shows, and never once all of it is there to read.
+            let lines = counted.0 == counted.1;
+            assert_eq!(answers_still_fit(&one, &unknown(&again), &yes), lines, "{what}");
+            assert_eq!(answers_still_fit(&unknown(&one), &unknown(&again), &yes), lines, "{what}");
+            assert!(!answers_still_fit(&unknown(&one), &again, &yes), "{what}");
+            assert!(redrawn(&one, &unknown(&again)) && redrawn(&unknown(&one), &again), "{what}: its card goes on");
+        }
+        // One that shows whole: its lines say all of it.
+        let whole = known(3, "node scripts/list.js", "");
+        assert!(!whole.cut && answers_still_fit(&unknown(&whole), &whole, &yes));
     }
 }
