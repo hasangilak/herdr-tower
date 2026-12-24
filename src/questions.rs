@@ -25,7 +25,7 @@ mod dialog;
 
 #[cfg(test)]
 pub(crate) use dialog::tests as dialog_tests;
-pub use dialog::{asked_on, unmatched};
+pub use dialog::{asked_on, one_of_them, unmatched};
 use unicode_width::UnicodeWidthStr;
 use std::time::Duration;
 
@@ -723,16 +723,26 @@ fn bash_block(lines: &[&str]) -> Option<String> {
 
 // ---- the session's transcript ----
 
-/// The questions of the last `AskUserQuestion` call that has no answer yet.
-pub fn transcript_questions(jsonl: &str) -> Option<Vec<Tab>> {
-    let mut pending: Option<(String, Value)> = None;
+/// The questions of a session's open `AskUserQuestion` call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Asked {
+    pub tabs: Vec<Tab>,
+    /// Its message has another call with no result yet: a command whose prompt can stand in front of the question.
+    pub beside: bool,
+}
+
+/// The questions of the last `AskUserQuestion` call that has no answer yet (of more in one message: the first, which
+/// is the one that shows).
+pub fn transcript_questions(jsonl: &str) -> Option<Asked> {
+    let mut pending: Vec<(String, Value)> = vec![];
+    let mut others: Vec<(String, Value)> = vec![];
     let mut by = Value::Null;
     for line in jsonl.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
         let message = &v["message"];
         // It waits for its answer: the session's next message, or its next prompt, is after that. (One that was
         // killed with the question open never wrote an answer.)
-        if pending.is_some() && v["isSidechain"] != true {
+        if !pending.is_empty() && v["isSidechain"] != true {
             let text = || message["content"].is_string() || message["content"].as_array().is_some_and(|a| a.iter().any(|b| b["type"] == "text"));
             let next = match v["type"].as_str() {
                 Some("assistant") => !by.is_null() && !message["id"].is_null() && message["id"] != by,
@@ -740,26 +750,30 @@ pub fn transcript_questions(jsonl: &str) -> Option<Vec<Tab>> {
                 _ => false,
             };
             if next {
-                pending = None;
+                pending.clear();
             }
         }
         let Some(content) = message["content"].as_array() else { continue };
         for c in content {
             match c["type"].as_str() {
                 Some("tool_use") if c["name"] == "AskUserQuestion" => {
-                    by = message["id"].clone();
-                    pending = Some((c["id"].as_str().unwrap_or("").to_string(), c["input"].clone()));
-                }
-                Some("tool_result") => {
-                    if pending.as_ref().is_some_and(|(id, _)| c["tool_use_id"].as_str() == Some(id)) {
-                        pending = None;
+                    if message["id"].is_null() || message["id"] != by {
+                        pending.clear();
                     }
+                    by = message["id"].clone();
+                    pending.push((c["id"].as_str().unwrap_or("").to_string(), c["input"].clone()));
+                }
+                Some("tool_use") if v["isSidechain"] != true => others.push((c["id"].as_str().unwrap_or("").to_string(), message["id"].clone())),
+                Some("tool_result") => {
+                    let open = |id: &str| c["tool_use_id"].as_str() != Some(id);
+                    pending.retain(|(id, _)| open(id));
+                    others.retain(|(id, _)| open(id));
                 }
                 _ => {}
             }
         }
     }
-    let (_, input) = pending?;
+    let (_, input) = pending.into_iter().next()?;
     let tabs: Vec<Tab> = input["questions"]
         .as_array()?
         .iter()
@@ -782,7 +796,7 @@ pub fn transcript_questions(jsonl: &str) -> Option<Vec<Tab>> {
             ..Default::default()
         })
         .collect();
-    (!tabs.is_empty()).then_some(tabs)
+    (!tabs.is_empty()).then(|| Asked { tabs, beside: others.iter().any(|(_, message)| *message == by) })
 }
 
 /// The transcript of the Claude Code process `pid`: its session file (in
@@ -1169,10 +1183,15 @@ pub fn moved_on(set: &QuestionSet, text: &str) -> bool {
 }
 
 /// Which tabs `now` has answered, where its screen doesn't say: as `was`, the
-/// same dialog, had it.
+/// same dialog, had it. One that was on the screen before isn't "only there"
+/// for a look that doesn't show it (half drawn, something in front of it):
+/// each key looks for itself.
 pub fn keep_ticks(now: &mut QuestionSet, was: &QuestionSet) {
     if !now.ticks_unknown {
         return;
+    }
+    if only_there(now) && was.kind == now.kind && !was.cut {
+        (now.cut, now.current_tab) = (false, was.current_tab);
     }
     for (t, was) in now.tabs.iter_mut().zip(&was.tabs).filter(|(t, was)| !t.answered && was.answered) {
         (t.answered, t.answer) = (true, was.answer.clone());
@@ -6093,7 +6112,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_transcript_has_the_whole_set() {
-        let tabs = transcript_questions(&fixture("claude-ask-transcript.jsonl")).unwrap();
+        let tabs = transcript_questions(&fixture("claude-ask-transcript.jsonl")).unwrap().tabs;
         assert_eq!(tabs.len(), 3);
         assert_eq!((tabs[1].title.as_str(), tabs[1].multi, tabs[1].options.len()), ("Features", true, 3));
         assert_eq!(tabs[2].options[1].label, "Fly (containers)");
@@ -7707,7 +7726,7 @@ pub(crate) mod tests {
     /// What the user chose in a dialog they answered in the terminal, as the screen shows it after.
     #[test]
     fn what_was_chosen_in_the_terminal_reads_off_the_screen() {
-        let tabs = transcript_questions(&fixture("claude-ask-transcript.jsonl")).unwrap();
+        let tabs = transcript_questions(&fixture("claude-ask-transcript.jsonl")).unwrap().tabs;
         let screen = parse_screen(&fixture("claude-ask-tab1.txt")).unwrap();
         let ask = build("t1", "qfix ask", false, &screen, Some(tabs), "", "");
         assert_eq!(
@@ -7732,7 +7751,7 @@ pub(crate) mod tests {
     // ---- a dialog answered in the terminal, tab by tab ----
 
     fn four_tabs() -> Vec<Tab> {
-        let mut tabs = transcript_questions(&fixture("claude-ask-transcript.jsonl")).unwrap();
+        let mut tabs = transcript_questions(&fixture("claude-ask-transcript.jsonl")).unwrap().tabs;
         tabs.push(Tab {
             title: "Region".into(),
             question: "Which region should it run in?".into(),
@@ -7786,7 +7805,7 @@ pub(crate) mod tests {
     /// What the screen shows of the answers given in the terminal: the review lists them, a multi-choice tab its ticks.
     #[test]
     fn answers_given_in_the_terminal_read_off_the_dialog() {
-        let tabs = transcript_questions(&fixture("claude-ask-transcript.jsonl")).unwrap();
+        let tabs = transcript_questions(&fixture("claude-ask-transcript.jsonl")).unwrap().tabs;
         let review = build("t1", "web", false, &parse_screen(&fixture("claude-ask-review-tagged.txt")).unwrap(), Some(tabs.clone()), "", "");
         let got: Vec<(bool, &str)> = review.tabs.iter().map(|t| (t.answered, t.answer.as_str())).collect();
         assert_eq!(got, [(false, ""), (true, "Search (full text)"), (true, "Railway, with a staging app and preview deploys per PR")]);

@@ -9,7 +9,7 @@ pub(crate) fn fixture(name: &str) -> String {
 pub(crate) fn asked(name: &str) -> Vec<Tab> {
     let input = json!({ "questions": serde_json::from_str::<Value>(&fixture(&format!("{name}.json"))).unwrap() });
     let line = json!({ "type": "assistant", "message": { "id": "m1", "content": [{ "type": "tool_use", "id": "a", "name": "AskUserQuestion", "input": input }] } });
-    transcript_questions(&line.to_string()).unwrap()
+    transcript_questions(&line.to_string()).unwrap().tabs
 }
 
 fn one_of(tabs: &[Tab], i: usize) -> Vec<Tab> {
@@ -180,6 +180,20 @@ fn a_question_is_open_until_its_session_goes_on() {
     assert!(open(&[&first]) && open(&[&first, &beside, &done]) && open(&[&beside, &first, &helper, &own]));
     assert!(!open(&[&first, &next]) && !open(&[&first, &on]) && !open(&[&first, &beside, &next]));
     assert!(open(&[&first, &next, &ask("m3")]), "asked again");
+    // A command of the same message can have its prompt up first, until it has run; one of another message can't.
+    let beside_it = |rows: &[&Value]| transcript_questions(&rows.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n")).unwrap().beside;
+    assert!(beside_it(&[&first, &beside]) && beside_it(&[&beside, &first]));
+    assert!(!beside_it(&[&first]) && !beside_it(&[&first, &beside, &done]) && !beside_it(&[&beside, &ask("m2")]));
+    let helpers = json!({ "type": "assistant", "isSidechain": true, "message": beside["message"] });
+    assert!(!beside_it(&[&first, &helpers]));
+    // Two calls in one message: the first one shows, then the other.
+    let mut second = ask("m1");
+    (second["message"]["content"][0]["id"], second["message"]["content"][0]["input"]["questions"][0]["header"]) = (json!("c"), json!("When"));
+    let shows = |rows: &[&Value]| transcript_questions(&rows.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n")).map(|a| a.tabs[0].title.clone());
+    let answered = |id: &str| json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": id, "content": "x" }] } });
+    assert_eq!(shows(&[&first, &second]).as_deref(), Some("Paint"));
+    assert_eq!(shows(&[&first, &second, &answered("a")]).as_deref(), Some("When"));
+    assert_eq!(shows(&[&first, &second, &answered("a"), &answered("c")]), None);
 }
 
 // ---- typing ----

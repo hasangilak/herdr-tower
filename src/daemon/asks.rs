@@ -1746,13 +1746,12 @@ impl Asks {
             // have no question), and the set's id changes once the rest is. It
             // isn't shown, nor given to the brain, until it is whole (or after a
             // few seconds, as much as there is).
-            // (Nor while Herdr says that it is a question, and the screen doesn't show it: half drawn, or
-            // a look the tower doesn't know.)
-            for tries in 0..10 {
+            // (Nor while the screen doesn't show the question there is: half drawn, or a look the tower
+            // doesn't know. That one goes to the user and stays theirs, so it is no rash word.)
+            for _ in 0..10 {
                 let soon = match (me.looks)(&address) {
-                    Shown::Dialog(s) if questions::only_there(&s) => tries < 3,
-                    Shown::Dialog(s) => s.kind == "claude-ask" && !s.exact,
-                    Shown::Unread(t) => tries < 3 && asks_a_question(&t["status"]),
+                    Shown::Dialog(s) => s.kind == "claude-ask" && (!s.exact || questions::only_there(&s)),
+                    Shown::Unread(t) => asks_a_question(&t["status"]),
                     _ => false,
                 };
                 if !soon {
@@ -2503,8 +2502,8 @@ impl Asks {
                     if set.command.is_empty() {
                         (set.command, set.dir, set.held, set.own) = (o.command.clone(), o.dir.clone(), o.held.clone(), o.own.clone());
                     }
-                    set.reason = questions::reason_now(&set, &set.reason);
                     questions::keep_ticks(&mut set, o);
+                    set.reason = questions::reason_now(&set, &set.reason);
                     (set.does, set.reading) = (o.does.clone(), o.reading);
                     // What a tab was answered with stays known after the screen stops showing it.
                     for (t, was) in set.tabs.iter_mut().zip(&o.tabs) {
@@ -3915,9 +3914,10 @@ impl Asks {
         }
         let address = known.as_ref().map(|s| s.session.clone()).unwrap_or_else(|| target.to_string());
         let mut shown = (self.looks)(&address);
-        // (Its command isn't found this time: it may be in the transcript in a moment.)
+        // (Its command isn't found this time: it may be in the transcript in a moment. Or the screen doesn't show the
+        // question it showed before.)
         for _ in 0..FIND_AGAIN {
-            let lost = |k: &QuestionSet| matches!(&shown, Shown::Dialog(n) if questions::command_lost(k, n));
+            let lost = |k: &QuestionSet| matches!(&shown, Shown::Dialog(n) if questions::command_lost(k, n) || questions::only_there(n) && !questions::only_there(k));
             if !known.as_ref().is_some_and(lost) {
                 break;
             }
@@ -4674,27 +4674,25 @@ fn asks_a_question(status: &Value) -> bool {
 /// Whether it is a question comes from there and from `status` (Herdr's), before any word on the screen: a question
 /// never becomes a permission, however its dialog looks. Matched to the screen, it is answered from here; else it
 /// shows whole, to be answered in the session. `covered`: something of the user's stands in front of it (a side chat).
-/// A command of the same message can have its own prompt up first, with the question still to come: that one is it
-/// when it reads as one and Herdr doesn't speak of a question.
+/// While the question is open, a permission's prompt is one only if it asks nothing the question does ("Do you want
+/// to …?" with other words: a helper's too), or if its message has a command that waits as well and Herdr says so.
 fn claudes_dialog(
     text: &str,
     status: &Value,
     failover: bool,
-    asked: impl FnOnce() -> Option<Vec<questions::Tab>>,
+    asked: impl FnOnce() -> Option<questions::Asked>,
     covered: impl FnOnce() -> bool,
 ) -> Option<(questions::Screen, Option<Vec<questions::Tab>>)> {
     let screen = dialog_on(text, failover);
     let its = asks_a_question(status);
     let kind = screen.as_ref().map_or("", |s| s.kind.as_str());
     let prompt = matches!(kind, "permission" | "plan");
-    if prompt && !its {
-        return screen.map(|s| (s, None));
-    }
     let approves = status["kind"] == "permission" || status["msg"].as_str().is_some_and(|m| m.trim_start().starts_with("approve "));
     match asked() {
-        Some(tabs) => match questions::asked_on(text, &tabs) {
+        Some(questions::Asked { tabs, beside }) => match questions::asked_on(text, &tabs) {
             Some(s) => Some((s, Some(tabs))),
-            None if approves && !its => screen.map(|s| (s, None)),
+            None if !its && prompt && screen.as_ref().is_some_and(|s| !questions::one_of_them(&s.question, &tabs)) => screen.map(|s| (s, None)),
+            None if !its && approves && beside => screen.map(|s| (s, None)),
             None if covered() => None,
             None => Some((questions::unmatched(&tabs), Some(tabs))),
         },
@@ -11993,7 +11991,7 @@ pub(super) mod tests {
     #[test]
     fn a_dialog_read_again_tab_by_tab_follows_and_keeps_its_answers() {
         let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
-        let tabs = questions::transcript_questions(&fixture("claude-ask-transcript.jsonl")).unwrap();
+        let tabs = questions::transcript_questions(&fixture("claude-ask-transcript.jsonl")).unwrap().tabs;
         let read = |name: &str| {
             let mut s = questions::build("t21", "web", false, &questions::parse_screen(&fixture(name)).unwrap(), Some(tabs.clone()), "", "");
             s.at_ms = crate::history::now_ms();

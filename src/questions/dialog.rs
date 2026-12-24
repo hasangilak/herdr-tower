@@ -195,6 +195,11 @@ fn asks(on_screen: &str, tab: &Tab) -> bool {
     same_question(on_screen, &tab.question) || (letters(on_screen).chars().count() >= 8 && letters(on_screen) == letters(&tab.question))
 }
 
+/// Whether `question`, as a screen shows it, is one of `asked`.
+pub fn one_of_them(question: &str, asked: &[Tab]) -> bool {
+    asked.iter().any(|t| asks(question, t))
+}
+
 /// A long question of which only the end shows, its tabs out of sight with its start: found by that end and its
 /// options, when they are of one tab only.
 fn end_of(lines: &[&str], asked: &[Tab]) -> Option<Screen> {

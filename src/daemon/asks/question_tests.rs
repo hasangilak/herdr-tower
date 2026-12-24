@@ -19,6 +19,17 @@ fn says(kind: &str) -> Value {
     }
 }
 
+/// A question put as a permission is, in a look nobody knows: `prompt_screen`'s words over it, and it is no permission.
+#[test]
+fn a_question_with_a_prompts_words_is_no_prompt() {
+    let screen = questions::parse_screen(&prompt_screen()).unwrap();
+    let tabs = vec![questions::Tab { title: "Go".into(), question: screen.question.clone(), options: asked("three")[0].options.clone(), ..Default::default() }];
+    for (says_it, beside, kind) in [("", false, "claude-ask"), ("permission", false, "claude-ask"), ("question", true, "claude-ask"), ("", true, "claude-ask"), ("permission", true, "claude-permission")] {
+        let (s, tabs) = claudes_dialog(&prompt_screen(), &says(says_it), false, || Some(questions::Asked { tabs: tabs.clone(), beside }), || false).unwrap();
+        assert_eq!(questions::build("t21", "shed", false, &s, tabs, "", "").kind, kind, "{says_it}, {beside}");
+    }
+}
+
 /// Another look, as no Claude Code has drawn it so far: no tabs, no numbers' places, other key hints.
 const NEXT_LOOK: &str = "────────────────────\n Claude would like to know (1 of 3)\n\n Which colour should the garden gate get?\n\n ❯ 1. Dark green (Recommended)\n   2. Sea blue\n   3. Leave it\n\n enter to choose · esc to cancel\n";
 
@@ -28,30 +39,34 @@ const NEXT_LOOK: &str = "──────────────────�
 fn an_open_question_is_told_from_the_transcript_before_the_screen() {
     let three = asked("three");
     let odd = "Something is drawn here that nobody knows.\n".to_string();
-    // (What shows; what Herdr says; is a question open; something in front) -> (kind, all known, only to be answered there).
+    // (What shows; what Herdr says; is a question open, and a command of its message; something in front) -> (kind, all known, only to be answered there).
     let ask = |there: bool| Some(("claude-ask", true, there));
     let only_seen = Some(("claude-ask", false, false));
     let prompt = Some(("claude-permission", false, false));
     for (what, text, says_it, open, covered, want) in [
-        ("the newer look", screen("tools"), "question", true, false, ask(false)),
-        ("Herdr says nothing of it", screen("tools"), "", true, false, ask(false)),
-        ("Herdr is a step behind", screen("tools"), "permission", true, false, ask(false)),
-        ("a question put as a permission is", screen("first"), "question", true, false, ask(false)),
-        ("the next look", NEXT_LOOK.into(), "question", true, false, ask(true)),
-        ("the next look, and Herdr says nothing of it", NEXT_LOOK.into(), "", true, false, ask(true)),
-        ("half drawn", odd.clone(), "question", true, false, ask(true)),
-        ("nothing at all", String::new(), "question", true, false, ask(true)),
-        ("other words in the dialog", screen("first").replace("garden gate", "front door"), "question", true, false, ask(true)),
-        ("a side chat in front of it", odd.clone(), "question", true, true, None),
-        ("not in the transcript yet", screen("tools"), "question", false, false, only_seen),
-        ("not in the transcript yet, in the next look", NEXT_LOOK.into(), "question", false, false, None),
-        ("a command of the same message comes first", prompt_screen(), "permission", true, false, prompt),
-        ("Herdr says nothing of that prompt", prompt_screen(), "", true, false, prompt),
-        ("a prompt after a question that is over", prompt_screen(), "question", false, false, prompt),
-        ("a permission in a look nobody knows, a question to come", NEXT_LOOK.into(), "permission", true, false, prompt),
-        ("a menu, no question anywhere", NEXT_LOOK.into(), "", false, false, prompt),
+        ("the newer look", screen("tools"), "question", "alone", false, ask(false)),
+        ("Herdr says nothing of it", screen("tools"), "", "alone", false, ask(false)),
+        ("Herdr is a step behind", screen("tools"), "permission", "alone", false, ask(false)),
+        ("a question put as a permission is", screen("first"), "question", "alone", false, ask(false)),
+        ("the next look", NEXT_LOOK.into(), "question", "alone", false, ask(true)),
+        ("the next look, and Herdr says nothing of it", NEXT_LOOK.into(), "", "alone", false, ask(true)),
+        ("half drawn", odd.clone(), "question", "alone", false, ask(true)),
+        ("nothing at all", String::new(), "question", "alone", false, ask(true)),
+        ("other words in the dialog", screen("first").replace("garden gate", "front door"), "question", "alone", false, ask(true)),
+        ("a side chat in front of it", odd.clone(), "question", "alone", true, None),
+        ("not in the transcript yet", screen("tools"), "question", "none", false, only_seen),
+        ("not in the transcript yet, in the next look", NEXT_LOOK.into(), "question", "none", false, None),
+        ("a command of the same message comes first", prompt_screen(), "permission", "beside", false, prompt),
+        ("Herdr says nothing of that prompt", prompt_screen(), "", "beside", false, prompt),
+        ("a prompt after a question that is over", prompt_screen(), "question", "none", false, prompt),
+        ("a permission in a look nobody knows, a question to come", NEXT_LOOK.into(), "permission", "beside", false, prompt),
+        ("the next look, and Herdr is a step behind", NEXT_LOOK.into(), "permission", "alone", false, ask(true)),
+        ("the next look with a command to come, which Herdr hasn't heard of", NEXT_LOOK.into(), "", "beside", false, ask(true)),
+        ("a helper's command, and no other of its message", prompt_screen(), "permission", "alone", false, prompt),
+        ("a menu, no question anywhere", NEXT_LOOK.into(), "", "none", false, prompt),
     ] {
-        let got = claudes_dialog(&text, &says(says_it), false, || open.then(|| three.clone()), || covered).map(|(s, tabs)| questions::build("t21", "shed", false, &s, tabs, "", ""));
+        let of = |tabs: &Vec<questions::Tab>, beside: bool| questions::Asked { tabs: tabs.clone(), beside };
+        let got = claudes_dialog(&text, &says(says_it), false, || (open != "none").then(|| of(&three, open == "beside")), || covered).map(|(s, tabs)| questions::build("t21", "shed", false, &s, tabs, "", ""));
         assert_eq!(got.as_ref().map(|s| (s.kind.as_str(), s.exact, questions::only_there(s))), want, "{what}");
         if let Some(s) = got.filter(|s| s.exact) {
             assert!(s.tabs.iter().zip(&three).all(|(a, b)| questions::same_tab(a, b)) && s.tabs.len() == 3, "{what}: every tab, with its options");
@@ -72,7 +87,7 @@ fn asking(first: &str) -> (Asks, super::super::decisions::Decisions, Shows, Arc<
     a.looks = Arc::new(move |_: &str| {
         let (text, says_it) = s.lock().unwrap().clone();
         let status = says(says_it);
-        match claudes_dialog(&text, &status, false, || Some(asked("three")), || false) {
+        match claudes_dialog(&text, &status, false, || Some(questions::Asked { tabs: asked("three"), beside: false }), || false) {
             Some((s, tabs)) => Shown::Dialog(Box::new(QuestionSet { at_ms: crate::history::now_ms(), ..questions::build("t21", "shed", false, &s, tabs, "", "") })),
             None => Shown::Unread(json!({ "status": status })),
         }
@@ -119,6 +134,25 @@ fn the_answers_out_of_sight_stay_known() {
     assert_eq!((now.id.as_str(), now.tabs[0].answered, now.tabs[1].answered, now.tabs[1].answer.as_str()), (first.id.as_str(), false, true, "In March"));
 }
 
+/// It can take a while until the screen shows the question (a busy computer): the brain still hears of it first.
+#[test]
+fn a_question_that_is_slow_to_show_goes_to_the_brain_first() {
+    let (mut a, _d, shows, told, user) = asking(NEXT_LOOK);
+    let (looks, left) = (a.looks.clone(), Arc::new(AtomicU64::new(0)));
+    let l = left.clone();
+    a.looks = Arc::new(move |address: &str| {
+        if l.fetch_add(1, Ordering::SeqCst) == 4 {
+            shows.lock().unwrap().0 = screen("first");
+        }
+        looks(address)
+    });
+    a.seen("t21", &json!({ "address": "t21", "status": says("question") }), &SessionStatus::Blocked);
+    super::tests::until("the brain hears of it", || !told.lock().unwrap().is_empty());
+    let set = a.list().remove(0);
+    assert_eq!((set.kind.as_str(), set.cut, set.state.decision.clone(), left.load(Ordering::SeqCst)), ("claude-ask", false, Decision::Deciding, 6));
+    assert!(user.lock().unwrap().is_empty());
+}
+
 /// A look the tower doesn't know: the card has the whole question and says where it can be answered; nothing is pressed.
 /// Once the screen can be matched, it is a card as any other.
 #[test]
@@ -141,6 +175,30 @@ fn a_question_in_an_unknown_look_shows_whole_and_says_where_to_answer_it() {
     shows.lock().unwrap().0 = screen("first");
     let now = a.refresh("t21").unwrap();
     assert_eq!((now.id.as_str(), now.cut, now.state.decision.clone(), now.reason.as_str()), (set.id.as_str(), false, Decision::Escalated, "it needs your call"));
+}
+
+/// What was on the screen once stays answerable: a look that doesn't show it (half drawn, something in front) takes it
+/// neither from the brain nor from the card, and an answer looks again.
+#[test]
+fn one_look_that_misses_it_changes_nothing() {
+    let (mut a, _d, shows, told, user) = asking(&screen("tools"));
+    let set = a.refresh("t21").unwrap();
+    shows.lock().unwrap().0 = NEXT_LOOK.into();
+    let now = a.refresh("t21").unwrap();
+    assert_eq!((now.id.as_str(), now.cut, now.current_tab, now.state.decision.clone()), (set.id.as_str(), false, 1, Decision::Deciding));
+    assert!(user.lock().unwrap().is_empty());
+    super::tests::until("the brain heard of it", || told.lock().unwrap().len() == 1);
+    let term = Arc::new(Mutex::new(Dialog::new(&asked("three"))));
+    let (t, looks, left) = (term.clone(), a.looks.clone(), Arc::new(AtomicU64::new(0)));
+    a.keys = Arc::new(move |_: &str| Box::new(Terminal(t.clone())));
+    a.looks = Arc::new(move |address: &str| {
+        if left.fetch_add(1, Ordering::SeqCst) == 1 {
+            shows.lock().unwrap().0 = screen("first");
+        }
+        looks(address)
+    });
+    a.answer(&set.id, &all(), true).unwrap();
+    assert_eq!(term.lock().unwrap().sent.clone().unwrap(), ALL);
 }
 
 struct Terminal(Arc<Mutex<Dialog>>);
