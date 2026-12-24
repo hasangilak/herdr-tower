@@ -166,7 +166,7 @@ fn a_question_in_an_unknown_look_shows_whole_and_says_where_to_answer_it() {
     assert!(told.lock().unwrap().is_empty(), "there is nothing the brain could press");
     let card = d.listed(None, false)["decisions"][0].clone();
     assert_eq!((card["kind"].as_str(), card["title"].as_str()), (Some("question"), Some("Which colour should the garden gate get? (and 2 more)")));
-    assert_eq!((card["why"].as_str(), card["question_id"].as_str()), (Some(questions::ONLY_THERE), Some(set.id.as_str())));
+    assert_eq!((card["why"].as_str(), card["cut"].as_bool(), card["question_id"].as_str()), (Some(questions::ONLY_THERE), Some(true), Some(set.id.as_str())));
     assert!(set.tabs.iter().zip(asked("three")).all(|(a, b)| questions::same_tab(a, &b)), "all of it is on the card");
     let e = a.answer(&set.id, &all(), true).unwrap_err().to_string();
     assert!(e.contains("nothing was typed") && e.contains("in the session itself"), "{e}");
@@ -175,6 +175,8 @@ fn a_question_in_an_unknown_look_shows_whole_and_says_where_to_answer_it() {
     shows.lock().unwrap().0 = screen("first");
     let now = a.refresh("t21").unwrap();
     assert_eq!((now.id.as_str(), now.cut, now.state.decision.clone(), now.reason.as_str()), (set.id.as_str(), false, Decision::Escalated, "it needs your call"));
+    let now = d.listed(None, false)["decisions"][0].clone();
+    assert!(now["id"] == card["id"] && now["cut"].is_null() && now["why"] == "it needs your call", "the same card, and one like any other: {now}");
 }
 
 /// What was on the screen once stays answerable: a look that doesn't show it (half drawn, something in front) takes it

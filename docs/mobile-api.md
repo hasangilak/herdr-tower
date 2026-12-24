@@ -1351,6 +1351,15 @@ On a `merge` card, offer a text field under its PRs ("Ask for a change to this P
   So don't answer from a notification: let it open the card, whatever `does`
   says. A word the app doesn't know: show nothing, and open the card. A tower
   from before this has no `does`: open the card.
+- `cut` (left out when it isn't so): as its question set has it. A `question`
+  with it can only be answered in its session: the tower knows all it asks (its
+  set, by `question_id`), but not the look of its dialog, so it presses nothing
+  there, and `why` says that. Show `why` under the title, every question with
+  its options as text, and the way to the session; nothing to tap or type, and
+  no wait for `recommendations`: none come. An answer sent all the same is
+  refused, with nothing typed. When `cut` is gone it is a card like any other,
+  under the same id. A `permission` with it shows only a part of what it would
+  run, as before, and takes an answer.
 - `full`: the whole text in markdown (up to 6000 characters), when the card
   shows less of it: a message or a command behind a `summary`, or a command
   whose `detail` is cut. Show it on request, under `title_full` when that is longer than the

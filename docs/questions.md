@@ -220,7 +220,7 @@ prompt once more before they go in.
   "status": "open",                // open | answering | answered | failed
   "error": null,                   // why answering stopped
   "exact": true,
-  "cut": true,                     // only a part of the prompt is on its screen; left out otherwise
+  "cut": true,                     // only a part of the prompt is on its screen; of a claude-ask: it is answered in the session only; left out otherwise
   "at_ms": 1794171202515
 }
 ```
