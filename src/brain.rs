@@ -388,8 +388,8 @@ pub const MAY_BE_IN: &str = " (The tower's daemon stopped as this was handed ove
 
 /// Hands the main brain what the user said at `at`, when it wasn't there: it
 /// is in the history since then. `hc::NotFree`: somebody is at its terminal.
-/// `may_be_in`: it was being typed as the daemon stopped. `going`: `kept_soon`.
-pub fn ask_late(text: &str, radar: &str, source: &str, at: u64, may_be_in: bool, going: &dyn Fn() -> bool) -> Result<()> {
+/// `may_be_in`: it may have it already. `going`: `kept_soon`.
+pub fn ask_late(text: &str, radar: &str, source: &str, at: u64, may_be_in: bool, going: &dyn Fn(&str, &str) -> bool) -> Result<()> {
     let to = Target::main();
     let again = if may_be_in { MAY_BE_IN } else { "" };
     let late = format!("(Said {}, when no tower ran: handed on now.){again} {radar}", crate::failover::when(at, crate::history::now_ms()));
@@ -646,17 +646,18 @@ pub fn note_as(text: &str, record: bool) -> Result<()> {
 
 /// `note_as`, for the brain `to` (the main one, or a space's own).
 pub fn note_to(to: &Target, text: &str, record: bool) -> Result<()> {
-    note_by(to, text, record, &Herdrs(hc::HISTORY_ENDS, &|| true))
+    note_by(to, text, record, &Herdrs(hc::HISTORY_ENDS, &|_, _| true))
 }
 
 /// `note_to`, for a caller that has notes for others too (`hc::NotFree`: again at its next round).
 pub fn note_soon(to: &Target, text: &str, record: bool) -> Result<()> {
-    note_by(to, text, record, &Herdrs(hc::SOON, &|| true))
+    note_by(to, text, record, &Herdrs(hc::SOON, &|_, _| true))
 }
 
 /// `note_soon`, for what was kept: `going` is asked right before its first
-/// key goes in, and writes that down. Its no is `TakenBack`: nothing is typed.
-pub fn kept_soon(to: &Target, text: &str, record: bool, going: &dyn Fn() -> bool) -> Result<()> {
+/// key goes in (the terminal, and the text as it is typed), and writes that
+/// down. Its no is `TakenBack`: nothing is typed.
+pub fn kept_soon(to: &Target, text: &str, record: bool, going: &dyn Fn(&str, &str) -> bool) -> Result<()> {
     note_by(to, text, record, &Herdrs(hc::SOON, going))
 }
 
@@ -694,7 +695,7 @@ trait Hands {
 
 /// Herdr's own, how long a note waits for whoever is at the terminal, and
 /// what is asked right before it is typed (`kept_soon`).
-struct Herdrs<'a>(Duration, &'a dyn Fn() -> bool);
+struct Herdrs<'a>(Duration, &'a dyn Fn(&str, &str) -> bool);
 
 impl Hands for Herdrs<'_> {
     fn typing(&self, terminal: &str) -> Result<Box<dyn std::any::Any>> {
@@ -708,7 +709,7 @@ impl Hands for Herdrs<'_> {
     fn send(&self, terminal: &str, text: &str, status: Option<&str>) -> Result<()> {
         let text = hc::clean(text);
         let held: Vec<&str> = status.map_or(vec![], |s| vec!["--if", s]);
-        if !(self.1)() {
+        if !(self.1)(terminal, &text) {
             return Err(TakenBack.into());
         }
         let out = hc::run(&[&["send", "--json"][..], &held, &["--", terminal, &text]].concat()).context(MayBeIn)?;
@@ -1231,7 +1232,7 @@ mod tests {
 
     #[test]
     fn what_the_user_took_back_is_not_typed() {
-        let h = super::Herdrs(std::time::Duration::ZERO, &|| false);
+        let h = super::Herdrs(std::time::Duration::ZERO, &|_, _| false);
         // (Before hc is asked for anything.)
         assert!(super::Hands::send(&h, "t0", "merge it", None).is_err_and(|e| e.is::<super::TakenBack>()));
     }

@@ -27,7 +27,7 @@ use super::decisions::Decisions;
 use super::narrate::Narrator;
 use super::state::{Shared, lock};
 use super::tts::Mouth;
-use super::watch::Watches;
+use super::watch::{Had, Watches};
 use crate::brain::inside::{Inside, inside};
 use crate::brain::start::NotYet;
 use crate::brain::{self, Away, Target};
@@ -375,8 +375,14 @@ pub(super) trait Hands {
     /// The brain that what is for `to`, or for `space`, goes to now.
     fn whose(&self, to: &str, space: Option<&str>) -> String;
     fn note(&self, space: Option<&str>, text: &str, record: bool) -> Result<()>;
-    /// What was kept, as it is. `going` is asked right before its first key.
-    fn kept(&self, p: &Pending, going: &dyn Fn() -> bool) -> Result<()>;
+    /// What was kept, as it is. `going` is asked right before its first key,
+    /// with the terminal and the text as it is typed there.
+    fn kept(&self, p: &Pending, going: &dyn Fn(&str, &str) -> bool) -> Result<()>;
+    /// Whether what was being typed stands in the transcript of the session it
+    /// was typed into, whoever has that terminal by now. None: that can't be told.
+    fn arrived(&self, g: &book::Going) -> Option<bool> {
+        super::arrived::left_behind(&g.text, &g.places)
+    }
 }
 
 pub(super) struct Handing<'a> {
@@ -393,11 +399,11 @@ impl Hands for Handing<'_> {
         note_soon(space, text, record)
     }
 
-    fn kept(&self, p: &Pending, going: &dyn Fn() -> bool) -> Result<()> {
+    fn kept(&self, p: &Pending, going: &dyn Fn(&str, &str) -> bool) -> Result<()> {
         if p.kind == book::ASKED {
             // As it is asked now: with what the radar and the plans have for the main brain.
             let waits = super::plans::waiting(None);
-            brain::ask_late(&p.msg, &with_findings(with_mcp(super::stt::radar(self.shared), &p.msg), &waits), &p.source, p.at_ms, p.going_ms.is_some(), going)?;
+            brain::ask_late(&p.msg, &with_findings(with_mcp(super::stt::radar(self.shared), &p.msg), &waits), &p.source, p.at_ms, p.again, going)?;
             waits.iter().for_each(|(_, w)| super::plans::told(w));
             self.mouth.asked(&p.msg, p.phone.clone(), p.aloud);
             return Ok(());
@@ -421,9 +427,9 @@ impl Hands for &dyn Fn(Option<&str>, &str, bool) -> Result<()> {
         self(space, text, record)
     }
 
-    fn kept(&self, p: &Pending, going: &dyn Fn() -> bool) -> Result<()> {
+    fn kept(&self, p: &Pending, going: &dyn Fn(&str, &str) -> bool) -> Result<()> {
         let words = p.words(crate::history::now_ms());
-        if !going() {
+        if !going("", &words) {
             return Err(brain::TakenBack.into());
         }
         self(p.space.as_deref(), &words, p.record)
@@ -615,7 +621,8 @@ pub fn withdraw(at: u64) -> Result<Value> {
     }
     let space = asked.space.clone();
     // No brain has it yet: it goes to none.
-    if keeper().is_some_and(|w| w.unkeep(at)) {
+    let kept = keeper().and_then(|w| w.unkeep(at));
+    if kept == Some(Had::None) {
         crate::history::record_unanswered(at, "taken-back", "You took it back.", space);
         eprintln!("[brains] the request at {at} was taken back before any brain had it");
         return Ok(json!({ "taken_back": true, "stopped": false, "stops_later": false }));
@@ -656,10 +663,15 @@ pub fn withdraw(at: u64) -> Result<Value> {
     if to.space.is_none() && (stopped || latest_request(&entries, None) == Some(at)) {
         crate::activity::clear();
     }
-    crate::history::record_unanswered(at, "taken-back", "You took it back.", space);
-    eprintln!("[brains] the request at {at} was taken back{}", if stopped { &", its brain stopped" } else { &"" });
-    Ok(json!({ "taken_back": true, "stopped": stopped, "stops_later": later }))
+    // (The last run of the daemon was typing it as it stopped: that it isn't sent again is all that is known.)
+    let maybe = kept == Some(Had::Maybe) && !stopped && !later;
+    crate::history::record_unanswered(at, "taken-back", if maybe { MAYBE_BACK } else { "You took it back." }, space);
+    eprintln!("[brains] the request at {at} was taken back{}", if stopped { &", its brain stopped" } else if maybe { &"; nobody knows whether a brain has it" } else { &"" });
+    Ok(json!({ "taken_back": true, "stopped": stopped, "stops_later": later, "may_be_in": maybe }))
 }
+
+/// What the chat says of a request taken back that was going in as the daemon stopped.
+const MAYBE_BACK: &str = "You took it back: it isn't sent again. The tower may have it already, as it was just being handed over.";
 
 /// Interrupts the brain in `terminal` if it works on the request at `at`.
 /// `hc::NotFree`: somebody else is at that terminal for longer than `limit`.
@@ -777,6 +789,14 @@ pub fn start_here(terminal: &str) -> Result<()> {
     }
     super::missions::kick();
     Ok(())
+}
+
+/// The user's word on what they said at `at`, which may be in already
+/// (`book::Pending::unsure`): it goes in `again`, or it is left.
+pub fn decide(at: u64, again: bool) {
+    if let Some(w) = keeper() {
+        w.decide(at, again);
+    }
 }
 
 /// The brain called `name` is tried again at the next look, and the card is
@@ -1379,6 +1399,37 @@ mod tests {
         assert!(named("tower-nowhere").is_none() && named(&brain::name()).is_some(), "and never to the main one under another's name");
     }
 
+    /// Something of the user's stands at the prompt in a tower's shell, and in a planner's: the card has a button for
+    /// each, and one press has that one looked at again at once, and the card made anew for the other.
+    #[test]
+    fn the_card_starts_a_tower_there_on_the_users_word() {
+        let mut i = Inner::default();
+        let known = |name: &str, address: &str| Known { name: name.into(), address: address.into(), empty: true, pid: Some(7), ..Default::default() };
+        i.known.insert(brain::name(), known(&brain::name(), "t1"));
+        let left = |t: &str| NotYet { why: format!("something may stand in {t}"), left: Some(t.into()) };
+        (i.main.tries, i.main.next_try_ms) = (1, 99);
+        not_yet(&mut i, &brain::name(), left("t1"), 5);
+        i.planners.insert("tower-planner-p3".into(), left("t3"));
+        let down = down_now(&mut i, 5 + brains::STARTING_MS);
+        assert_eq!(down.iter().map(|d| d.left.as_deref()).collect::<Vec<_>>(), [Some("t1"), Some("t3")]);
+        let d = Decisions::new(Shared::new(crate::daemon::state::State::new("ptt", "test", "test")));
+        let (id, _) = d.offer_brains(brains::down_card(&down)).unwrap();
+        let card = d.get(&id).unwrap();
+        assert_eq!(card.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["Start the main tower (tower) there", "Start the planner tower-planner-p3 there", "Noted"]);
+        assert!(card.options.iter().all(|o| !o.pick) && card.options[0].why.contains("at the prompt in t1 is thrown away"));
+        let pressed = |n: usize| crate::decisions::act(&card, &json!({ "choice": n }), true).unwrap();
+        assert!(matches!(pressed(1), crate::decisions::Act::StartThere { terminal, .. } if terminal == "t3"));
+        assert!(matches!(pressed(2), crate::decisions::Act::Noted { .. }));
+        // Words on it start nothing.
+        assert!(matches!(crate::decisions::act(&card, &json!({ "other": "start it" }), true), Ok(crate::decisions::Act::Noted { .. })));
+        i.told = Some(["tower".to_string()].into());
+        at_once(&mut i, &brain::name());
+        assert!(i.main.next_try_ms == 0 && i.busy.is_empty() && i.told.is_none());
+        assert_eq!(down_now(&mut i, 6 + brains::STARTING_MS).len(), 1, "the planner's still");
+        // Not there any more: said, and nothing begun.
+        assert!(start_here("t-nowhere").is_err());
+    }
+
     /// Taken back as it is typed: the brain is stopped once it says that it is on it, and not before the keys are in.
     #[test]
     fn what_is_taken_back_as_it_goes_in_stops_its_brain() {
@@ -1430,37 +1481,6 @@ mod tests {
         i.known.insert("tower".into(), main(false, ""));
         i.main.tries = 4;
         assert_eq!(names(down_now(&mut i, 4)), ["tower: it ends again soon after it is started"]);
-    /// Something of the user's stands at the prompt in a tower's shell, and in a planner's: the card has a button for
-    /// each, and one press has that one looked at again at once, and the card made anew for the other.
-    #[test]
-    fn the_card_starts_a_tower_there_on_the_users_word() {
-        let mut i = Inner::default();
-        let known = |name: &str, address: &str| Known { name: name.into(), address: address.into(), empty: true, pid: Some(7), ..Default::default() };
-        i.known.insert(brain::name(), known(&brain::name(), "t1"));
-        let left = |t: &str| NotYet { why: format!("something may stand in {t}"), left: Some(t.into()) };
-        (i.main.tries, i.main.next_try_ms) = (1, 99);
-        not_yet(&mut i, &brain::name(), left("t1"), 5);
-        i.planners.insert("tower-planner-p3".into(), left("t3"));
-        let down = down_now(&mut i, 5 + brains::STARTING_MS);
-        assert_eq!(down.iter().map(|d| d.left.as_deref()).collect::<Vec<_>>(), [Some("t1"), Some("t3")]);
-        let d = Decisions::new(Shared::new(crate::daemon::state::State::new("ptt", "test", "test")));
-        let (id, _) = d.offer_brains(brains::down_card(&down)).unwrap();
-        let card = d.get(&id).unwrap();
-        assert_eq!(card.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["Start the main tower (tower) there", "Start the planner tower-planner-p3 there", "Noted"]);
-        assert!(card.options.iter().all(|o| !o.pick) && card.options[0].why.contains("at the prompt in t1 is thrown away"));
-        let pressed = |n: usize| crate::decisions::act(&card, &json!({ "choice": n }), true).unwrap();
-        assert!(matches!(pressed(1), crate::decisions::Act::StartThere { terminal, .. } if terminal == "t3"));
-        assert!(matches!(pressed(2), crate::decisions::Act::Noted { .. }));
-        // Words on it start nothing.
-        assert!(matches!(crate::decisions::act(&card, &json!({ "other": "start it" }), true), Ok(crate::decisions::Act::Noted { .. })));
-        i.told = Some(["tower".to_string()].into());
-        at_once(&mut i, &brain::name());
-        assert!(i.main.next_try_ms == 0 && i.busy.is_empty() && i.told.is_none());
-        assert_eq!(down_now(&mut i, 6 + brains::STARTING_MS).len(), 1, "the planner's still");
-        // Not there any more: said, and nothing begun.
-        assert!(start_here("t-nowhere").is_err());
-    }
-
         // Its shell is busy: no try, looked at again soon, and told of only when that goes on for minutes.
         i.main.tries = 1;
         for (n, at) in [4, 5, 6].into_iter().enumerate() {

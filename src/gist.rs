@@ -53,6 +53,7 @@ pub fn prose(d: &Decision) -> bool {
     use crate::decisions::{ACCOUNTS_KEY, BRAINS_KEY, DISK_KEY, HERDR_KEY, PLAN_KEY, REOPEN_KEY};
     matches!(d.kind, Kind::Question | Kind::Choice | Kind::Raised)
         && ![ACCOUNTS_KEY, BRAINS_KEY, HERDR_KEY, DISK_KEY, REOPEN_KEY].contains(&d.key.as_str())
+        && !d.key.starts_with(crate::decisions::UNSURE_KEY)
         && !d.key.starts_with(PLAN_KEY)
         && !d.key.starts_with(crate::decisions::CLAUDE_CODE_KEY)
         && !d.key.starts_with(crate::decisions::UNREAD_KEY)

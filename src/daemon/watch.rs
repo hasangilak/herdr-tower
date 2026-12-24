@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::book::{self, Book, Now, OpenJob, Owed, Pending, Stand, StandNow, Watch};
+use super::book::{self, Became, Book, Going, Now, OpenJob, Owed, Pending, Stand, StandNow, Watch};
 use super::state::{AgentLine, Shared};
 use super::tts::Mouth;
 use crate::brain;
@@ -363,28 +363,48 @@ impl Watches {
 
     /// Whether something is kept for a brain that `whose` picks.
     pub(super) fn keeps(&self, whose: impl Fn(&Pending) -> bool) -> bool {
-        // (`whose` may look at the brains: not while the book is held.)
-        let kept: Vec<Pending> = lock(&self.book).outbox.iter().filter(|p| p.kept()).cloned().collect();
+        // (`whose` may look at the brains: not while the book is held. One the user is asked about holds up nothing.)
+        let kept: Vec<Pending> = lock(&self.book).outbox.iter().filter(|p| p.kept() && p.unsure.is_none()).cloned().collect();
         kept.iter().any(whose)
     }
 
     /// The user takes back what they said at `at`: it isn't kept any more.
-    /// True: no brain has it. (Else its keys may be on their way: `just_went`.)
-    pub(super) fn unkeep(&self, at: u64) -> bool {
-        let mut b = lock(&self.book);
-        let (out, there) = b.take_back(at);
-        if there {
+    /// Whether a brain has it; None: it wasn't kept.
+    pub(super) fn unkeep(&self, at: u64) -> Option<Had> {
+        let p = {
+            let mut b = lock(&self.book);
+            let p = b.take_back(at)?;
             Self::save(&b);
+            p
+        };
+        Some(match &p.going {
+            None if !p.again => Had::None,
+            Some(g) if g.became(super::arrived::left_behind(&g.text, &g.places), crate::history::now_ms()) == Became::Out => Had::None,
+            // (Its keys may be on their way, too: `just_went`.)
+            _ => Had::Maybe,
+        })
+    }
+
+    /// The user's word on what they said at `at` (`Book::decide`).
+    pub(super) fn decide(&self, at: u64, again: bool) {
+        let mut b = lock(&self.book);
+        if b.decide(at, again) {
+            Self::save(&b);
+            drop(b);
+            eprintln!("[radar] what the user said at {at}, and may be in: {}", if again { "sent again" } else { "left" });
+            self.kick();
         }
-        out
     }
 
     /// `p` is typed now: that is on the disk before its first key, so a daemon
     /// that starts after a stop knows that it may be in. False: it is not to be
     /// typed, the user took it back.
-    pub(super) fn going(&self, p: &Pending) -> bool {
+    /// (`terminal`, `text`: where it is typed, and as it is typed.)
+    pub(super) fn going(&self, p: &Pending, terminal: &str, text: &str) -> bool {
+        // (Before the book is held: it asks Herdr.)
+        let places = if terminal.is_empty() { vec![] } else { super::arrived::places_begun(terminal) };
         let mut b = lock(&self.book);
-        if !b.going(p, crate::history::now_ms()) {
+        if !b.going(p, Going { at_ms: crate::history::now_ms(), text: text.into(), places }) {
             return false;
         }
         Self::save(&b);
@@ -489,7 +509,8 @@ impl Watches {
             }
             b.outbox.clone()
         };
-        for mut p in owed {
+        // (One the user is asked about waits for their word: `ask_unsure`.)
+        for mut p in owed.into_iter().filter(|p| p.unsure.is_none()) {
             // (The user took it back since this round began.)
             if !lock(&self.book).owes(&p) {
                 continue;
@@ -501,6 +522,15 @@ impl Watches {
             }
         }
     }
+}
+
+/// Whether a brain has what the user takes back (`Watches::unkeep`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Had {
+    /// None has, for sure.
+    None,
+    /// It is going in, or was as the daemon stopped.
+    Maybe,
 }
 
 /// How a session stands with its folder-trust question (`Radar::trust_check`).
@@ -1420,6 +1450,40 @@ impl Radar {
         }
     }
 
+    /// The cards for words of the user's that may be in already
+    /// (`Pending::unsure`): one each, for as long as nobody can tell and they
+    /// haven't said. A card they put away without a word: it is left.
+    fn ask_unsure(&self, to: &dyn super::brains::Hands) {
+        let asked: Vec<Pending> = lock(&self.watches.book).outbox.iter().filter(|p| p.unsure.is_some()).cloned().collect();
+        let now = crate::history::now_ms();
+        let mut open = vec![];
+        for p in asked {
+            let card = p.unsure.clone().unwrap_or_default();
+            let left = !card.is_empty() && self.decisions.get(&card).is_some_and(|d| d.closed_ms.is_some());
+            let id = if left || p.going.as_ref().is_some_and(|g| to.arrived(g) == Some(true)) {
+                None
+            } else {
+                let brain = to.whose(&p.to, p.space.as_deref());
+                let said = crate::brains::unsure_card(&brain, &p.msg, &crate::failover::when(p.at_ms, now), p.at_ms);
+                open.push(p.at_ms);
+                Some(self.decisions.offer_unsure(p.at_ms, Some(said)).unwrap_or_default())
+            };
+            let mut b = lock(&self.watches.book);
+            // (Not what they decided meanwhile: that one is theirs by now.)
+            let Some(i) = b.outbox.iter().position(|o| o.at_ms == p.at_ms && o.unsure.as_ref() == Some(&card)) else { continue };
+            match id {
+                None => drop(b.outbox.remove(i)),
+                Some(id) if id == card => continue,
+                Some(id) => b.outbox[i].unsure = Some(id),
+            }
+            Watches::save(&b);
+        }
+        // What is known by now, was taken back, or is left of a run that stopped in between.
+        for at in self.decisions.unsure_open().into_iter().filter(|at| !open.contains(at)) {
+            self.decisions.offer_unsure(at, None);
+        }
+    }
+
     /// `deliver_now` at `level`, `to` handing each on. In order: once a brain
     /// couldn't take one, those after it for that brain wait too.
     fn deliver_by(&self, level: crate::tell::Level, to: &dyn super::brains::Hands) {
@@ -1442,16 +1506,35 @@ impl Radar {
                     waits.insert(brain, true);
                     return false;
                 }
-                return match to.kept(p, &|| self.watches.going(p)) {
+                // It was being typed as the last run ended, or as hc gave no answer.
+                match p.going.as_ref().map(|g| g.became(to.arrived(g), now)) {
+                    Some(Became::In) => {
+                        eprintln!("[radar] {brain} has it already: {}", crate::running::clip(&p.msg, 80));
+                        return true;
+                    }
+                    Some(Became::Soon) => {
+                        waits.insert(brain, true);
+                        return false;
+                    }
+                    Some(Became::Unsure) if p.users() => {
+                        eprintln!("[radar] nobody can tell whether {brain} has it, the user is asked: {}", crate::running::clip(&p.msg, 80));
+                        p.unsure = Some(String::new());
+                        return false;
+                    }
+                    Some(Became::Unsure) => (p.going, p.again) = (None, true),
+                    Some(Became::Out) => p.going = None,
+                    None => {}
+                }
+                return match to.kept(p, &|terminal, text| self.watches.going(p, terminal, text)) {
                     Ok(()) => {
                         eprintln!("[radar] {brain} has what was kept for it since {}: {}", crate::failover::when(p.at_ms, now), crate::running::clip(&p.msg, 80));
                         true
                     }
                     Err(e) if e.is::<crate::brain::TakenBack>() => true,
                     Err(e) => {
-                        // (hc didn't say whether it typed it.)
+                        // (hc didn't say whether it typed it: its transcript does, in a while.)
                         if e.is::<crate::brain::MayBeIn>() {
-                            p.going_ms = Some(now);
+                            p.going = lock(&self.watches.book).how(p);
                         }
                         if p.tried_ms.is_none() {
                             eprintln!("[radar] kept for {brain} ({e:#}): {}", crate::running::clip(&p.msg, 80));
@@ -1555,6 +1638,7 @@ impl Radar {
                 }
             }
         });
+        self.ask_unsure(to);
     }
 
     /// Whether a session is blocked, as this run last saw it. None: nobody
@@ -1991,7 +2075,7 @@ mod tests {
         assert_eq!(round(0), ["[question] shop's"]);
         assert!(round(0).is_empty(), "tried again, and nothing goes in twice");
         // The user takes one back meanwhile.
-        assert!(r.watches.unkeep(now - 5) && !r.watches.unkeep(now - 5));
+        assert!(r.watches.unkeep(now - 5) == Some(super::Had::None) && r.watches.unkeep(now - 5).is_none());
         // It is there for one, and gone: the others wait on, and don't overtake.
         assert_eq!(round(1), ["[question] one"]);
         let rest = round(9);
@@ -2045,7 +2129,7 @@ mod tests {
         }
         let given = std::cell::RefCell::new(vec![]);
         r.deliver_with(crate::tell::Level::Decisions, &|_, text, _| {
-            assert!(r.watches.unkeep(now - 2) || !given.borrow().is_empty());
+            assert!(r.watches.unkeep(now - 2) == Some(super::Had::None) || !given.borrow().is_empty());
             given.borrow_mut().push(text.to_string());
             Ok(())
         });
@@ -2054,7 +2138,7 @@ mod tests {
         // isn't said: by then nobody knows.)
         r.watches.keep_for_brain(Pending { kind: ASKED.into(), msg: "fourth".into(), at_ms: now, ..Default::default() });
         r.deliver_with(crate::tell::Level::Decisions, &|_, _, _| {
-            assert!(!r.watches.unkeep(now));
+            assert_eq!(r.watches.unkeep(now), Some(super::Had::Maybe));
             Err(crate::brain::Away::Starting.into())
         });
         assert!(!r.watches.keeps(|_| true));
@@ -2112,54 +2196,171 @@ mod tests {
         assert_eq!(Pending { at_ms: now, ..note("x", true) }.words(now + 5_000), "x");
     }
 
-    /// The daemon stops while what was kept goes in. What is in isn't typed again by the next one, and what was
-    /// being typed says that it may be in.
-    #[test]
-    fn a_stop_while_kept_words_go_in_types_none_of_them_twice() {
-        use super::super::book::{ASKED, Book, KEPT, Pending};
-        let now = crate::history::now_ms();
-        let all = [(ASKED, "merge the boats"), (KEPT, "[question] one"), (KEPT, "[question] two")];
-        for stop_at in 0..3 {
-            let (r, _said) = radar();
-            for (n, (kind, msg)) in all.into_iter().enumerate() {
-                r.watches.keep_for_brain(Pending { kind: kind.into(), msg: msg.into(), at_ms: now - 9 + n as u64, ..Default::default() });
-            }
-            let (typed, disk) = (std::cell::RefCell::new(vec![]), std::cell::RefCell::new(String::new()));
-            r.deliver_with(crate::tell::Level::Decisions, &|_, text, _| {
-                // (As this one's keys go in the daemon is ended: that is what the next one finds.)
-                if typed.borrow().len() == stop_at {
-                    *disk.borrow_mut() = serde_json::to_string(&*super::lock(&r.watches.book)).unwrap();
-                }
-                Ok(typed.borrow_mut().push(text.to_string()))
-            });
-            assert_eq!(typed.into_inner(), all.map(|(_, m)| m));
-            let (next, _said) = radar();
-            let path = std::env::temp_dir().join(format!("tower-book-{}-{stop_at}.json", std::process::id()));
-            std::fs::write(&path, disk.into_inner()).unwrap();
-            *super::lock(&next.watches.book) = Book::load_from(&path);
-            std::fs::remove_file(&path).unwrap();
-            let again = std::cell::RefCell::new(vec![]);
-            next.deliver_with(crate::tell::Level::Decisions, &|_, text, _| Ok(again.borrow_mut().push(text.to_string())));
-            let again = again.into_inner();
-            assert_eq!(again.len(), 3 - stop_at, "{again:?}");
-            assert_eq!(again[0], format!("{}{}", all[stop_at].1, crate::brain::MAY_BE_IN));
-            assert!(again[1..].iter().zip(&all[stop_at + 1..]).all(|(a, (_, m))| a == m), "the others weren't begun: {again:?}");
+    /// A brain of a test's own, and the transcript it writes: what `says` tells of it (None: nobody can read it).
+    struct Brain<'a> {
+        has: &'a std::cell::RefCell<Vec<String>>,
+        says: bool,
+        /// What `kept` does once its text is on the way (`has` it or not).
+        then: &'a dyn Fn(&str) -> anyhow::Result<()>,
+    }
+
+    impl crate::daemon::brains::Hands for Brain<'_> {
+        fn whose(&self, _: &str, _: Option<&str>) -> String {
+            "tower".into()
         }
-        // Not taken after all: still there once, as it was.
+        fn note(&self, _: Option<&str>, _: &str, _: bool) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn kept(&self, p: &super::Pending, going: &dyn Fn(&str, &str) -> bool) -> anyhow::Result<()> {
+            let words = p.words(crate::history::now_ms());
+            anyhow::ensure!(going("", &words), crate::brain::TakenBack);
+            (self.then)(&words)
+        }
+        fn arrived(&self, g: &super::Going) -> Option<bool> {
+            self.says.then(|| self.has.borrow().contains(&g.text))
+        }
+    }
+
+    /// The daemon is ended at every step in which the user's words and a note go in: before the first key, as they are
+    /// typed, and before it is written down that they are in. The next one never types a text again that is in, and
+    /// loses none. Where nobody can tell, the user is asked about their words, and a mere note goes in again.
+    #[test]
+    fn a_stop_at_any_step_of_going_in_neither_loses_nor_doubles_the_users_words() {
+        use super::super::book::{ASKED, Book, GOES_MS, KEPT, Pending};
+        let now = crate::history::now_ms();
+        let of = |kind: &str| Pending { kind: kind.into(), theirs: kind == "theirs", msg: "merge the boats".into(), at_ms: now, ..Default::default() };
+        let kinds = [of(ASKED), Pending { kind: KEPT.into(), ..of("theirs") }, of(KEPT)];
+        for (kind, one) in kinds.iter().enumerate() {
+            for (step, says) in [0, 1, 2, 3].into_iter().flat_map(|s| [(s, true), (s, false)]) {
+                let what = format!("kind {kind}, stopped at step {step}, transcript {says}");
+                let has = std::cell::RefCell::new(vec![]);
+                let (r, _said) = radar();
+                r.watches.keep_for_brain(one.clone());
+                let disk = || serde_json::to_string(&*super::lock(&r.watches.book)).unwrap();
+                let left = std::cell::RefCell::new(disk());
+                r.deliver_by(crate::tell::Level::Decisions, &Brain { has: &has, says, then: &|text| {
+                    // 1: written down, and no key yet. 2: typed, and not written down.
+                    if step == 1 { *left.borrow_mut() = disk() }
+                    if step >= 2 { has.borrow_mut().push(text.into()) }
+                    if step == 2 { *left.borrow_mut() = disk() }
+                    Ok(())
+                } });
+                if step == 3 { *left.borrow_mut() = disk() }
+
+                // The next daemon, at once and once hc can't be at it any more.
+                let (next, _said) = radar();
+                *super::lock(&next.watches.book) = serde_json::from_str::<Book>(&left.borrow()).unwrap();
+                let typed = std::cell::RefCell::new(vec![]);
+                let brain = Brain { has: &has, says, then: &|text| { has.borrow_mut().push(text.into()); Ok(typed.borrow_mut().push(text.to_string())) } };
+                let round = || next.deliver_by(crate::tell::Level::Decisions, &brain);
+                let age = |ms: u64| super::lock(&next.watches.book).outbox.iter_mut().for_each(|p| if let Some(g) = &mut p.going { g.at_ms -= ms });
+                round();
+                if step == 1 || step == 2 && !says {
+                    assert!(typed.borrow().is_empty() && next.watches.keeps(|_| true), "{what}: hc may be at it still");
+                    assert!(next.decisions.unsure_open().is_empty(), "{what}");
+                }
+                age(GOES_MS);
+                round();
+                round();
+                let times = has.borrow().iter().filter(|t| t.starts_with("merge the boats")).count();
+                if (step == 1 || step == 2) && !says {
+                    if one.users() {
+                        assert_eq!((typed.borrow().len(), next.decisions.unsure_open()), (0, vec![now]), "{what}: they are asked, and nothing is typed");
+                    } else {
+                        assert!(typed.borrow().len() == 1 && typed.borrow()[0].ends_with(crate::brain::MAY_BE_IN), "{what}: {typed:?}");
+                    }
+                } else {
+                    assert_eq!((times, next.decisions.unsure_open().len()), (1, 0), "{what}: in once, and nobody is asked");
+                    assert!(!has.borrow()[0].contains(crate::brain::MAY_BE_IN) && super::lock(&next.watches.book).outbox.is_empty(), "{what}");
+                }
+            }
+        }
+    }
+
+    /// What the user hears of words that may be in already, and what each of their answers does, with a stop of the
+    /// daemon at every step of that too.
+    #[test]
+    fn the_user_decides_about_words_that_may_be_in() {
+        use super::super::book::{ASKED, Book, GOES_MS, Pending};
+        let now = crate::history::now_ms();
+        let has = std::cell::RefCell::new(vec![]);
+        let typed = std::cell::RefCell::new(vec![]);
+        let then = |text: &str| Ok(typed.borrow_mut().push(text.to_string()));
+        let brain = |says: bool| Brain { has: &has, says, then: &then };
+        let going = super::Going { at_ms: now - GOES_MS, text: "[voice] merge the boats".into(), places: vec![] };
+        let asked = || {
+            let (r, said) = radar();
+            r.watches.keep_for_brain(Pending { kind: ASKED.into(), msg: "merge the boats".into(), at_ms: now - 7_200_000, going: Some(going.clone()), ..Default::default() });
+            r.watches.keep_for_brain(Pending { kind: ASKED.into(), msg: "and paint them".into(), at_ms: now, ..Default::default() });
+            r.deliver_by(crate::tell::Level::Decisions, &brain(false));
+            (r, said)
+        };
+        let (r, _said) = asked();
+        assert_eq!(typed.take(), ["and paint them"], "it holds up nothing else");
+        assert!(!r.watches.keeps(|_| true));
+        let card = r.decisions.get(super::lock(&r.watches.book).outbox[0].unsure.as_ref().unwrap()).unwrap();
+        assert!(card.title.starts_with("The main tower may not have what you said ") && card.detail.contains("merge the boats"), "{card:?}");
+        assert_eq!(card.options.iter().map(|o| (o.label.as_str(), o.pick)).collect::<Vec<_>>(), [("Send it again", false), ("Leave it", false)]);
+        // Another run of the daemon: the same one card.
+        let (next, _said) = radar();
+        *super::lock(&next.watches.book) = serde_json::from_str::<Book>(&serde_json::to_string(&*super::lock(&r.watches.book)).unwrap()).unwrap();
+        next.deliver_by(crate::tell::Level::Decisions, &brain(false));
+        next.deliver_by(crate::tell::Level::Decisions, &brain(false));
+        assert!(next.decisions.unsure_open().len() == 1 && typed.borrow().is_empty());
+        for (n, again) in [(0, true), (1, false)] {
+            let crate::decisions::Act::Unsure { at, again: said, .. } = crate::decisions::act(&card, &json!({ "choice": n }), true).unwrap() else { panic!() };
+            assert_eq!((at, said), (now - 7_200_000, again));
+            // The daemon stops before the card is closed: it is gone all the same, and pressing it twice does nothing more.
+            let (r, _said) = asked();
+            typed.take();
+            r.watches.decide(at, said);
+            r.watches.decide(at, said);
+            r.deliver_by(crate::tell::Level::Decisions, &brain(false));
+            r.deliver_by(crate::tell::Level::Decisions, &brain(false));
+            assert_eq!(typed.take(), if again { vec![format!("merge the boats{}", crate::brain::MAY_BE_IN)] } else { vec![] });
+            assert!(r.decisions.unsure_open().is_empty() && super::lock(&r.watches.book).outbox.is_empty());
+        }
+        // Neither words nor nothing are an answer to it.
+        for body in [json!({ "other": "yes" }), json!({})] {
+            assert!(crate::decisions::act(&card, &body, true).is_err(), "{body}");
+        }
+        // Put away without a word: left. Taken back: the card goes, and that no tower has it isn't said.
+        let (r, _said) = asked();
+        let id = super::lock(&r.watches.book).outbox[0].unsure.clone().unwrap();
+        r.decisions.dismiss(&id).unwrap();
+        r.deliver_by(crate::tell::Level::Decisions, &brain(false));
+        assert!(super::lock(&r.watches.book).outbox.is_empty() && r.decisions.unsure_open().is_empty());
+        let (r, _said) = asked();
+        assert_eq!(r.watches.unkeep(now - 7_200_000), Some(super::Had::Maybe));
+        r.deliver_by(crate::tell::Level::Decisions, &brain(false));
+        assert!(r.decisions.unsure_open().is_empty());
+        // Its transcript says so after all.
+        let (r, _said) = asked();
+        has.borrow_mut().push(going.text.clone());
+        r.deliver_by(crate::tell::Level::Decisions, &brain(true));
+        assert!(super::lock(&r.watches.book).outbox.is_empty() && r.decisions.unsure_open().is_empty());
+        assert_eq!(typed.take(), ["and paint them"; 3], "and it never went in twice");
+    }
+
+    /// hc said that it typed nothing, or it said nothing at all.
+    #[test]
+    fn what_hc_did_not_type_is_as_it_was() {
+        use super::super::book::{ASKED, Pending};
+        let now = crate::history::now_ms();
         let (r, _said) = radar();
         r.watches.keep_for_brain(Pending { kind: ASKED.into(), msg: "merge the boats".into(), at_ms: now, ..Default::default() });
+        let left = || super::lock(&r.watches.book).outbox.iter().map(|p| (p.words(now), p.going.as_ref().map(|g| g.text.clone()))).collect::<Vec<_>>();
         r.deliver_with(crate::tell::Level::Decisions, &|_, _, _| anyhow::bail!("status_mismatch"));
-        // hc didn't say whether it typed it: it may be in.
-        let left = || super::lock(&r.watches.book).outbox.iter().map(|p| p.words(now)).collect::<Vec<_>>();
-        assert_eq!(left(), ["merge the boats"]);
+        assert_eq!(left(), [("merge the boats".to_string(), None)]);
         r.deliver_with(crate::tell::Level::Decisions, &|_, _, _| Err(anyhow::anyhow!("hc send took longer than 75s").context(crate::brain::MayBeIn)));
-        assert_eq!(left(), [format!("merge the boats{}", crate::brain::MAY_BE_IN)]);
+        assert_eq!(left(), [("merge the boats".to_string(), Some("merge the boats".to_string()))]);
     }
 
     /// The user takes it back before it is typed, as it is, and after.
     #[test]
     fn taken_back_is_no_brain_has_it_only_when_that_is_so() {
         use super::super::book::{ASKED, KEPT, Pending};
+        use super::Had;
         let now = crate::history::now_ms();
         let both = |r: &super::Radar| {
             for (n, (kind, msg)) in [(ASKED, "merge the boats"), (KEPT, "[question] one")].into_iter().enumerate() {
@@ -2168,19 +2369,19 @@ mod tests {
         };
         let (r, _said) = radar();
         both(&r);
-        assert!(!r.watches.just_went(now) && r.watches.unkeep(now), "before: no brain has it");
+        assert!(!r.watches.just_went(now) && r.watches.unkeep(now) == Some(Had::None), "before: no brain has it");
         for at_the in [0, 1] {
             let (r, _said) = radar();
             both(&r);
             let typed = std::cell::RefCell::new(vec![]);
             r.deliver_with(crate::tell::Level::Decisions, &|_, text, _| {
                 if typed.borrow().len() == at_the {
-                    assert!(!r.watches.unkeep(now) && r.watches.just_went(now), "its brain is to be stopped");
+                    assert!(r.watches.unkeep(now) == (at_the == 0).then_some(Had::Maybe) && r.watches.just_went(now), "its brain is to be stopped");
                 }
                 Ok(typed.borrow_mut().push(text.to_string()))
             });
             assert_eq!(typed.into_inner(), ["merge the boats", "[question] one"]);
-            assert!(!r.watches.keeps(|_| true) && !r.watches.unkeep(now), "gone, and typed once");
+            assert!(!r.watches.keeps(|_| true) && r.watches.unkeep(now).is_none(), "gone, and typed once");
         }
         // Between two of a round: the next one isn't even begun. Right before its keys: they don't go in.
         let (r, _said) = radar();
@@ -2189,12 +2390,12 @@ mod tests {
         let mut begun = vec![];
         r.watches.deliver(|p| {
             begun.push(p.msg.clone());
-            p.at_ms != now || r.watches.unkeep(now + 2)
+            p.at_ms != now || r.watches.unkeep(now + 2) == Some(Had::None)
         });
         assert_eq!(begun, ["merge the boats", "[question] one"]);
         let late = Pending { kind: ASKED.into(), msg: "sell them".into(), at_ms: now, ..Default::default() };
         r.watches.keep_for_brain(late.clone());
-        assert!(r.watches.unkeep(now) && !r.watches.going(&late) && !r.watches.just_went(now));
+        assert!(r.watches.unkeep(now) == Some(Had::None) && !r.watches.going(&late, "", "") && !r.watches.just_went(now));
         // Nothing goes in behind it until its brain is stopped.
         let (r, _said) = radar();
         both(&r);

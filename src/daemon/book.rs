@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::arrived::Place;
 use crate::hc::SessionStatus;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -109,13 +110,58 @@ pub struct Pending {
     /// `speech` is what they hear when no brain comes for it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub theirs: bool,
-    /// Since when it is being typed, saved before the first key. One that a
-    /// daemon finds so as it starts may be in already.
+    /// It is being typed, saved before the first key. One that a daemon finds
+    /// so as it starts may be in already: its transcript says (`Became`).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub going_ms: Option<u64>,
+    pub going: Option<Going>,
+    /// It may be in already, nobody can tell, and it goes in all the same.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub again: bool,
+    /// The user's words, and nobody can tell whether they are in: a card asks
+    /// them (its id; empty: not raised yet). Not typed until they say so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unsure: Option<String>,
     /// Since when this run of the daemon tries to hand it on.
     #[serde(skip)]
     pub tried_ms: Option<u64>,
+}
+
+/// How a kept text is being typed: since when, as it is typed (with all that
+/// goes with it), and where the transcripts of that session ended then.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Going {
+    pub at_ms: u64,
+    pub text: String,
+    pub places: Vec<Place>,
+}
+
+/// How long hc may take to type something: by then it is in, or never will be.
+pub const GOES_MS: u64 = 90_000;
+
+/// What became of a text that was being typed as the daemon stopped, or as hc gave no answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Became {
+    /// Its brain has it.
+    In,
+    /// It has not, for sure.
+    Out,
+    /// hc may be at it still.
+    Soon,
+    /// Nobody can tell.
+    Unsure,
+}
+
+impl Going {
+    /// `found`: whether it stands in the transcript (None: that can't be told).
+    pub fn became(&self, found: Option<bool>, now_ms: u64) -> Became {
+        match found {
+            Some(true) => Became::In,
+            _ if now_ms.saturating_sub(self.at_ms) < GOES_MS => Became::Soon,
+            Some(false) => Became::Out,
+            None => Became::Unsure,
+        }
+    }
 }
 
 impl Pending {
@@ -124,7 +170,14 @@ impl Pending {
         self.kind == KEPT || self.kind == ASKED
     }
 
-    /// The very same one, whatever became of it meanwhile (`spoken`, `going_ms`).
+    /// The user's own words are in it: what they said, asked or answered.
+    /// Such a one may have a tower merge something, so it never goes in twice
+    /// on a guess. (A note of the tower's own may.)
+    pub fn users(&self) -> bool {
+        self.kind == ASKED || self.theirs
+    }
+
+    /// The very same one, whatever became of it meanwhile (`spoken`, `going`).
     fn is(&self, o: &Pending) -> bool {
         (&self.kind, &self.address, &self.status, &self.to, &self.msg, self.at_ms) == (&o.kind, &o.address, &o.status, &o.to, &o.msg, o.at_ms)
     }
@@ -135,7 +188,7 @@ impl Pending {
         if self.theirs && now_ms.saturating_sub(self.at_ms) >= LATE_MS {
             said += &format!(" (The user said this {}, when no tower ran: handed on now.)", crate::failover::when(self.at_ms, now_ms));
         }
-        if self.going_ms.is_some() {
+        if self.again {
             said += crate::brain::MAY_BE_IN;
         }
         said
@@ -293,7 +346,7 @@ impl Book {
     /// (What the user said is never dropped: it says when that was.)
     pub fn drop_stale(&mut self, now_ms: u64) -> bool {
         let before = self.outbox.len();
-        self.outbox.retain(|p| p.kind == ASKED || p.theirs || now_ms.saturating_sub(p.at_ms) < STALE_MS);
+        self.outbox.retain(|p| p.users() || now_ms.saturating_sub(p.at_ms) < STALE_MS);
         self.outbox.len() < before
     }
 
@@ -302,9 +355,28 @@ impl Book {
     }
 
     /// `p` is about to be typed. False: it is owed no more (the user took it back).
-    pub fn going(&mut self, p: &Pending, now_ms: u64) -> bool {
+    pub fn going(&mut self, p: &Pending, going: Going) -> bool {
         let Some(o) = self.outbox.iter_mut().find(|o| o.is(p)) else { return false };
-        o.going_ms = Some(now_ms);
+        o.going = Some(going);
+        true
+    }
+
+    /// How `p` is being typed, as it was written down.
+    pub fn how(&self, p: &Pending) -> Option<Going> {
+        self.outbox.iter().find(|o| o.is(p))?.going.clone()
+    }
+
+    /// The user's word on what they said at `at`, when nobody could tell
+    /// whether it is in (`Pending::unsure`): it goes in `again`, or it is left.
+    /// False: that isn't asked (any more).
+    pub fn decide(&mut self, at: u64, again: bool) -> bool {
+        let Some(i) = self.outbox.iter().position(|p| p.at_ms == at && p.unsure.is_some()) else { return false };
+        if again {
+            let p = &mut self.outbox[i];
+            (p.going, p.unsure, p.again) = (None, None, true);
+        } else {
+            self.outbox.remove(i);
+        }
         true
     }
 
@@ -322,11 +394,11 @@ impl Book {
     }
 
     /// The user takes back what they said at `at`: it is out of the outbox.
-    /// Whether no brain has it for sure (its keys may be on their way, or in
-    /// since the last run), and whether it was there at all.
-    pub fn take_back(&mut self, at: u64) -> (bool, bool) {
-        let Some(i) = self.outbox.iter().position(|p| p.kind == ASKED && p.at_ms == at) else { return (false, false) };
-        (self.outbox.remove(i).going_ms.is_none(), true)
+    /// None: it isn't there. Else as it was: with `going` its keys may be on
+    /// their way, or in since the last run.
+    pub fn take_back(&mut self, at: u64) -> Option<Pending> {
+        let i = self.outbox.iter().position(|p| p.kind == ASKED && p.at_ms == at)?;
+        Some(self.outbox.remove(i))
     }
 }
 

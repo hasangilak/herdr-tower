@@ -694,11 +694,13 @@ tower "…"`).
   you asked on one. When no tower comes for those in ten minutes, you hear
   that they wait. A request can be taken back until it is typed; taken back
   as it goes in, its tower is stopped. If the voice itself is stopped while
-  it types one, the next start types that one again, with the remark that it
-  may be there already. A
-  tower that is only just starting has its program in front but no status
-  yet: it gets them a moment later. When one doesn't start after three
-  tries, or waits in its start for three minutes, one card says so, and
+  it types one, the next start looks at the transcript of that conversation:
+  what is in isn't typed again, and what surely isn't goes in. Where nobody
+  can tell, a note of the tower's own goes in again, with the remark that it
+  may be there already; your own words don't. A card shows them to you, with
+  "Send it again" and "Leave it". A tower that is only just starting has
+  its program in front but no status yet: it gets them a moment later. When
+  one doesn't start after three tries, or waits in its start for three minutes, one card says so, and
   goes once they all run. At its start the tower answers only whether it
   trusts its own folder, and that a planner's long conversation goes on
   whole. Any other question is yours: nothing is pressed, what is meant for

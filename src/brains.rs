@@ -893,6 +893,26 @@ pub fn down_card(all: &[Down]) -> Option<crate::failover::Card> {
     Some(crate::failover::Card { title, detail, options: starts.chain([noted]).collect() })
 }
 
+/// What the buttons say of words of the user's that may be in already, before
+/// when they said them: send them again, or leave it.
+pub const AGAIN: &str = "brains:again:";
+pub const LEAVE: &str = "brains:leave:";
+
+/// The card for words of the user's (`said`, `when`) that were being handed
+/// to `brain` as the daemon stopped, where nobody can tell whether it has
+/// them: sent twice they may be done twice.
+pub fn unsure_card(brain: &str, said: &str, when: &str, at_ms: u64) -> crate::failover::Card {
+    let who = if brain == crate::brain::name() { "The main tower".to_string() } else { format!("The tower {brain}") };
+    crate::failover::Card {
+        title: format!("{who} may not have what you said {when}"),
+        detail: format!("The tower's daemon stopped as this was handed over, and nobody can tell whether it went in:\n\n{said}\n\nIt isn't sent again by itself: if it did go in, it may be done twice."),
+        options: vec![
+            ("Send it again".into(), "it goes in once more, with a remark that it may be there already".into(), format!("{AGAIN}{at_ms}"), false),
+            ("Leave it".into(), "it isn't sent again".into(), format!("{LEAVE}{at_ms}"), false),
+        ],
+    }
+}
+
 impl Known {
     /// It was started the old way, without the user's login shell
     /// (`brain::hc_run_args`), so its hooks may not find `node`: its
