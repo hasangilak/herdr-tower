@@ -16,6 +16,11 @@
 //!   space has closed (or was resolved) since: nobody works on it there any
 //!   more, so it is filed new, following the old one (`Finding::follows`),
 //!   and opens a space of its own.
+//! - **Learned since** (`Later`): what a later report of it says, and what
+//!   `tower finding add <id>` adds, is kept with the finding, each with when
+//!   and by whom, and stands in its write-up and its ticket. A space at work
+//!   on it is told in one line. Its artifact is then older than the write-up,
+//!   and the finding says so until `published` is run again.
 //! - **Written up** (`writeup`, `findings/<id>.md`): what was found, where
 //!   (repo, files and lines), how to reproduce it, the evidence, and which
 //!   space and session found it. The tower publishes it as an artifact and
@@ -71,6 +76,19 @@ pub struct Report {
     pub session_name: String,
 }
 
+/// What was said of a finding after it was filed: a report of the same bug
+/// found again, or something learned about it since (`tower finding add`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Later {
+    /// When it was seen or learned.
+    pub at: u64,
+    /// Added (`tower finding add`), not a report of the bug found again.
+    pub added: bool,
+    /// All of it as it was given, and who said it.
+    pub report: Report,
+}
+
 /// A finding, as kept (`findings.json`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -90,6 +108,15 @@ pub struct Finding {
     pub spun_to: String,
     /// Whoever found it again: "space › session (address)".
     pub again: Vec<String>,
+    /// What later reports of it said, and what was added to it, by when each
+    /// was seen (`learn`). A tower older than this field reads the rest as
+    /// before, and leaves this out when it writes the file.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub later: Vec<Later>,
+    /// The write-up says more than its artifact may (`later` grew since it
+    /// was published): until `published` is run again.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub artifact_older: bool,
     /// The finding it follows (`f2`): the same bug found before, whose
     /// space has closed since (fixed for the cause found then, resolved, or
     /// left). Nobody works on that one any more: this one opens a space of
@@ -543,7 +570,103 @@ pub fn writeup(f: &Finding) -> String {
     if !f.again.is_empty() {
         s += &format!("\n## Found again by\n\n{}\n", f.again.iter().map(|a| format!("- {a}")).collect::<Vec<_>>().join("\n"));
     }
+    if !f.later.is_empty() {
+        s += "\n## Learned since\n";
+    }
+    for (i, l) in f.later.iter().enumerate() {
+        // (Words that stand above already aren't said twice.)
+        let new = new_in(&l.report, &said(f, i));
+        s += &format!("\n### {}\n", seen(l));
+        let parts = [("Reported as", &new.title), ("What", &new.what), ("Repo", &tilde(&new.repo)), ("How to reproduce", &new.repro), ("Evidence", &new.evidence)];
+        for (name, text) in parts.into_iter().filter(|(_, t)| !t.is_empty()) {
+            s += &format!("\n{name}: {text}\n");
+        }
+        if !new.places.is_empty() {
+            s += &format!("\nWhere:\n\n{}\n", new.places.iter().map(|p| format!("- `{p}`")).collect::<Vec<_>>().join("\n"));
+        }
+    }
     s
+}
+
+/// The write-up as it is kept in its file: with its link once its space is open.
+fn writeup_file(f: &Finding) -> String {
+    if f.state == "spun-out" { format!("{}\nArtifact: {}\n", writeup(f), f.url) } else { writeup(f) }
+}
+
+/// "Seen again 2026-11-16 19:40, by api (t9) in the space "checkout"".
+fn seen(l: &Later) -> String {
+    let r = &l.report;
+    let who = match (r.session_name.trim(), r.session.trim()) {
+        ("", "") => String::new(),
+        ("", one) | (one, "") => format!(", by {one}"),
+        (name, address) => format!(", by {name} ({address})"),
+    };
+    let space = if r.space.trim().is_empty() { String::new() } else { format!(" in the space \"{}\"", r.space.trim()) };
+    format!("{} {}{who}{space}", if l.added { "Learned" } else { "Seen again" }, when(l.at))
+}
+
+// ---- what is learned later ----
+
+/// What was said of `f` before its later report `i`: the report it was
+/// filed with, and the later ones up to there.
+fn said(f: &Finding, i: usize) -> Vec<&Report> {
+    std::iter::once(&f.report).chain(f.later[..i].iter().map(|l| &l.report)).collect()
+}
+
+/// What `r` says that isn't in `said` word for word (spaces and line ends
+/// aside), part by part: the parts that are there already are empty.
+fn new_in(r: &Report, said: &[&Report]) -> Report {
+    let same = |a: &str, b: &str| a.split_whitespace().eq(b.split_whitespace());
+    let part = |of: fn(&Report) -> &str| if said.iter().any(|s| same(of(s), of(r))) { String::new() } else { of(r).trim().to_string() };
+    let mut places: Vec<String> = vec![];
+    for p in &r.places {
+        if !p.trim().is_empty() && !places.iter().chain(said.iter().flat_map(|s| &s.places)).any(|q| same(p, q)) {
+            places.push(p.trim().to_string());
+        }
+    }
+    Report {
+        title: part(|r| &r.title),
+        what: part(|r| &r.what),
+        // (Another worktree of the same repo is no other repo.)
+        repo: if r.repo.trim().is_empty() || said.iter().any(|s| repo_key(&s.repo) == repo_key(&r.repo)) { String::new() } else { r.repo.trim().to_string() },
+        places,
+        repro: part(|r| &r.repro),
+        evidence: part(|r| &r.evidence),
+        ..r.clone()
+    }
+}
+
+/// Keeps `l` with `f`, whole, in its place by when it was seen. Not when
+/// every word of it stands there already. Whether it was kept.
+fn learn(f: &mut Finding, l: Later) -> bool {
+    let new = new_in(&l.report, &said(f, f.later.len()));
+    if [&new.title, &new.what, &new.repo, &new.repro, &new.evidence].iter().all(|t| t.is_empty()) && new.places.is_empty() {
+        return false;
+    }
+    let at = f.later.iter().position(|o| o.at > l.at).unwrap_or(f.later.len());
+    f.later.insert(at, l);
+    f.artifact_older = true;
+    true
+}
+
+/// The one line a space at work on `f` gets of what was learned since
+/// (`new`: those of `f.later` it doesn't have), with the file that has all of it.
+fn told_since(f: &Finding, new: &[&Later], md: &Path) -> String {
+    let one = |l: &&Later| {
+        let i = f.later.iter().position(|o| o == *l).unwrap_or(0);
+        let r = new_in(&l.report, &said(f, i));
+        let places = r.places.join(", ");
+        let parts = [("", &r.title), ("", &r.what), ("in ", &places), ("to reproduce: ", &r.repro), ("evidence: ", &r.evidence)];
+        let text = parts.into_iter().filter(|(_, t)| !t.is_empty()).map(|(name, t)| format!("{name}{}", t.trim_end_matches('.'))).collect::<Vec<_>>().join("; ");
+        format!("{}: {}", seen(l), clip(&text.split_whitespace().collect::<Vec<_>>().join(" "), 700))
+    };
+    format!(
+        "More about the bug this space works on ({}, \"{}\"). {}. All of it stands under \"Learned since\" in {}: take it into account, and carry on.",
+        f.id,
+        f.report.title.trim().trim_end_matches('.'),
+        new.iter().map(one).collect::<Vec<_>>().join(". "),
+        md.display()
+    )
 }
 
 fn when(at: u64) -> String {
@@ -654,8 +777,9 @@ fn place_after(source: &str, new: &str) -> String {
 pub fn ticket(f: &Finding) -> String {
     let (goal, _) = goal_of(f);
     format!(
-        "{goal}\n\nThis bug was found off its space's goal and spun out here by the tower. Its write-up: {}\n\n{}\n\nReproduce it first, fix it in this worktree with a test that shows it, and commit on this space's branch. When it is fixed, push this space's branch and open its PR into dev yourself, without asking (only merging it is the user's), then report to the tower.",
+        "{goal}\n\nThis bug was found off its space's goal and spun out here by the tower. Its write-up: {}{}\n\n{}\n\nReproduce it first, fix it in this worktree with a test that shows it, and commit on this space's branch. When it is fixed, push this space's branch and open its PR into dev yourself, without asking (only merging it is the user's), then report to the tower.",
         f.url,
+        if f.artifact_older { " (that page may be older than the write-up below: what was learned since stands here)" } else { "" },
         writeup(f)
     )
 }
@@ -850,6 +974,8 @@ pub fn file_apart(book: &mut Book, r: Report, now: u64, open: impl Fn(&str) -> b
         if who != first && !f.again.contains(&who) {
             f.again.push(who);
         }
+        // What it says stays with the finding, also from the session that found it first.
+        learn(f, Later { at: now, added: false, report: r });
         return Filed::Again(f.clone());
     }
     book.next += 1;
@@ -905,6 +1031,12 @@ pub fn claim_or_queue(book: &mut Book, id: &str, url: &str, now: u64, full: &dyn
     let why = full(book).or_else(|| (ahead > 0).then(|| format!("{ahead} waiting ahead of it")));
     let i = book.findings.iter().position(|f| f.id == id)?;
     let f = &mut book.findings[i];
+    // Published once more, at its link (one in line takes a new link too):
+    // its artifact has what was learned since. (Not the first time: that
+    // page may be from before the last of it came in.)
+    if f.artifact_older && !f.url.is_empty() && (f.url == url || (f.state == "queued" && !url.is_empty())) {
+        (f.url, f.artifact_older) = (url.into(), false);
+    }
     Some(match f.state.as_str() {
         "spun-out" => Claim::Done(f.clone()),
         "publishing" if now.saturating_sub(f.publishing_at) < CLAIM_MS => Claim::Opening(f.clone()),
@@ -1275,6 +1407,10 @@ pub struct Args {
     pub repro: Option<String>,
     pub evidence: Option<String>,
     pub url: Option<String>,
+    /// `add --space <space>`, `add --at "<YYYY-MM-DD HH:MM>"`: where and when
+    /// it was learned, when that was another day (`who_adds`).
+    pub space: Option<String>,
+    pub at: Option<String>,
     pub off_goal: bool,
     /// Not these findings (`--not-same f102`): judged another bug.
     pub not_same: Vec<String>,
@@ -1382,56 +1518,25 @@ pub fn report(a: &Args, now: u64) -> Result<Value> {
     }
     if a.dry_run {
         let mut b = known;
+        let had = later_in(&b);
         let filed = file_apart(&mut b, r, now, |space| space_open(&s, space), &apart);
         return Ok(match filed {
-            Filed::Again(f) => json!({ "dry_run": true, "filed": "again", "id": f.id, "title": f.report.title, "space": f.spun_to,
-                "next": format!("Would be filed as {} again (\"{}\"); nothing was changed. If it is another bug, file it with --not-same {}.", f.id, f.report.title, f.id) }),
+            Filed::Again(f) => json!({ "dry_run": true, "filed": "again", "id": f.id, "title": f.report.title, "space": f.spun_to, "kept": later_in(&b) > had,
+                "next": format!("Would be filed as {} again (\"{}\"), {}; nothing was changed. If it is another bug, file it with --not-same {}.", f.id, f.report.title, if later_in(&b) > had { "its words kept with it" } else { "every word of it there already" }, f.id) }),
             Filed::New(f) => json!({ "dry_run": true, "filed": "new", "id": f.id, "not_same": f.not_same, "follows": f.follows,
                 "next": format!("Would be filed new, as {}; nothing was changed.", f.id) }),
         });
     }
-    let filed = update_at(&path(), |b| file_apart(b, r, now, |space| space_open(&s, space), &apart));
+    let later = Later { at: now, added: false, report: r.clone() };
+    let (filed, kept) = file_in(&path(), r, now, |space| space_open(&s, space), &apart)?;
     match filed {
-        Filed::Again(f) => {
-            // Found before: told where it went (or that it waits in line, or that the user dropped it), once more for this one.
-            let in_line = (f.state == "queued").then(|| {
-                let b = load_from(&path());
-                (place_in_line(&b, &f.id).unwrap_or(1), Live::now().full(&b, now).unwrap_or_else(|| "its turn comes at the tower's next look".into()))
-            });
-            match f.state.as_str() {
-                "spun-out" => queue_to(from, &told_finder(&f, true))?,
-                "queued" => {
-                    let (place, why) = in_line.clone().unwrap_or_default();
-                    queue_to(from, &told_finder_line(&f, true, place, &why))?
-                }
-                "dropped" => queue_to(from, &told_finder_dropped(&f))?,
-                _ => {}
-            }
-            let next = match f.state.as_str() {
-                "spun-out" => format!("Found before ({}): {from} is told it is in \"{}\". Nothing new opens; nothing to tell the user.", f.id, f.spun_to),
-                "queued" => {
-                    let (place, why) = in_line.unwrap_or_default();
-                    format!("Found before ({}), which waits in line for a space, number {place} ({why}): {from} is told, and is listed with it. Nothing new opens: don't publish it again or launch it yourself; nothing to tell the user.", f.id)
-                }
-                "dropped" => format!("Found before ({}), which the user took out of the line for a space: nothing opens, and {from} is told. Only the user puts it back (tower finding bump {}).", f.id, f.id),
-                _ if f.state == "publishing" || now.saturating_sub(f.at) < CLAIM_MS => format!(
-                    "Found before ({}, filed {} s ago): its space is opening or about to, by whoever filed it first, and {from} is told where it went when it opens. Nothing new opens: don't publish it again. Only if you filed {} yourself and haven't published it: publish {} and run `tower finding published {} --url <link>`.",
-                    f.id,
-                    now.saturating_sub(f.at) / 1000,
-                    f.id,
-                    dir().join(format!("{}.md", f.id)).display(),
-                    f.id
-                ),
-                _ => format!("Found before ({}), not yet published: publish {} and run `tower finding published {} --url <link>`.", f.id, dir().join(format!("{}.md", f.id)).display(), f.id),
-            };
-            Ok(json!({ "filed": "again", "id": f.id, "state": f.state, "space": f.spun_to, "url": f.url,
-                "title": f.report.title, "other_bug": format!("If it is another bug than {} (\"{}\"), file it again with --not-same {}.", f.id, f.report.title, f.id),
-                "next": next }))
-        }
+        // (Whether there is room matters only to one in line.)
+        Filed::Again(f) => again_in(&path(), &mut if f.state == "queued" { Live::now() } else { Live::to_tell() }, &f, &later, &kept, now),
         Filed::New(f) => {
             let md = dir().join(format!("{}.md", f.id));
-            std::fs::create_dir_all(dir())?;
-            crate::save::whole(&md, writeup(&f))?;
+            if let Some(e) = kept.unwritten {
+                bail!("{} is filed, but its write-up {} couldn't be written: {e}", f.id, md.display());
+            }
             let before = if f.follows.is_empty() {
                 String::new()
             } else {
@@ -1441,6 +1546,261 @@ pub fn report(a: &Args, now: u64) -> Result<Value> {
                 "next": format!("{before}Publish {} as an HTML page Artifact with your Artifact tool (its words as they are: what was found, where, how to reproduce, evidence, who found it), then run `tower finding published {} --url <its link>`: that opens its space and tells the session and the user, or, while the bug spaces are full, puts it in line for one and tells the session to carry on.", md.display(), f.id) }))
         }
     }
+}
+
+/// How many later reports the book's findings have.
+fn later_in(book: &Book) -> usize {
+    book.findings.iter().map(|f| f.later.len()).sum()
+}
+
+/// What became of a later report's words in the files.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Kept {
+    /// It said something new, and that is in the book now.
+    pub new: bool,
+    /// Why the write-up file couldn't be written.
+    pub unwritten: Option<String>,
+}
+
+/// Writes finding `f`'s write-up in the folder beside book `p`. Under the
+/// book's lock (`update_at`), so that no older text comes after a newer one.
+fn write_up(p: &Path, f: &Finding) -> std::io::Result<()> {
+    let dir = writeups_of(p);
+    std::fs::create_dir_all(&dir)?;
+    crate::save::whole(dir.join(format!("{}.md", f.id)), writeup_file(f))
+}
+
+/// An error unless the book as it is on disk has finding `f` with all that
+/// was learned of it: `update_at` doesn't say when a full disk took nothing.
+fn saved(p: &Path, f: &Finding) -> Result<()> {
+    if load_from(p).findings.iter().any(|o| o.id == f.id && f.later.iter().all(|l| o.later.contains(l))) {
+        return Ok(());
+    }
+    bail!("{} couldn't be written (is the disk full?): nothing of this was kept with {}, run it again", p.display(), f.id)
+}
+
+/// Files a report in book `p` (`file_apart`) and writes its write-up; one
+/// found before says what became of its words.
+pub fn file_in(p: &Path, r: Report, now: u64, open: impl Fn(&str) -> bool, apart: &Apart) -> Result<(Filed, Kept)> {
+    let (filed, kept) = update_at(p, |b| {
+        let had = later_in(b);
+        let filed = file_apart(b, r, now, open, apart);
+        let new = later_in(b) > had;
+        let (Filed::New(f) | Filed::Again(f)) = &filed;
+        let unwritten = write_up(p, f).err().map(|e| e.to_string());
+        (filed, Kept { new, unwritten })
+    });
+    let (Filed::New(f) | Filed::Again(f)) = &filed;
+    saved(p, f)?;
+    Ok((filed, kept))
+}
+
+/// What came of the words of `l`, a later report of `f` or something added
+/// to it, for whoever ran it: where they are kept, that the artifact is
+/// older now, and the space at work on it told in one line.
+fn since_in(p: &Path, w: &mut dyn World, f: &Finding, l: &Later, kept: &Kept) -> Value {
+    let md = writeups_of(p).join(format!("{}.md", f.id));
+    let mut says = if kept.new {
+        format!("Its words are kept with {}, under \"Learned since\" in {}.", f.id, md.display())
+    } else {
+        format!("Every word of it stands in {} already ({}): nothing was added.", f.id, md.display())
+    };
+    if let Some(e) = &kept.unwritten {
+        says += &format!(" That file couldn't be written, though ({e}): `tower finding show {}` has all of it.", f.id);
+    }
+    if !kept.new {
+        return json!({ "kept": false, "writeup": md, "says": says });
+    }
+    if let Some(note) = older_note(f, &md) {
+        says += &format!(" {note}");
+    }
+    let mut told = None;
+    let not_told = match f.state.as_str() {
+        // (Who says it is in that space: it knows.)
+        "spun-out" if f.spun_to.trim().eq_ignore_ascii_case(l.report.space.trim()) => format!("it comes from \"{}\", which works on it", f.spun_to),
+        "spun-out" => match w.who_works(&f.spun_to) {
+            Ok(address) if w.tell(&address, &told_since(f, &[l], &md)) => {
+                told = Some(address);
+                String::new()
+            }
+            Ok(address) => format!("the message to {address} in \"{}\" didn't go out (the tower's daemon didn't take it)", f.spun_to),
+            Err(why) => why,
+        },
+        "publishing" => "its space is opening, and is told once it is open".into(),
+        "queued" => "it waits in line, and its space gets this with the write-up when it opens".into(),
+        "dropped" => "the user took it out of the line, so nobody works on it".into(),
+        _ => "it isn't published yet, so no space works on it".into(),
+    };
+    says += &match &told {
+        Some(address) => format!(" {address}, which works on it in \"{}\", is told in one line.", f.spun_to),
+        None => format!(" No session is told: {not_told}."),
+    };
+    json!({ "kept": true, "writeup": md, "artifact_older": f.artifact_older && !f.url.is_empty(), "told": told, "not_told": not_told, "says": says })
+}
+
+/// What to do about an artifact that is older than its write-up `md`:
+/// nothing publishes it by itself, and only its own account can change it.
+fn older_note(f: &Finding, md: &Path) -> Option<String> {
+    (f.artifact_older && !f.url.is_empty()).then(|| {
+        format!(
+            "Its artifact ({}) may be older than that now, and the finding says so. If you published it, publish {} there once more (the same link), then run `tower finding published {} --url {}`; if not, leave it: its space gets the write-up itself.",
+            f.url,
+            md.display(),
+            f.id,
+            f.url
+        )
+    })
+}
+
+/// The answer to a report of a bug found before (`l`, filed as `f`): its
+/// words are kept, a space at work on it is told of them, and its finder is
+/// told where the bug went (or that it waits in line, or that the user
+/// dropped it).
+fn again_in(p: &Path, w: &mut dyn World, f: &Finding, l: &Later, kept: &Kept, now: u64) -> Result<Value> {
+    let from = l.report.session.as_str();
+    let since = since_in(p, w, f, l, kept);
+    let md = writeups_of(p).join(format!("{}.md", f.id));
+    let (place, why) = if f.state == "queued" {
+        let b = load_from(p);
+        (place_in_line(&b, &f.id).unwrap_or(1), w.full(&b, now).unwrap_or_else(|| "its turn comes at the tower's next look".into()))
+    } else {
+        Default::default()
+    };
+    let told = match f.state.as_str() {
+        "spun-out" => w.tell(from, &told_finder(f, true)),
+        "queued" => w.tell(from, &told_finder_line(f, true, place, &why)),
+        "dropped" => w.tell(from, &told_finder_dropped(f)),
+        _ => true,
+    };
+    let next = match f.state.as_str() {
+        "spun-out" => format!("Found before ({}): {from} is told it is in \"{}\". Nothing new opens; nothing to tell the user.", f.id, f.spun_to),
+        "queued" => format!("Found before ({}), which waits in line for a space, number {place} ({why}): {from} is told, and is listed with it. Nothing new opens: don't publish it as a new one or launch it yourself; nothing to tell the user.", f.id),
+        "dropped" => format!("Found before ({}), which the user took out of the line for a space: nothing opens, and {from} is told. Only the user puts it back (tower finding bump {}).", f.id, f.id),
+        _ if f.state == "publishing" || now.saturating_sub(f.at) < CLAIM_MS => format!(
+            "Found before ({}, filed {} s ago): its space is opening or about to, by whoever filed it first, and {from} is told where it went when it opens. Nothing new opens: don't publish it again. Only if you filed {} yourself and haven't published it: publish {} and run `tower finding published {} --url <link>`.",
+            f.id,
+            now.saturating_sub(f.at) / 1000,
+            f.id,
+            md.display(),
+            f.id
+        ),
+        _ => format!("Found before ({}), not yet published: publish {} and run `tower finding published {} --url <link>`.", f.id, md.display(), f.id),
+    };
+    if !told {
+        bail!("Found before ({}), but {from} couldn't be told where it went (the tower's daemon didn't take the message). {}", f.id, since["says"].as_str().unwrap_or(""));
+    }
+    let mut out = json!({ "filed": "again", "id": f.id, "state": f.state, "space": f.spun_to, "url": f.url,
+        "title": f.report.title, "other_bug": format!("If it is another bug than {} (\"{}\"), file it again with --not-same {}.", f.id, f.report.title, f.id),
+        "next": format!("{next} {}", since["says"].as_str().unwrap_or("")) });
+    for k in ["kept", "writeup", "artifact_older", "told", "not_told"] {
+        if !since[k].is_null() {
+            out[k] = since[k].clone();
+        }
+    }
+    Ok(out)
+}
+
+/// `tower finding add <id> --what "…" [--place <file:lines>]… [--repro "…"]
+/// [--evidence "…"] [--title "…"] [--repo <folder>] [--from <who>] [--space
+/// <space>] [--at "<YYYY-MM-DD HH:MM>"]`: something learned about a finding
+/// since it was filed. It is kept with it, judged by nothing, and opens nothing.
+fn add(a: &Args, now: u64) -> Result<Value> {
+    let id = a.id.as_deref().map(str::trim).filter(|i| !i.is_empty()).context("tower finding add <id> --what \"<what was learned>\"")?;
+    let text = |t: &Option<String>| t.as_deref().unwrap_or("").trim().to_string();
+    if a.url.is_some() {
+        bail!("tower finding add keeps no --url: put the link into --evidence (or, for its artifact, tower finding published {id} --url <link>)");
+    }
+    let at = match a.at.as_deref() {
+        Some(t) => at_ms(t).filter(|&at| at <= now).with_context(|| format!("--at is a time that was, as \"2026-11-16 19:40\", not {t:?}"))?,
+        None => now,
+    };
+    let (space, session, session_name) = who_adds(a.from.as_deref(), a.space.as_deref(), a.at.is_some(), crate::peers::caller(), |address| {
+        let (name, space, _) = session_info(address);
+        (name, space)
+    });
+    let repo = text(&a.repo);
+    let report = Report {
+        title: text(&a.title),
+        what: text(&a.what),
+        repo: if repo.is_empty() { repo } else { main_checkout(&repo) },
+        places: a.places.iter().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect(),
+        repro: text(&a.repro),
+        evidence: text(&a.evidence),
+        space,
+        session,
+        session_name,
+    };
+    add_in(&path(), &mut Live::to_tell(), id, Later { at, added: true, report }, a.dry_run)
+}
+
+/// `add`, in book `p` and world `w`.
+fn add_in(p: &Path, w: &mut dyn World, id: &str, l: Later, dry_run: bool) -> Result<Value> {
+    let id = id.trim().to_lowercase();
+    let r = &l.report;
+    if [&r.title, &r.what, &r.repro, &r.evidence].iter().all(|t| t.trim().is_empty()) && r.places.is_empty() {
+        bail!("say what was learned about {id}: --what \"…\", --place <file:lines>, --repro \"…\" or --evidence \"…\"");
+    }
+    let none = || format!("no finding {id} (tower finding list)");
+    if dry_run {
+        let mut f = load_from(p).findings.into_iter().find(|f| f.id == id).with_context(none)?;
+        let new = learn(&mut f, l);
+        return Ok(json!({ "dry_run": true, "id": f.id, "title": f.report.title, "kept": new,
+            "next": format!("{} {} (\"{}\"); nothing was changed.", if new { "Would be kept with" } else { "Every word of it stands already in" }, f.id, f.report.title) }));
+    }
+    let (f, kept) = update_at(p, |b| {
+        let f = b.findings.iter_mut().find(|f| f.id == id)?;
+        let new = learn(f, l.clone());
+        Some((f.clone(), Kept { new, unwritten: write_up(p, f).err().map(|e| e.to_string()) }))
+    })
+    .with_context(none)?;
+    saved(p, &f)?;
+    let since = since_in(p, w, &f, &l, &kept);
+    let mut out = json!({ "id": f.id, "title": f.report.title, "state": f.state, "space": f.spun_to, "url": f.url, "next": since["says"] });
+    for k in ["kept", "writeup", "artifact_older", "told", "not_told"] {
+        if !since[k].is_null() {
+            out[k] = since[k].clone();
+        }
+    }
+    Ok(out)
+}
+
+/// Who learned what is added: its space, address and name. `--from` is an
+/// address, or a name with one as a finding lists them ("api (t9)"); none:
+/// whoever runs the command. An address goes to another session once its own
+/// is gone, so one from another day (`--at`), or given with its name or its
+/// space, is taken as it is said; any other is looked up.
+fn who_adds(from: Option<&str>, space: Option<&str>, past: bool, caller: Option<String>, look: impl Fn(&str) -> (String, String)) -> (String, String, String) {
+    let space = space.unwrap_or("").trim().to_string();
+    let given = from.map(str::trim).filter(|f| !f.is_empty());
+    let from = given.map(String::from).or(caller).unwrap_or_default();
+    if let Some((name, address)) = from.strip_suffix(')').and_then(|f| f.rsplit_once(" (")) {
+        return (space, address.trim().to_string(), name.trim().to_string());
+    }
+    if from.is_empty() || (given.is_some() && (past || !space.is_empty())) {
+        return (space, from, String::new());
+    }
+    let (name, its) = look(&from);
+    (if space.is_empty() { its } else { space }, from, name)
+}
+
+/// "2026-11-16 19:40" (local time, as `when` writes it) in Unix ms.
+fn at_ms(text: &str) -> Option<u64> {
+    let (day, time) = text.trim().split_once([' ', 'T'])?;
+    let n = |t: &str| t.parse::<i32>().ok();
+    let (ymd, hm) = (day.split('-').map(n).collect::<Option<Vec<_>>>()?, time.trim().split(':').map(n).collect::<Option<Vec<_>>>()?);
+    let ([y, m, d], [h, min]) = (<[i32; 3]>::try_from(ymd).ok()?, <[i32; 2]>::try_from(hm).ok()?);
+    if !((1970..=9999).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d) && (0..24).contains(&h) && (0..60).contains(&min)) {
+        return None;
+    }
+    // SAFETY: mktime reads the struct we own and fills it in.
+    let secs = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        (tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_isdst) = (y - 1900, m - 1, d, h, min, -1);
+        let secs = libc::mktime(&mut tm);
+        // (The 31st of a month that has 30 days is no day.)
+        if tm.tm_mday == d { secs } else { -1 }
+    };
+    u64::try_from(secs).ok().map(|s| s * 1000)
 }
 
 /// Files a finding the tower made itself (its Claude Code watch: no
@@ -1474,6 +1834,10 @@ pub trait World {
     /// (its finding waits in line) goes only to one that is, never waking an
     /// idle one (in a ready bug space, a turn there is bug work again).
     fn working(&mut self, session: &str) -> bool;
+    /// The session that works on a finding in its space `space` now, or why
+    /// there is none to tell (it closed, or is ready or quiet: a line there
+    /// would start bug work again).
+    fn who_works(&mut self, space: &str) -> std::result::Result<String, String>;
     /// A line for the user: into the record, and said when `say`.
     fn tell_user(&mut self, f: &Finding, text: &str, say: bool);
     /// Whether Herdr's window answers now (after a space didn't open: when
@@ -1501,6 +1865,12 @@ impl Live {
         let mut w = Live::seen(None);
         w.herdr_down = crate::spaces::windows_open().is_none();
         w
+    }
+
+    /// The world for telling a session something: the tower's missions alone.
+    /// Whether a space may open isn't asked of it.
+    fn to_tell() -> Live {
+        Live { spaces: crate::spaces::load(), sessions: None, procs: None, limits: Limits::now(), memory: None, herdr_down: false }
     }
 
     /// The world as the tower's files, Herdr's terminals (`hc ls`) and macOS
@@ -1586,6 +1956,30 @@ pub fn hold_for_space(space: &str) -> Option<String> {
     Room { disk: None, ..world.room(&b, history::now_ms()) }.hold_for(space)
 }
 
+/// The session at work in the bug space `space`, by the tower's missions
+/// (`s`) and Herdr's terminals (`list`): one in a turn first, then the one
+/// that had the most of them; never its tower or a reviewer. Or why there is
+/// none to tell.
+fn works_in(s: &crate::spaces::Spaces, list: Option<&[crate::hc::Row]>, reviewers: &[(String, String)], space: &str) -> std::result::Result<String, String> {
+    use crate::missions::State;
+    // (One the missions don't have yet has just opened: `bug_space_holds`.)
+    if let Some((_, m)) = crate::missions::of(s, space) {
+        if m.state == State::Closed || m.closed_ms.is_some() || m.closing_ms.is_some() || m.archived_ms.is_some() {
+            return Err(format!("its space \"{space}\" has closed, so nobody works on it there any more. If the bug is still there, report it (tower finding report): that files it new and opens a space"));
+        }
+        if m.state != State::Open {
+            return Err(format!("its space \"{space}\" is {}, and a line there would start bug work again", m.state.word()));
+        }
+    }
+    let list = list.ok_or("Herdr's terminals couldn't be listed, so who works on it isn't known")?;
+    list.iter()
+        .filter(|t| t.live && matches!(t.agent.as_str(), "claude-code" | "codex") && t.space().is_some_and(|w| w.eq_ignore_ascii_case(space.trim())))
+        .filter(|t| !t.name.as_deref().is_some_and(crate::brain::is_brain_name) && !reviewers.iter().any(|(_, r)| *r == t.address))
+        .max_by_key(|t| (t.status() == crate::hc::SessionStatus::Working, t.turn))
+        .map(|t| t.address.clone())
+        .ok_or_else(|| format!("no session runs in its space \"{space}\""))
+}
+
 /// The live Claude Code and Codex sessions among `hc ls`'s terminals.
 fn sessions_in(list: &[crate::hc::Row]) -> usize {
     list.iter().filter(|t| t.live && matches!(t.agent.as_str(), "claude-code" | "codex")).count()
@@ -1618,7 +2012,8 @@ impl World for Live {
         }
         // As a fork of the space it was found in would be: right after it, linked to it.
         let placed = place_after(&f.report.space, &space);
-        Ok(json!({ "space": space, "placed": placed, "launch": r }))
+        let session = r["sessions"].as_array().into_iter().flatten().filter(|s| s["error"].is_null()).find_map(|s| s["address"].as_str());
+        Ok(json!({ "space": space, "session": session, "placed": placed, "launch": r }))
     }
 
     fn tell(&mut self, session: &str, text: &str) -> bool {
@@ -1633,6 +2028,10 @@ impl World for Live {
 
     fn herdr_answers(&mut self) -> bool {
         crate::spaces::windows_open().is_some()
+    }
+
+    fn who_works(&mut self, space: &str) -> std::result::Result<String, String> {
+        works_in(&self.spaces, crate::hc::list_on(None).ok().as_deref(), &reviewers(), space)
     }
 
     fn tell_user(&mut self, f: &Finding, text: &str, said: bool) {
@@ -1660,7 +2059,18 @@ pub fn published_in(p: &Path, w: &mut dyn World, id: &str, url: &str, now: u64) 
     if !url.starts_with("https://") {
         bail!("--url is the artifact's link (https://claude.ai/…), not {url:?}");
     }
-    let f = match update_at(p, |b| claim_or_queue(b, id, url, now, &|b| w.full(b, now))).with_context(|| format!("no finding {id} (tower finding list)"))? {
+    let (claim, anew) = update_at(p, |b| {
+        let older = |b: &Book| b.findings.iter().any(|f| f.id == id && f.artifact_older);
+        let was = older(b);
+        let claim = claim_or_queue(b, id, url, now, &|b| w.full(b, now));
+        (claim, was && !older(b))
+    });
+    let f = match claim.with_context(|| format!("no finding {id} (tower finding list)"))? {
+        // Its page has what was learned since: nothing opens for that, and nobody is told.
+        Claim::Done(f) | Claim::Opening(f) | Claim::Dropped(f) | Claim::Queued { f, now: false, .. } if anew => {
+            return Ok(json!({ "id": f.id, "state": f.state, "space": f.spun_to, "url": f.url, "artifact_older": false,
+                "next": format!("The artifact of {} ({}) counts as up to date with its write-up again. Nothing opens for that, and nothing more to do.", f.id, f.url) }));
+        }
         Claim::Go(f) => f,
         Claim::Done(f) => return Ok(json!({ "id": f.id, "space": f.spun_to, "url": f.url, "next": format!("Already spun out to \"{}\" ({}): nothing more to do.", f.spun_to, f.url) })),
         Claim::Opening(f) => return Ok(json!({ "id": f.id, "url": f.url, "next": format!("Its space is opening already ({}): nothing more to do.", f.url) })),
@@ -1676,14 +2086,15 @@ pub fn published_in(p: &Path, w: &mut dyn World, id: &str, url: &str, now: u64) 
             } else {
                 false
             };
-            return Ok(json!({ "id": f.id, "state": f.state, "queued": true, "place": place, "why": why, "url": f.url, "finder_told": told,
+            return Ok(json!({ "id": f.id, "state": f.state, "queued": true, "place": place, "why": why, "url": f.url, "finder_told": told, "artifact_older": f.artifact_older,
                 "next": format!(
-                    "Waiting in line for a space, number {place} ({why}). Its space opens by itself when there is room, with the same goal, worktree and write-up{}. Don't publish it again or launch it yourself, and say nothing about it.",
+                    "Waiting in line for a space, number {place} ({why}). Its space opens by itself when there is room, with the same goal, worktree and write-up{}. {}, and say nothing about it.",
                     match (joined, told) {
                         (true, true) => ", and the session that found it was told to carry on",
                         (true, false) => "; the session that found it isn't told, so it isn't woken for this (the record has it)",
                         (false, _) => "",
-                    }
+                    },
+                    first_older(&f, p).unwrap_or_else(|| "Don't publish it again or launch it yourself".into())
                 ) }));
         }
     };
@@ -1712,6 +2123,19 @@ pub fn published_in(p: &Path, w: &mut dyn World, id: &str, url: &str, now: u64) 
                 ) }))
         }
     }
+}
+
+/// What whoever published a finding for the first time does when words came
+/// in after it was filed: its page may be from before them.
+fn first_older(f: &Finding, p: &Path) -> Option<String> {
+    f.artifact_older.then(|| {
+        format!(
+            "Words came in after it was filed (\"Learned since\" in {}): publish that file there once more if your page doesn't have them, then run `tower finding published {} --url {}` again, which says it does; don't launch it yourself",
+            writeups_of(p).join(format!("{}.md", f.id)).display(),
+            f.id,
+            f.url
+        )
+    })
 }
 
 /// The first error among a launch receipt's sessions.
@@ -1755,20 +2179,25 @@ pub fn due() -> bool {
 }
 
 /// Opens a claimed finding's space and tells its finders and the user.
-fn open_claimed(p: &Path, w: &mut dyn World, f: &Finding, now: u64) -> Result<Value> {
-    let id = f.id.as_str();
-    let r = w.launch(f)?;
+fn open_claimed(p: &Path, w: &mut dyn World, asked: &Finding, now: u64) -> Result<Value> {
+    let id = asked.id.as_str();
+    let r = w.launch(asked)?;
     let space = r["space"].as_str().unwrap_or("").to_string();
     let f = update_at(p, |b| {
         let f = b.findings.iter_mut().find(|f| f.id == id)?;
         (f.state, f.spun_to, f.opened_at, f.open_error, f.open_tries) = ("spun-out".into(), space.clone(), now, String::new(), 0);
+        // The write-up kept with the link, for whoever reads it from the folder.
+        let _ = write_up(p, f);
         Some(f.clone())
     })
     .context("the finding went while its space opened")?;
-    // The write-up kept with the link, for whoever reads it from the folder.
-    let dir = writeups_of(p);
-    let _ = std::fs::create_dir_all(&dir);
-    let _ = crate::save::whole(dir.join(format!("{}.md", f.id)), format!("{}\nArtifact: {}\n", writeup(&f), f.url));
+    // Learned while its space opened: its session was asked without it.
+    let missed: Vec<&Later> = f.later.iter().filter(|l| !asked.later.contains(l)).collect();
+    if !missed.is_empty()
+        && let Some(session) = r["session"].as_str()
+    {
+        w.tell(session, &told_since(&f, &missed, &writeups_of(p).join(format!("{}.md", f.id))));
+    }
     // (The tower's own findings have no session to tell.)
     let told = !f.report.session.is_empty() && w.tell(&f.report.session, &told_finder(&f, false));
     // Whoever found it again before it opened: where it went.
@@ -1781,6 +2210,9 @@ fn open_claimed(p: &Path, w: &mut dyn World, f: &Finding, now: u64) -> Result<Va
         if !r[k].is_null() {
             out[k] = r[k].clone();
         }
+    }
+    if let Some(older) = first_older(&f, p) {
+        out["artifact"] = json!(format!("{older}."));
     }
     if f.queued_at > 0 {
         out["waited_ms"] = json!(now.saturating_sub(f.queued_at));
@@ -1993,7 +2425,10 @@ fn print_line(v: &Value) {
 pub fn cmd(a: Args) -> Result<()> {
     let now = history::now_ms();
     let v = match a.action.as_str() {
+        // (Only `add` takes these: anywhere else they would be dropped unsaid.)
+        other if other != "add" && (a.space.is_some() || a.at.is_some()) => bail!("--space and --at are for tower finding add, not {other}"),
         "report" => report(&a, now)?,
+        "add" => add(&a, now)?,
         "published" => published(a.id.as_deref().context("tower finding published <id> --url <link>")?, a.url.as_deref().unwrap_or(""))?,
         "list" => json!(load_from(&path()).findings),
         // Each bug space, and whether the tower closes it now its fix is merged (`crate::merged`).
@@ -2063,7 +2498,7 @@ pub fn cmd(a: Args) -> Result<()> {
             free_percent: a.free_percent,
             swap_gb: a.swap_gb,
         })?,
-        other => bail!("tower finding report|published|list|show|merged|queue|next|bump|drop|pause|play|cap, not {other:?}"),
+        other => bail!("tower finding report|add|published|list|show|merged|queue|next|bump|drop|pause|play|cap, not {other:?}"),
     };
     // The line moved: the daemon looks again, so the state (the panel, the phone) has it now.
     if matches!(a.action.as_str(), "bump" | "drop" | "cap" | "pause" | "play" | "resume") && crate::protocol::is_running() {
@@ -2783,6 +3218,10 @@ mod tests {
         procs: BTreeMap<String, usize>,
         /// Bug spaces that went ready (or quiet): they hold their place only while a process runs.
         ready: BTreeSet<String>,
+        /// The daemon takes no message.
+        deaf: bool,
+        /// Learned while the next space opens: book, finding, words.
+        meanwhile: Option<(PathBuf, String, Later)>,
     }
 
     impl Fake {
@@ -2813,11 +3252,22 @@ mod tests {
             let name = space_for(f, &taken);
             self.at_work.insert(name.clone());
             self.launched.push((f.id.clone(), ticket(f)));
-            Ok(json!({ "space": name }))
+            if let Some((p, id, l)) = self.meanwhile.take() {
+                add_in(&p, &mut Fake::default(), &id, l, false).unwrap();
+            }
+            Ok(json!({ "space": name, "session": format!("fix-{}", f.id) }))
         }
         fn tell(&mut self, session: &str, text: &str) -> bool {
-            self.told.push((session.into(), text.into()));
-            true
+            if !self.deaf {
+                self.told.push((session.into(), text.into()));
+            }
+            !self.deaf
+        }
+        fn who_works(&mut self, space: &str) -> std::result::Result<String, String> {
+            match self.at_work.contains(space) && !self.ready.contains(space) {
+                true => Ok("t90".into()),
+                false => Err(format!("its space \"{space}\" is ready")),
+            }
         }
         fn working(&mut self, session: &str) -> bool {
             !self.idle.contains(session)
@@ -3528,5 +3978,380 @@ mod tests {
         // A finder in a turn is told.
         let v = published_in(&p, &mut w, "f3", &url("f3"), 30_000).unwrap();
         assert_eq!(v["finder_told"].as_bool(), Some(true));
+    }
+
+    // ---- what is learned later ----
+
+    /// A later report of the reset mail bug (f3 of `four_bugs`), or words
+    /// added to it, by `name` of the space "admin".
+    fn since(at: u64, added: bool, name: &str, what: &str, place: &str, evidence: &str) -> Later {
+        let title = if added { "" } else { "Password reset mail links to the staging host" };
+        let mut r = rep(title, what, if added { "" } else { "/w/shop-api" }, if place.is_empty() { &[] } else { std::slice::from_ref(&place) });
+        (r.space, r.session, r.session_name, r.evidence) = ("admin".into(), format!("t-{name}"), name.into(), evidence.into());
+        Later { at, added, report: r }
+    }
+
+    /// `tower finding report`, once the bug was judged off its goal.
+    fn report_again(p: &Path, w: &mut Fake, l: &Later) -> Value {
+        let (filed, kept) = file_in(p, l.report.clone(), l.at, |_| true, &Apart::default()).unwrap();
+        let Filed::Again(f) = filed else { panic!("again, not new: {filed:?}") };
+        again_in(p, w, &f, l, &kept, l.at).unwrap()
+    }
+
+    fn md(p: &Path, id: &str) -> String {
+        std::fs::read_to_string(writeups_of(p).join(format!("{id}.md"))).unwrap()
+    }
+
+    /// Each part of `parts` stands in `text`, once, in this order.
+    fn once_in_order(text: &str, parts: &[&str]) {
+        let mut from = 0;
+        for part in parts {
+            assert_eq!(text.matches(part).count(), 1, "{part:?} once in {text}");
+            let at = text.find(part).unwrap();
+            assert!(at >= from, "{part:?} after the one before it in {text}");
+            from = at;
+        }
+    }
+
+    /// The four bugs published with room for no more than one space: f1 has it, f2 to f4 wait.
+    fn three_in_line(name: &str) -> (PathBuf, Fake) {
+        let p = book_file(name);
+        let filed = four_bugs(&p);
+        let mut w = Fake { limits: Limits { spaces: 1, sessions: 0, ..Default::default() }, ..Default::default() };
+        for f in &filed {
+            published_in(&p, &mut w, &f.id, &url(&f.id), 10_000).unwrap();
+        }
+        w.told.clear();
+        (p, w)
+    }
+
+    /// 2026-12-24: two reports of bugs that waited in line were filed as
+    /// found before, and what they said was thrown away: the space that took
+    /// the bug up later never saw what was learned since.
+    #[test]
+    fn what_was_learned_while_a_bug_waited_reaches_the_session_of_its_space() {
+        let (p, mut w) = three_in_line("since");
+        // Found again by another session, with a place and evidence of its own.
+        let v = report_again(&p, &mut w, &since(20_000, false, "ui", "The link is built from MAIL_HOST, which staging sets.", "src/config/hosts.ts:7", "A mail of today links to staging."));
+        assert_eq!((v["filed"].as_str(), v["id"].as_str(), v["kept"].as_bool()), (Some("again"), Some("f3"), Some(true)));
+        let kept_at = format!("Its words are kept with f3, under \"Learned since\" in {}.", writeups_of(&p).join("f3.md").display());
+        assert!(v["next"].as_str().unwrap().contains(&kept_at), "{v}");
+        // Found again by the session that found it first: its address was there, its words weren't.
+        let mut own = since(30_000, false, "x", "It happens for invited users only.", "", "");
+        (own.report.space, own.report.session, own.report.session_name) = ("checkout".into(), "t33".into(), "checkout-2".into());
+        assert_eq!(report_again(&p, &mut w, &own)["kept"], true);
+        // Added by its id: not judged, nothing opened, nobody told (it waits).
+        let told = w.told.len();
+        let v = add_in(&p, &mut w, " F3 ", since(40_000, true, "ops", "Cause: the worker reads the host once, at its start.", "src/worker/env.ts:12", ""), false).unwrap();
+        assert_eq!((v["id"].as_str(), v["kept"].as_bool(), v["state"].as_str(), v["told"].is_null()), (Some("f3"), Some(true), Some("queued"), true));
+        assert!(v["next"].as_str().unwrap().contains(&kept_at) && v["next"].as_str().unwrap().contains("it waits in line, and its space gets this with the write-up when it opens"), "{v}");
+        assert_eq!((w.told.len(), w.launched.len(), load_from(&p).findings.len(), place_in_line(&load_from(&p), "f3")), (told, 1, 4, Some(2)));
+        // All of it stands in the write-up, in order, each with when and by whom.
+        let parts = [
+            "## Learned since".to_string(),
+            format!("### Seen again {}, by ui (t-ui) in the space \"admin\"", when(20_000)),
+            "The link is built from MAIL_HOST, which staging sets.".into(),
+            "Evidence: A mail of today links to staging.".into(),
+            "- `src/config/hosts.ts:7`".into(),
+            ", by checkout-2 (t33) in the space \"checkout\"\n".into(),
+            "It happens for invited users only.".into(),
+            format!("### Learned {}, by ops (t-ops)", when(40_000)),
+            "Cause: the worker reads the host once, at its start.".into(),
+            "- `src/worker/env.ts:12`".into(),
+        ];
+        let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+        once_in_order(&md(&p, "f3"), &parts);
+        // Its turn comes: its session is asked with all of it, and that the page may be older.
+        w.at_work.clear();
+        open_next_in(&p, &mut w, 50_000).unwrap();
+        w.at_work.clear();
+        assert_eq!(open_next_in(&p, &mut w, 60_000).unwrap().unwrap()["id"], "f3");
+        let (_, asked) = w.launched.last().unwrap();
+        once_in_order(asked, &parts);
+        assert!(asked.contains(&format!("Its write-up: {} (that page may be older than the write-up below", url("f3"))), "{asked}");
+        once_in_order(&md(&p, "f3"), &parts);
+        assert!(md(&p, "f3").ends_with(&format!("\nArtifact: {}\n", url("f3"))));
+        // Nothing learned: the ticket says nothing of an older page.
+        assert!(!w.launched[0].1.contains("older") && !w.launched[0].1.contains("Learned since"), "{}", w.launched[0].1);
+    }
+
+    #[test]
+    fn the_very_same_words_are_kept_once() {
+        let (p, mut w) = three_in_line("same-words");
+        let f3 = |p: &Path| load_from(p).findings[2].clone();
+        // Word for word what it was filed with, line ends aside, by its own finder and by another.
+        let mut same = f3(&p).report;
+        same.what = same.what.replace(' ', "\n ");
+        let before = md(&p, "f3");
+        for (at, who) in [(20_000, "t33"), (21_000, "t50")] {
+            same.session = who.into();
+            let v = report_again(&p, &mut w, &Later { at, added: false, report: same.clone() });
+            assert_eq!((v["kept"].as_bool(), v["artifact_older"].is_null()), (Some(false), true));
+            assert!(v["next"].as_str().unwrap().contains("Every word of it stands in f3 already"), "{v}");
+        }
+        assert_eq!((f3(&p).later.len(), f3(&p).artifact_older, f3(&p).again.len()), (0, false, 1), "its second finder is listed all the same");
+        assert_eq!(md(&p, "f3").split("\n## Found again by").next().unwrap(), before.as_str());
+        // New evidence with words that stand there: kept whole, the old words not said twice.
+        let mut more = since(30_000, false, "ui", &same.what, "src/auth/mail.ts:88", "The mail of the 3rd.");
+        assert_eq!(report_again(&p, &mut w, &more)["kept"], true);
+        assert_eq!(f3(&p).later[0].report.what, same.what, "kept as it was given");
+        once_in_order(&md(&p, "f3"), &["The reset mail's link points at staging.", "- `src/auth/mail.ts:88`", "The mail of the 3rd."]);
+        // A part of what was learned since, once more: nothing new.
+        more.report.evidence = "The mail  of the 3rd.".into();
+        more.added = true;
+        let v = add_in(&p, &mut w, "f3", more, false).unwrap();
+        assert_eq!((v["kept"].as_bool(), f3(&p).later.len()), (Some(false), 1));
+    }
+
+    #[test]
+    fn a_space_at_work_on_it_is_told_in_one_line_and_no_other_is() {
+        let (p, mut w) = three_in_line("told-since");
+        let space = load_from(&p).findings[0].spun_to.clone();
+        let words = |at: u64, what: &str| {
+            let mut l = since(at, false, "ui", what, "src/invoice/money.ts:4", "Total: 12,00 EUR\nfor a shop in USD.");
+            l.report.title = "Invoice PDF renders totals in the wrong currency".into();
+            l
+        };
+        let to_fix = |w: &Fake| w.told.iter().filter(|(a, _)| a == "t90").map(|(_, t)| t.clone()).collect::<Vec<_>>();
+        // f1's space is at work: its session gets the words, in one line, and where all of it is.
+        let v = report_again(&p, &mut w, &words(20_000, "The currency is read from the server's locale."));
+        assert_eq!((v["id"].as_str(), v["told"].as_str()), (Some("f1"), Some("t90")));
+        assert!(v["next"].as_str().unwrap().contains(&format!("t90, which works on it in \"{space}\", is told in one line.")), "{v}");
+        let line = to_fix(&w).remove(0);
+        assert!(!line.contains('\n'), "{line}");
+        for part in ["f1", "by ui (t-ui)", "The currency is read from the server's locale", "in src/invoice/money.ts:4", "Total: 12,00 EUR for a shop in USD", "f1.md"] {
+            assert!(line.contains(part), "{part:?} in {line}");
+        }
+        // The same words again: not told again.
+        report_again(&p, &mut w, &words(21_000, "The currency is read from the server's locale."));
+        assert_eq!(to_fix(&w).len(), 1);
+        // Added from that space itself: it knows.
+        let mut own = since(22_000, true, "fix", "Only the total is wrong, the lines are right.", "", "");
+        own.report.space = space.clone();
+        let v = add_in(&p, &mut w, "f1", own, false).unwrap();
+        assert_eq!((v["kept"].as_bool(), v["told"].is_null(), to_fix(&w).len()), (Some(true), true, 1));
+        // The daemon takes no message: kept, and said that nobody was told.
+        w.deaf = true;
+        let v = add_in(&p, &mut w, "f1", since(23_000, true, "ops", "Refunds have it too.", "", ""), false).unwrap();
+        assert_eq!((v["kept"].as_bool(), v["told"].is_null()), (Some(true), true));
+        assert!(v["next"].as_str().unwrap().contains("No session is told: the message to t90"), "{v}");
+        w.deaf = false;
+        // Ready: kept, and not woken for it.
+        w.ready.insert(space);
+        let v = add_in(&p, &mut w, "f1", since(24_000, true, "ops", "Credit notes have it too.", "", ""), false).unwrap();
+        assert_eq!((v["kept"].as_bool(), v["told"].is_null(), to_fix(&w).len()), (Some(true), true, 1));
+        assert!(v["next"].as_str().unwrap().contains("No session is told: its space"), "{v}");
+        assert_eq!(load_from(&p).findings[0].later.len(), 4);
+    }
+
+    #[test]
+    fn what_comes_in_while_its_space_opens_is_told_to_its_session() {
+        let p = book_file("meanwhile");
+        four_bugs(&p);
+        let mut w = Fake { meanwhile: Some((p.clone(), "f1".into(), since(11_000, true, "ops", "Refunds have it too.", "", ""))), ..Default::default() };
+        published_in(&p, &mut w, "f1", &url("f1"), 10_000).unwrap();
+        assert!(!w.launched[0].1.contains("Refunds have it too"));
+        let told: Vec<&String> = w.told.iter().filter(|(a, _)| a == "fix-f1").map(|(_, t)| t).collect();
+        assert!(told.len() == 1 && told[0].contains("Refunds have it too"), "{:?}", w.told);
+        assert!(md(&p, "f1").contains("Refunds have it too.") && md(&p, "f1").ends_with(&format!("Artifact: {}\n", url("f1"))));
+        // Nothing came in: its session is asked, and told nothing more.
+        published_in(&p, &mut w, "f2", &url("f2"), 12_000).unwrap();
+        assert!(!w.told.iter().any(|(a, _)| a == "fix-f2"));
+    }
+
+    #[test]
+    fn an_artifact_older_than_its_write_up_says_so_until_it_is_published_again() {
+        let (p, mut w) = three_in_line("older");
+        let older = |p: &Path, i: usize| load_from(p).findings[i].artifact_older;
+        drop_from_line_at(&p, "f4");
+        for (i, id) in [(0, "f1"), (2, "f3"), (3, "f4")] {
+            let v = add_in(&p, &mut w, id, since(20_000, true, "ops", "It began with the last release.", "", ""), false).unwrap();
+            assert_eq!((v["artifact_older"].as_bool(), older(&p, i)), (Some(true), true), "{id}");
+            assert!(v["next"].as_str().unwrap().contains(&format!("run `tower finding published {id} --url {}`", url(id))), "{v}");
+        }
+        assert!(!older(&p, 1), "f2 as it was");
+        // Another page of it, by another tower: the finding keeps its own, and stays as it is.
+        published_in(&p, &mut w, "f1", "https://claude.ai/artifact/other", 25_000).unwrap();
+        assert_eq!((load_from(&p).findings[0].url.clone(), older(&p, 0)), (url("f1"), true));
+        // Published again under the same link (its page made anew), at work, in line or dropped.
+        let (told, user, launched, before) = (w.told.len(), w.user.len(), w.launched.len(), load_from(&p));
+        for (i, id) in [(0, "f1"), (2, "f3"), (3, "f4")] {
+            let v = published_in(&p, &mut w, id, &url(id), 30_000).unwrap();
+            assert!(v["next"].as_str().unwrap().contains("counts as up to date with its write-up again"), "{v}");
+            let mut was = before.findings[i].clone();
+            was.artifact_older = false;
+            assert_eq!(load_from(&p).findings[i], was, "nothing else of it changed");
+        }
+        assert_eq!((w.told.len(), w.user.len(), w.launched.len()), (told, user, launched), "nothing opened, nobody told");
+        // And once more: as before.
+        assert!(published_in(&p, &mut w, "f1", &url("f1"), 31_000).unwrap()["next"].as_str().unwrap().contains("Already spun out"));
+    }
+
+    fn drop_from_line_at(p: &Path, id: &str) {
+        update_at(p, |b| drop_from_line(b, id, 15_000)).unwrap();
+    }
+
+    /// The page of a finding published for the first time may be from
+    /// before the words that came in after it was filed.
+    #[test]
+    fn a_first_publish_after_more_was_learned_asks_for_a_look() {
+        let p = book_file("first-older");
+        four_bugs(&p);
+        let mut w = Fake { limits: Limits { spaces: 1, sessions: 0, ..Default::default() }, ..Default::default() };
+        for id in ["f1", "f2"] {
+            add_in(&p, &mut w, id, since(5_000, true, "ops", "It began with the last release.", "", ""), false).unwrap();
+        }
+        let opened = published_in(&p, &mut w, "f1", &url("f1"), 10_000).unwrap();
+        assert!(opened["artifact"].as_str().unwrap().contains("Words came in after it was filed"), "{opened}");
+        assert!(w.launched[0].1.contains("that page may be older"));
+        let queued = published_in(&p, &mut w, "f2", &url("f2"), 10_000).unwrap();
+        assert!(queued["next"].as_str().unwrap().contains("Words came in after it was filed"), "{queued}");
+        published_in(&p, &mut w, "f2", &url("f2"), 11_000).unwrap();
+        assert!(!load_from(&p).findings[1].artifact_older);
+        let plain = published_in(&p, &mut w, "f3", &url("f3"), 12_000).unwrap();
+        assert!(plain["next"].as_str().unwrap().contains("Don't publish it again or launch it yourself, and say nothing"), "{plain}");
+    }
+
+    /// A finding as the towers before `later` had it.
+    #[derive(Debug, Default, PartialEq, Deserialize)]
+    #[serde(default)]
+    struct Before {
+        id: String,
+        report: Report,
+        at: u64,
+        state: String,
+        publishing_at: u64,
+        url: String,
+        spun_to: String,
+        again: Vec<String>,
+        follows: String,
+        follows_space: String,
+        follows_url: String,
+        not_same: Vec<String>,
+        queued_at: u64,
+        queue_rank: u64,
+        dropped_at: u64,
+        opened_at: u64,
+        open_error: String,
+        open_tries: u32,
+    }
+
+    #[test]
+    fn an_old_file_reads_as_before_and_an_older_tower_reads_a_new_one() {
+        let (p, mut w) = three_in_line("old-file");
+        // Nothing learned: the file has not a word of it, so it is an old one.
+        let old = std::fs::read_to_string(&p).unwrap();
+        assert!(!old.contains("\"later\"") && !old.contains("artifact_older"), "{old}");
+        let read = load_from(&p);
+        assert_eq!((read.findings.len(), read.findings.iter().all(|f| f.later.is_empty() && !f.artifact_older)), (4, true));
+        assert_eq!(serde_json::to_string_pretty(&read).unwrap(), old, "read and written: the same file");
+        // Learned since: an older tower has every finding, and all it knows of each.
+        let was: Vec<Before> = serde_json::from_value(serde_json::from_str::<Value>(&old).unwrap()["findings"].clone()).unwrap();
+        for id in ["f1", "f3"] {
+            add_in(&p, &mut w, id, since(20_000, true, "ops", "It began with the last release.", "src/a.ts:1", "log"), false).unwrap();
+        }
+        let new = std::fs::read_to_string(&p).unwrap();
+        assert!(new.contains("\"later\"") && new.contains("\"artifact_older\": true"));
+        let reads: Vec<Before> = serde_json::from_value(serde_json::from_str::<Value>(&new).unwrap()["findings"].clone()).unwrap();
+        assert_eq!(reads, was);
+        assert_eq!(reads.iter().map(|f| (f.id.as_str(), f.state.as_str())).collect::<Vec<_>>(), [("f1", "spun-out"), ("f2", "queued"), ("f3", "queued"), ("f4", "queued")]);
+    }
+
+    #[test]
+    fn words_that_couldnt_be_written_are_not_said_to_be_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let (p, mut w) = three_in_line("unwritten");
+        let dir = p.parent().unwrap().to_path_buf();
+        let mode = |m: u32| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+        let l = since(20_000, false, "ui", "The link is built from MAIL_HOST.", "", "");
+        mode(0o555);
+        let added = add_in(&p, &mut w, "f3", l.clone(), false);
+        let filed = file_in(&p, l.report.clone(), l.at, |_| true, &Apart::default());
+        mode(0o755);
+        for e in [added.unwrap_err(), filed.unwrap_err()] {
+            assert!(format!("{e:#}").contains("nothing of this was kept with f3, run it again"), "{e:#}");
+        }
+        assert!(load_from(&p).findings[2].later.is_empty());
+        // The book took it, its write-up file didn't: said, and where all of it is.
+        let v = crate::save::tests::with_room(10, || add_in(&p, &mut w, "f3", l, false)).unwrap();
+        assert_eq!((v["kept"].as_bool(), load_from(&p).findings[2].later.len()), (Some(true), 1));
+        assert!(v["next"].as_str().unwrap().contains("couldn't be written") && v["next"].as_str().unwrap().contains("`tower finding show f3` has all of it"), "{v}");
+    }
+
+    #[test]
+    fn adding_needs_words_and_a_finding_and_a_dry_run_changes_nothing() {
+        let (p, mut w) = three_in_line("add");
+        let old = std::fs::read_to_string(&p).unwrap();
+        let l = since(20_000, true, "ops", "It began with the last release.", "", "");
+        let e = add_in(&p, &mut w, "f3", since(20_000, true, "ops", " ", "", ""), false).unwrap_err();
+        assert!(e.to_string().starts_with("say what was learned about f3"), "{e}");
+        assert!(add_in(&p, &mut w, "f9", l.clone(), false).unwrap_err().to_string().contains("no finding f9"));
+        let v = add_in(&p, &mut w, "f3", l.clone(), true).unwrap();
+        assert_eq!((v["dry_run"].as_bool(), v["kept"].as_bool()), (Some(true), Some(true)));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), old);
+        assert!(!md(&p, "f3").contains("last release"));
+        // A place alone is something.
+        assert_eq!(add_in(&p, &mut w, "f3", since(20_000, true, "ops", "", "src/auth/mail.ts:120", ""), false).unwrap()["kept"], true);
+        // Its place among the others is when it was seen, not when it was added.
+        add_in(&p, &mut w, "f3", l, false).unwrap();
+        add_in(&p, &mut w, "f3", since(12_000, true, "ops", "Seen first on the 2nd.", "", ""), false).unwrap();
+        once_in_order(&md(&p, "f3"), &["Seen first on the 2nd.", "src/auth/mail.ts:120", "It began with the last release."]);
+    }
+
+    #[test]
+    fn who_learned_it_and_when() {
+        let look = |a: &str| (format!("name-of-{a}"), format!("space-of-{a}"));
+        let who = |from: Option<&str>, space: Option<&str>, past: bool| who_adds(from, space, past, Some("t2".into()), look);
+        let is = |s: &str, a: &str, n: &str| (s.to_string(), a.to_string(), n.to_string());
+        assert_eq!(who(None, None, false), is("space-of-t2", "t2", "name-of-t2"), "whoever runs it");
+        assert_eq!(who(Some("t9"), None, false), is("space-of-t9", "t9", "name-of-t9"));
+        // Of another day: that address may be another session's by now.
+        assert_eq!(who(Some("t9"), None, true), is("", "t9", ""));
+        assert_eq!(who(Some("t9"), Some("shop"), false), is("shop", "t9", ""));
+        assert_eq!(who(Some("api (t9)"), Some("shop \u{203a} bug-a"), true), is("shop \u{203a} bug-a", "t9", "api"));
+        assert_eq!(who_adds(None, None, false, None, look), is("", "", ""), "a plain shell");
+        // The time as the write-up has it.
+        let at = at_ms("2026-11-16 19:40").unwrap();
+        assert_eq!((when(at).as_str(), at_ms(" 2026-11-16T19:40 ")), ("2026-11-16 19:40", Some(at)));
+        for no in ["", "2026-11-16", "19:40", "2026-13-01 10:00", "2026-11-31 10:00", "2026-11-16 25:00", "2026-11-16 10:00:00", "yesterday 10:00"] {
+            assert_eq!(at_ms(no), None, "{no:?}");
+        }
+    }
+
+    #[test]
+    fn the_session_at_work_in_a_space_is_neither_its_tower_nor_a_reviewer() {
+        use crate::missions::{Mission, State};
+        let row = |address: &str, name: &str, status: &str, turn: u64, place: &str| crate::hc::Row {
+            address: address.into(),
+            agent: "claude-code".into(),
+            live: true,
+            status: Some(status.into()),
+            turn: Some(turn),
+            place: format!("{place} / tab"),
+            name: Some(name.to_string()).filter(|n| !n.is_empty()),
+            ..Default::default()
+        };
+        let bug = "shop \u{203a} bug-mail";
+        let mut list = vec![
+            row("t1", "tower-shop-bug-mail", "working", 90, bug),
+            row("t2", "shop-review-api-3", "working", 80, bug),
+            row("t3", "", "idle", 2, bug),
+            row("t4", "", "idle", 7, bug),
+            row("t5", "", "working", 99, "shop"),
+        ];
+        let reviewers = [(bug.to_string(), "t2".to_string())];
+        let mut s = crate::spaces::Spaces::default();
+        s.missions.insert(bug.into(), Mission::born(1));
+        let works = |s: &crate::spaces::Spaces, list: &[crate::hc::Row]| works_in(s, Some(list), &reviewers, bug);
+        assert_eq!(works(&s, &list), Ok("t4".into()), "the one with the most turns");
+        list[2].status = Some("working".into());
+        assert_eq!(works(&s, &list), Ok("t3".into()), "one in a turn first");
+        assert!(works(&s, &list[..2]).unwrap_err().contains("no session runs in its space"));
+        assert!(works_in(&s, None, &reviewers, bug).unwrap_err().contains("couldn't be listed"));
+        // Ready or quiet: not woken. Closed: nobody works on it, and what to do then.
+        for (state, says) in [(State::Ready, "is ready"), (State::Quiet, "is quiet"), (State::Closed, "report it (tower finding report)")] {
+            s.missions.get_mut(bug).unwrap().state = state;
+            assert!(works(&s, &list).unwrap_err().contains(says), "{state:?}");
+        }
     }
 }

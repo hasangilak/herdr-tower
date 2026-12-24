@@ -440,7 +440,11 @@ enum Cmd {
     /// wrong>" --what "<what was found>" [--repo <folder>] [--place <file:lines>]… [--repro
     /// "<how>"] [--evidence "<what shows it>"] [--off-goal] [--not-same <id>]… [--new] [--dry-run]` judges it against
     /// the space's goal and files it once (the same bug found again is told where it went;
-    /// `--not-same f102`: it isn't that one, whatever it shares with it); then publish its
+    /// `--not-same f102`: it isn't that one, whatever it shares with it), and what a later report
+    /// says is kept with it. What is learned about one since goes there too, judged by nothing and
+    /// opening nothing: `tower finding add <id> [--what "<what was learned>"] [--place
+    /// <file:lines>]… [--repro "<how>"] [--evidence "<what shows it>"] [--from <who>] [--space
+    /// <space>] [--at "<YYYY-MM-DD HH:MM>"] [--dry-run]`. A new one: publish its
     /// write-up as an artifact and `tower finding published <id> --url <link>` opens its space
     /// and tells the session that found it and the user. While as many bug spaces work as
     /// `[findings] max_open_spaces` allows, it waits in line instead, with no space and no tower,
@@ -473,10 +477,10 @@ enum Cmd {
     },
     #[command(visible_alias = "findings")]
     Finding {
-        /// report, published, list, show, queue (the default: what waits
+        /// report, add, published, list, show, queue (the default: what waits
         /// for a space, and the room), next, bump, drop, pause, play or cap.
         action: Option<String>,
-        /// The finding (published, show, bump, drop): f1; for cap, the most
+        /// The finding (add, published, show, bump, drop): f1; for cap, the most
         /// bug spaces at work at once (0: no cap).
         id: Option<String>,
         /// The session that found it (its address).
@@ -499,6 +503,13 @@ enum Cmd {
         /// The artifact's link (published).
         #[arg(long)]
         url: Option<String>,
+        /// add: the space it was learned in (default: the session's).
+        #[arg(long)]
+        space: Option<String>,
+        /// add: when it was learned, "2026-11-16 19:40" (default: now). `--from` is then taken as
+        /// it is said ("api (t9)"): an address goes to another session once its own is gone.
+        #[arg(long)]
+        at: Option<String>,
         /// Judged off its space's goal by the tower, whatever words it shares with it.
         #[arg(long)]
         off_goal: bool,
@@ -1397,9 +1408,9 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::SessionModel { model, effort, json } => session_model_cmd(model.as_deref(), effort.as_deref(), json),
         Cmd::Scoring { action, value, low, medium, json } => scoring_cmd(&action, value.as_deref(), low, medium, json),
         Cmd::Releases { space, json } => releases_cmd(space.as_deref(), json),
-        Cmd::Finding { action, id, from, title, what, repo, places, repro, evidence, url, off_goal, not_same, new, dry_run, bug_sessions, sessions, memory, free_percent, swap_gb, json } => {
+        Cmd::Finding { action, id, from, title, what, repo, places, repro, evidence, url, space, at, off_goal, not_same, new, dry_run, bug_sessions, sessions, memory, free_percent, swap_gb, json } => {
             let action = action.unwrap_or_else(|| "queue".into());
-            findings::cmd(findings::Args { action, id, from, title, what, repo, places, repro, evidence, url, off_goal, not_same, new, dry_run, bug_sessions, sessions, memory, free_percent, swap_gb, json })
+            findings::cmd(findings::Args { action, id, from, title, what, repo, places, repro, evidence, url, space, at, off_goal, not_same, new, dry_run, bug_sessions, sessions, memory, free_percent, swap_gb, json })
         }
         Cmd::Impact { pr, verdict, text, json } => impact_cmd(&pr, verdict.as_deref(), &text.join(" "), json),
         Cmd::Pr { action, pr, why, session, space, json } if action == "track" => track_cmd(&pr, session.as_deref(), space.as_deref(), json && why.is_empty()),
