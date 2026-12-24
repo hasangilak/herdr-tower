@@ -734,6 +734,10 @@ impl Plans {
                 }
                 Err(e) => {
                     b.failed += 1;
+                    // (What the user runs there: looked at again soon after it is over.)
+                    if e.is::<brain::start::Theirs>() {
+                        b.next_ms = now() + crate::brains::look_again_ms(b.failed);
+                    }
                     eprintln!("[plans] {id}: the planner didn't start again: {e:#}");
                     if b.failed >= crate::brains::TELL_AFTER {
                         super::brains::planner_down(&plans::planner_name(&id), Some(&format!("{e:#}")), None);
@@ -1649,6 +1653,9 @@ mod tests {
                         if why.contains("is busy") {
                             return Err(brain::start::NotYet::new(why).into());
                         }
+                        if why.contains(" runs in ") {
+                            return Err(brain::start::Theirs(why).into());
+                        }
                         bail!("{why}");
                     }
                     lock(&f.stands).insert(t.to_string(), "idle".into());
@@ -1870,6 +1877,16 @@ mod tests {
         }
         let told = |failed: u32, since: u64| Back { failed, ..Default::default() }.tells(since, crate::brains::STARTING_MS + 5);
         assert!(told(0, 5) && !told(0, 6) && told(crate::brains::TELL_AFTER, 6) && !told(crate::brains::TELL_AFTER - 1, 6));
+        // The user runs something there: looked at again within a minute for as long as it runs, however long.
+        for (why, longest) in [("vim runs in tw-pl", 60_000), ("it didn't start", crate::brains::BACKOFF_MAX_MS)] {
+            *lock(&fake.fails) = Some(why.into());
+            (lock(&plans.back).get_mut("p1").unwrap().failed, lock(&plans.back).get_mut("p1").unwrap().next_ms) = (20, 0);
+            let before = now();
+            plans.look_at("p1", "tw-pl");
+            let (failed, next) = { let b = &lock(&plans.back)["p1"]; (b.failed, b.next_ms) };
+            assert!(failed == 21 && next >= before + longest && next <= now() + longest, "{why}: {}", next - before);
+        }
+        *lock(&plans.back) = Default::default();
         // At its prompt: started, and nothing is left of it. (The three minutes until the user is told count from then
         // on, not from the end of the minute that it is waited for.)
         (*lock(&fake.fails), *lock(&fake.waits_ms)) = (None, 40);
@@ -1957,6 +1974,7 @@ mod tests {
         assert_eq!(quick(gone, || anyhow::anyhow!("it ended as soon as it was started")), (true, 2));
         assert_eq!(quick("Killed: 9", || anyhow::anyhow!("it ended as soon as it was started")), (false, 1));
         assert_eq!(quick(gone, || brain::start::NotYet::new("the shell is busy").into()), (false, 1), "nothing was typed: what stands there is from before");
+        assert_eq!(quick(gone, || brain::start::Theirs("vim runs there".into()).into()), (false, 1), "nor over what the user runs");
         let (r, starts) = tries(&[(shell(), "Killed: 9")], Some("c-1"));
         assert!(r.is_err() && starts == [own], "for another reason: it is tried again with its conversation");
         assert_eq!(tries(&[(brain("idle"), "")], None), (Ok(false), vec![None]));
@@ -3844,7 +3862,7 @@ fn back_with(start: &dyn Fn(Option<&str>) -> Result<()>, h: &dyn Sees, address: 
     if let Some(id) = conversation {
         let up = match start(Some(id)) {
             // (It says so and ends in less than a second: over before anybody saw it run.)
-            Err(e) if !e.is::<brain::start::NotYet>() && no_conversation(&h.screen(address), id) => false,
+            Err(e) if !brain::start::not_typed(&e) && no_conversation(&h.screen(address), id) => false,
             r => r.and_then(|()| comes(h, address, Some(id)))?,
         };
         if up {

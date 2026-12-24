@@ -676,7 +676,8 @@ tower "…"`).
   Code doesn't have that any more, a new one starts there with the plan as
   it stands, and the main tower hears so. What waits in its queue goes in
   either way. It starts none twice, and none over what you run in that
-  shell, a stopped program (ctrl+z) included. It types only at the shell's
+  shell, a stopped program (ctrl+z) included: that is looked at again every
+  minute, and once it is over they come back. It types only at the shell's
   empty prompt: one whose profile still runs, that is in a loop or waits for
   a line or a key of yours, or in which somebody types is left alone and
   looked at again, and after three minutes the card says so. A prompt counts

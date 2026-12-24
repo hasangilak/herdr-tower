@@ -66,6 +66,24 @@ impl std::fmt::Display for NotYet {
 
 impl std::error::Error for NotYet {}
 
+/// Something of the user's runs there: nothing was typed, and the start waits
+/// for its end. The user is told of it, but it is no start that failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Theirs(pub String);
+
+impl std::fmt::Display for Theirs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Theirs {}
+
+/// Whether `e` says that nothing was typed.
+pub fn not_typed(e: &anyhow::Error) -> bool {
+    e.is::<NotYet>() || e.is::<Theirs>()
+}
+
 /// What a terminal shows whose shell is at its prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prompt {
@@ -148,7 +166,7 @@ pub fn start(h: &dyn Terminals, name: &str, line: &str) -> Result<Up> {
     match inside(&t) {
         Inside::Ended => h.make().map(Up::New),
         Inside::Agent | Inside::Starting | Inside::Unknown => Ok(Up::There(address)),
-        Inside::Other(program) => bail!("{program} runs in its terminal ({address}): it is started again once that is over"),
+        Inside::Other(program) => Err(Theirs(format!("{program} runs in its terminal ({address}): it is started again once that is over")).into()),
         Inside::Shell => {
             in_its_shell(h, &t, &address, line)?;
             Ok(Up::InPlace(address))
@@ -186,7 +204,7 @@ pub fn free(h: &dyn Terminals, t: &Value, address: &str) -> Result<(u64, String)
         Some(all) => match all.first() {
             None if prompt.empty => Ok((pid, prompt.screen)),
             None => Err(NotYet { why: format!("something of the user's may stand at the prompt in {address}: somebody typed there"), left: Some(address.into()) }.into()),
-            Some(one) => bail!("a program the shell in {address} started is still there ({one})"),
+            Some(one) => Err(Theirs(format!("a program the shell in {address} started is still there ({one})")).into()),
         },
     }
 }
@@ -513,6 +531,12 @@ pub(crate) mod tests {
         // Stopped with ctrl+z: the shell looks as if nothing ran.
         no(Fake { under: Some(vec!["vim a.md".into()]), ..fake(vec![found(shell())]) }, "vim a.md");
         no(Fake { under: None, ..fake(vec![found(shell())]) }, "isn't known");
+        // Either is the user's own, no try that failed. What isn't known is neither.
+        let theirs = |f: Fake| start(&f, "tower", "line").is_err_and(|e| e.is::<Theirs>() && not_typed(&e));
+        assert!(theirs(fake(vec![found(term(&BARE, &["vim", "a.md"], 140, Value::Null))])));
+        assert!(theirs(Fake { under: Some(vec!["vim a.md".into()]), ..fake(vec![found(shell())]) }));
+        assert!(!theirs(Fake { under: None, ..fake(vec![found(shell())]) }));
+        assert!(not_typed(&NotYet::new("busy").into()) && !not_typed(&anyhow::anyhow!("it didn't start")));
         // Begun between the two looks.
         no(fake(vec![found(shell()), found(term(&BARE, &["vim", "a.md"], 140, Value::Null))]), "something else runs");
     }

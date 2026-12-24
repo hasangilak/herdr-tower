@@ -29,7 +29,7 @@ use super::state::{Shared, lock};
 use super::tts::Mouth;
 use super::watch::{Had, Watches};
 use crate::brain::inside::{Inside, inside};
-use crate::brain::start::NotYet;
+use crate::brain::start::{NotYet, Theirs};
 use crate::brain::{self, Away, Target};
 use crate::brains::{self, Do, Down, Known, Life, SpaceNow, To};
 use crate::config::Config;
@@ -824,6 +824,18 @@ fn not_yet(inner: &mut Inner, name: &str, why: NotYet, now: u64) {
     }
 }
 
+/// The brain called `name` didn't start (`e`). What the user runs there is no
+/// try that failed: it is looked at again within a minute, for as long as it runs.
+fn failed(inner: &mut Inner, name: &str, e: &anyhow::Error, now: u64) {
+    inner.busy.remove(name);
+    let f = inner.failed.entry(name.to_string()).or_default();
+    *f = (f.0 + 1, format!("{e:#}"));
+    let looks = f.0;
+    if let Some(l) = life(inner, name).filter(|_| e.is::<Theirs>()) {
+        (l.tries, l.next_try_ms) = (l.tries.saturating_sub(1), now + brains::look_again_ms(looks));
+    }
+}
+
 /// `down`, each that waits at something on its screen with what that is (`stuck`).
 fn with_what(down: &[Down], stuck: &dyn Fn(&str) -> String) -> Vec<Down> {
     down.iter().cloned().map(|d| Down { why: d.why + &d.at.as_deref().map(stuck).unwrap_or_default(), ..d }).collect()
@@ -1154,10 +1166,7 @@ impl Brains {
             }
             Err(e) => {
                 eprintln!("[brains] {name} didn't start: {e:#}");
-                let mut inner = lock(&self.inner);
-                inner.busy.remove(name);
-                let f = inner.failed.entry(name.to_string()).or_default();
-                *f = (f.0 + 1, format!("{e:#}"));
+                failed(&mut lock(&self.inner), name, &e, crate::history::now_ms());
             }
         }
     }
@@ -1492,6 +1501,20 @@ mod tests {
         }
         assert!(down_now(&mut i, 7).is_empty());
         assert_eq!(names(down_now(&mut i, 4 + brains::STARTING_MS)), ["tower: nothing is typed there: its shell is busy"]);
+        // A program of the user's there: told of after three looks, and looked at within a minute for as long as it runs.
+        let theirs = || Theirs("vim runs there".into()).into();
+        (i.busy, i.main.tries) = (Default::default(), 0);
+        for n in 1..=30 {
+            i.main.tries += 1;
+            failed(&mut i, "tower", &theirs(), 100);
+            assert_eq!((i.main.tries, i.main.next_try_ms), (0, 100 + brains::look_again_ms(n)), "{n}");
+            assert_eq!(names(down_now(&mut i, 101)).is_empty(), n < brains::TELL_AFTER, "{n}");
+        }
+        // (Another failure has its own pause, which grows.)
+        (i.main.tries, i.main.next_try_ms) = (9, 77);
+        failed(&mut i, "tower", &anyhow::anyhow!("the shell in t1 didn't start it"), 100);
+        assert_eq!((i.main.tries, i.main.next_try_ms, i.failed["tower"].0), (9, 77, 31));
+        (i.failed, i.main.tries) = (Default::default(), 1);
         // Told of for a program there, which is over by now: the card says what it is now, at once.
         i.busy.clear();
         i.failed.insert("tower".into(), (brains::TELL_AFTER, "vim runs there".into()));

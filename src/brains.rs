@@ -660,6 +660,13 @@ pub fn backoff_ms(tries: u32) -> u64 {
     (15_000u64 << tries.saturating_sub(1).min(10)).min(BACKOFF_MAX_MS)
 }
 
+/// How long until a terminal is looked at again where the user runs something
+/// (`brain::start::Theirs`), after `looks` at it. A look types nothing, and the
+/// brain is to be back soon after that is over: a minute at most.
+pub fn look_again_ms(looks: u32) -> u64 {
+    backoff_ms(looks).min(60_000)
+}
+
 /// What the tower keeps about a space's brain between looks.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Life {
@@ -1413,6 +1420,7 @@ mod tests {
 
     #[test]
     fn a_brain_that_keeps_dying_is_started_later_each_time() {
+        assert_eq!([1, 2, 3, 4, 5, 20].map(look_again_ms), [15_000, 30_000, 60_000, 60_000, 60_000, 60_000]);
         assert_eq!([1, 2, 3, 4, 5, 6, 7, 20].map(backoff_ms), [15_000, 30_000, 60_000, 120_000, 240_000, 480_000, BACKOFF_MAX_MS, BACKOFF_MAX_MS]);
         let mut lives = BTreeMap::new();
         let shop = [("Shop", space(1))];
