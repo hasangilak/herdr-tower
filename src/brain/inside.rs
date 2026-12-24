@@ -13,6 +13,8 @@ use crate::hc;
 
 /// The programs that are an agent, or start one.
 const AGENTS: [&str; 3] = ["claude", "codex", "cca"];
+/// The programs that run another one, named among their words.
+const RUNS_ANOTHER: [&str; 11] = ["env", "sh", "bash", "zsh", "fish", "dash", "node", "nice", "nohup", "caffeinate", "sandbox-exec"];
 /// How far into a command line its program is looked for (past a shell, `env` and its settings).
 const PROGRAM_WITHIN: usize = 24;
 
@@ -58,8 +60,10 @@ fn base(word: &str) -> &str {
 
 /// A command line that is an agent, or starts one: `claude …`, `env X=1 claude …`,
 /// `bash /x/cca work …`, `zsh -lic 'exec "$@"' zsh claude …`.
+/// (Not `less x/claude`: only what runs another program has it among its words.)
 fn starts_agent(argv: &[&str]) -> bool {
-    argv.iter().take(PROGRAM_WITHIN).any(|w| AGENTS.contains(&base(w)))
+    let Some(first) = argv.first().map(|w| base(w)) else { return false };
+    AGENTS.contains(&first) || RUNS_ANOTHER.contains(&first) && argv.iter().take(PROGRAM_WITHIN).any(|w| AGENTS.contains(&base(w)))
 }
 
 /// What stands in the terminal `t` (`hc get`).
@@ -106,6 +110,14 @@ pub(crate) mod tests {
     }
     pub(crate) fn brain(status: &str) -> Value {
         term(&START, &CLAUDE, 100, json!({ "app": "claude-code", "state": status }))
+    }
+
+    #[test]
+    fn a_program_that_only_reads_an_agents_file_is_the_users() {
+        assert_eq!(inside(&term(&BARE, &["less", "notes/claude"], 140, Value::Null)), Inside::Other("less".into()));
+        for starts in [&["claude", "-n", "tower"][..], &["env", "X=1", "/x/claude"], &["/bin/bash", "/x/cca", "work"], &["node", "/x/claude"]] {
+            assert_eq!(inside(&term(&BARE, starts, 140, Value::Null)), Inside::Starting, "{starts:?}");
+        }
     }
 
     #[test]
