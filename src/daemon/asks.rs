@@ -892,6 +892,7 @@ impl Saved {
         }
         let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        crate::kept::make_way(path)?;
         std::fs::rename(&tmp, path)?;
         Ok(())
     }
@@ -7982,6 +7983,12 @@ pub(super) mod tests {
         let (d, _) = stored(&path);
         d.restore_from(Saved::load(&path), &mut { idle }, &|a| a == "t8", 3);
         assert_eq!(d.list().len(), 2);
+    }
+
+    #[test]
+    fn questions_that_cant_be_read_are_never_written_over() {
+        let dir = tmp("stays");
+        crate::kept::tests::stays_until_put_aside::<Saved>(&dir.0.join("questions.json"), |p| Saved::default().write(p));
     }
 
     #[test]

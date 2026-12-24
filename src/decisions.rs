@@ -2728,6 +2728,7 @@ impl Book {
         let mut kept = serde_json::to_value(self)?;
         kept["labels"] = true.into();
         std::fs::write(&tmp, serde_json::to_vec_pretty(&kept)?)?;
+        crate::kept::make_way(path)?;
         std::fs::rename(&tmp, path)?;
         Ok(())
     }

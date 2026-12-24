@@ -2776,6 +2776,15 @@ pub(super) mod tests {
         }
     }
 
+    #[test]
+    fn a_book_that_cant_be_read_is_never_written_over() {
+        let dir = std::env::temp_dir().join(format!("tower-book-stays-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::kept::tests::stays_until_put_aside::<Book>(&dir.join("decisions.json"), |p| Book::default().save(p));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A book that can't be read says nothing of what is on hold: not known, until the PRs say so, over a restart as
     /// well. None at all is none on hold.
     #[test]
@@ -2801,11 +2810,17 @@ pub(super) mod tests {
             }
             // (With no room to write another in its place, too.)
             let beside = other.with_extension(format!("json.{}.tmp", std::process::id()));
-            for full in [what != "not text", false, false] {
+            for full in [true, true, false, false] {
                 if full {
                     std::fs::create_dir(&beside).unwrap();
                 }
                 assert_eq!(Decisions::or_aside(shared(), other.clone()).holds_lost(), text.is_some(), "{what}, full {full}");
+                // What was in it is whole, in one file beside it.
+                let kept: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|f| f.path()).filter(|f| f.to_string_lossy().contains(&format!("{what}, aside.bad-"))).collect();
+                assert_eq!(kept.len(), usize::from(text.is_some()), "{what}, full {full}");
+                if let (Some(at), Some(t)) = (kept.first(), text.filter(|t| !t.is_empty())) {
+                    assert_eq!(std::fs::read_to_string(at).unwrap(), t, "{what}, full {full}");
+                }
                 if full {
                     std::fs::remove_dir(&beside).unwrap();
                 }

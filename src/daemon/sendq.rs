@@ -646,6 +646,7 @@ impl Book {
         }
         let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        crate::kept::make_way(path)?;
         std::fs::rename(&tmp, path)?;
         Ok(())
     }
@@ -1016,8 +1017,17 @@ impl Book {
 impl SendQueue {
     pub fn open() -> SendQueue {
         let path = config::state_dir().join("queue.json");
-        crate::kept::or_aside::<Book>(&path, "the instructions that waited for their sessions");
-        Self::at(path)
+        Self::or_aside(path)
+    }
+
+    /// `at`, with a file that can't be read put aside whole, and another one in its place at once: told once then.
+    fn or_aside(path: PathBuf) -> SendQueue {
+        let lost = crate::kept::or_aside::<Book>(&path, "the instructions that waited for their sessions");
+        let q = Self::at(path);
+        if lost && let Err(e) = q.save(&q.lock()) {
+            eprintln!("[queue] {e:#}");
+        }
+        q
     }
 
     pub(super) fn at(path: PathBuf) -> SendQueue {
@@ -2981,6 +2991,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         (SendQueue::at(dir.join("queue.json")), Dir(dir))
+    }
+
+    #[test]
+    fn a_queue_that_cant_be_read_is_kept_whole_and_told_once() {
+        let (q, _d) = queue();
+        crate::kept::tests::put_aside_once::<Book>(&q.path, |p| drop(SendQueue::or_aside(p)));
+        let (q, _d) = queue();
+        crate::kept::tests::stays_until_put_aside::<Book>(&q.path, |p| Book::default().save_to(p));
     }
 
     /// Lets the gap after a hand-over pass (not the wait for it to be taken).

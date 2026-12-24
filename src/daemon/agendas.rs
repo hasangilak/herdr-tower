@@ -134,8 +134,17 @@ fn now_ms() -> u64 {
 
 impl Agendas {
     pub fn open() -> Agendas {
-        crate::kept::or_aside::<Ledger>(&agenda::path(), "the tasks it follows for you");
-        Self::at(agenda::path())
+        Self::or_aside(agenda::path())
+    }
+
+    /// `at`, with a file that can't be read put aside whole, and another one in its place at once: told once then.
+    fn or_aside(path: PathBuf) -> Agendas {
+        let lost = crate::kept::or_aside::<Ledger>(&path, "the tasks it follows for you");
+        let a = Self::at(path);
+        if lost {
+            a.save(&a.lock());
+        }
+        a
     }
 
     pub fn at(path: PathBuf) -> Agendas {
@@ -673,6 +682,18 @@ fn gather(ctx: &Ctx, probes: &[Probe]) -> BTreeMap<String, Facts> {
 mod tests {
     use super::retries;
     use crate::agenda::{FailedTask, Ledger, Reg, Tag, TaskEv};
+
+    #[test]
+    fn an_agenda_that_cant_be_read_is_kept_whole_and_told_once() {
+        let dir = std::env::temp_dir().join(format!("herder-tower-agenda-aside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::kept::tests::put_aside_once::<super::Ledger>(&dir.join("agendas.json"), |p| drop(super::Agendas::or_aside(p)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::kept::tests::stays_until_put_aside::<super::Ledger>(&dir.join("agendas.json"), |p| Ledger::default().save_to(p));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A task is dropped, or closed with its request, and the user's "try again, but …" still waits for its
     /// session: it isn't sent, and they hear so once, in their words. Not when they dropped it themselves, on a
