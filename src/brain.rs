@@ -11,6 +11,8 @@ use anyhow::{Result, bail};
 use crate::config::{self, Config};
 use crate::hc;
 
+pub mod inside;
+
 pub const NAME: &str = "tower";
 pub const VOICE_NAME: &str = "tower-voice";
 

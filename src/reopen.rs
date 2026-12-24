@@ -231,11 +231,13 @@ pub fn kept_of(x: &Seen, t: &Value, hooks: Option<&AgentSession>, core_ms: u64, 
 }
 
 /// A terminal Herdr kept as a shell at its prompt (its program was lost):
-/// live, and its foreground is its own shell.
+/// live, and its foreground is its own shell, with nothing given to it to run
+/// (a program that is only starting is in such a shell too: `brain::inside`).
 pub fn kept_shell(t: &Value) -> bool {
     let fg = &t["foreground"];
     let program = fg["argv"][0].as_str().unwrap_or("").rsplit('/').next().unwrap_or("").trim_start_matches('-');
-    t["state"] == "live" && SHELLS.contains(&program) && (fg["pid"].is_null() || fg["pid"] == t["pid"])
+    let bare = fg["argv"].as_array().is_some_and(|a| a.iter().skip(1).all(|w| w.as_str().is_some_and(|w| w.starts_with('-'))));
+    t["state"] == "live" && SHELLS.contains(&program) && bare && (fg["pid"].is_null() || fg["pid"] == t["pid"])
 }
 
 /// The first look of a tower that keeps nothing yet: the sessions its hooks
