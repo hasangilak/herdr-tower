@@ -1268,7 +1268,11 @@ mod tests {
         let down = |why: &str| brains::down_card(&[Down { name: "tower".into(), space: None, why: why.into() }]);
         let (id, _) = d.offer_brains(down("a")).unwrap();
         assert_eq!(d.offer_brains(down("b")).unwrap().0, id, "changed in place");
-        assert!(d.get(&id).is_some_and(|c| c.closed_ms.is_none() && c.detail.contains(": b")));
+        let card = d.get(&id).unwrap();
+        assert!(card.closed_ms.is_none() && card.detail.contains(": b"));
+        // Its one button notes it: no session is told, and no rule is made of it.
+        assert!(matches!(crate::decisions::act(&card, &json!({ "choice": 0 }), true), Ok(crate::decisions::Act::Noted { .. })));
+        assert_eq!(crate::decisions::rule_for(card.kind, &card.why, &card.title, None, "Noted"), None);
         d.offer_brains(None);
         assert!(d.get(&id).is_none_or(|c| c.closed_ms.is_some()));
     }

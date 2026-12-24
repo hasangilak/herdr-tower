@@ -1882,6 +1882,64 @@ mod tests {
         assert!(said.try_recv().is_err(), "nothing of it is said out loud");
     }
 
+    /// It comes up in the middle of a round: what came later doesn't overtake what it couldn't take a moment ago.
+    #[test]
+    fn a_tower_that_comes_up_during_a_round_gets_them_in_order() {
+        use super::super::book::{KEPT, Pending};
+        let now = crate::history::now_ms();
+        let refusals: [fn() -> anyhow::Error; 2] = [|| crate::brain::Away::Starting.into(), || crate::hc::NotFree::test("t1").into()];
+        for (i, refuses) in refusals.into_iter().enumerate() {
+            let (r, said) = radar();
+            for (msg, at_ms) in [("one", now - 3), ("two", now - 2)] {
+                r.watches.keep_for_brain(Pending { kind: KEPT.into(), msg: msg.into(), at_ms, ..Default::default() });
+            }
+            let report = Pending { kind: "watch".into(), status: "done".into(), address: "tw-k9".into(), name: "menu".into(), msg: "[watch] tw-k9 is now done".into(), speech: "Menu is done.".into(), at_ms: now - 1, ..Default::default() };
+            assert!(r.watches.owe(report));
+            let (asked, given) = (std::cell::Cell::new(0), std::cell::RefCell::new(vec![]));
+            let round = || {
+                r.deliver_with(crate::tell::Level::Everything, &|_, text, _| {
+                    asked.set(asked.get() + 1);
+                    if asked.get() == 1 {
+                        return Err(refuses());
+                    }
+                    given.borrow_mut().push(text.split(' ').next_back().unwrap_or("").to_string());
+                    Ok(())
+                });
+                given.take()
+            };
+            assert_eq!((round(), asked.get()), (vec![], 1), "asked once, and nothing after it");
+            // Where no tower is, the user hears of a finish meanwhile; somebody at its terminal for a moment is no reason to.
+            assert_eq!(said.try_iter().count(), 1 - i);
+            let then = round();
+            assert_eq!((then.len(), &then[..2]), (3, &["one".to_string(), "two".to_string()][..]));
+        }
+    }
+
+    /// They take it back while what came before it goes in: it isn't typed then, and it isn't kept again.
+    #[test]
+    fn words_taken_back_during_a_round_do_not_go_in() {
+        use super::super::book::{ASKED, Pending};
+        let (r, _said) = radar();
+        let now = crate::history::now_ms();
+        for (msg, at_ms) in [("first", now - 3), ("second", now - 2), ("third", now - 1)] {
+            r.watches.keep_for_brain(Pending { kind: ASKED.into(), msg: msg.into(), at_ms, ..Default::default() });
+        }
+        let given = std::cell::RefCell::new(vec![]);
+        r.deliver_with(crate::tell::Level::Decisions, &|_, text, _| {
+            assert!(r.watches.unkeep(now - 2) || !given.borrow().is_empty());
+            given.borrow_mut().push(text.to_string());
+            Ok(())
+        });
+        assert_eq!(given.take(), ["first", "third"]);
+        // Taken back in the very moment it couldn't go in: not put back for the next round.
+        r.watches.keep_for_brain(Pending { kind: ASKED.into(), msg: "fourth".into(), at_ms: now, ..Default::default() });
+        r.deliver_with(crate::tell::Level::Decisions, &|_, _, _| {
+            assert!(r.watches.unkeep(now));
+            Err(crate::brain::Away::Starting.into())
+        });
+        assert!(!r.watches.keeps(|_| true));
+    }
+
     /// What the user said waits however long; a note is stale after a day, as every report.
     #[test]
     fn the_users_kept_words_are_never_dropped() {

@@ -438,6 +438,7 @@ impl Decision {
             (_, 0) if self.why == crate::decisions::HERDR_WHY => "The tower can't reach Herdr".into(),
             (_, 0) if self.why == crate::decisions::DISK_WHY => "Everything stops on a full disk".into(),
             (_, 0) if self.why == crate::decisions::UNREAD_WHY => "What depends on that file waits".into(),
+            (_, 0) if self.why == crate::decisions::BRAINS_WHY => "What is meant for it waits".into(),
             (_, 0) => "Nothing is blocked".into(),
             (Kind::Failed, 1) => "1 session stopped".into(),
             (Kind::Failed, n) => format!("{n} sessions stopped"),
@@ -2446,6 +2447,8 @@ mod tests {
         assert_eq!(herdr.stake(), "The tower can't reach Herdr");
         let disk = Decision { why: crate::decisions::DISK_WHY.into(), ..decision("a", "s", 0, 0) };
         assert_eq!(disk.stake(), "Everything stops on a full disk");
+        let towers = Decision { why: crate::decisions::BRAINS_WHY.into(), ..decision("a", "s", 0, 0) };
+        assert_eq!(towers.stake(), "What is meant for it waits");
     }
 
     #[test]
