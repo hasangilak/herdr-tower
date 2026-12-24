@@ -926,11 +926,23 @@ impl Decision {
         self.asks_of_a_merge() || !self.tells().is_empty()
     }
 
-    /// The sentences of its message that name a PR and speak of its merge in other words: "#61 can land now." (A
+    /// The sentences of its message that name a PR and speak of its merge in other words: "#61 can land now." One that
+    /// goes on about the PR of the sentence right before it is one with that: "#61 is green. It can land now." (A
     /// prompt's message is its command, which says nothing of the kind.)
     fn tells(&self) -> Vec<String> {
+        const GOES_ON: [&str; 13] = ["it", "they", "both", "this", "that", "er", "sie", "es", "beide", "ready", "ok", "okay", "good"];
         let all = if self.kind == Kind::Permission { vec![] } else { message_sentences(self.read()) };
-        all.into_iter().filter(|s| brings_in(s) && named_prs(s) != Default::default()).collect()
+        let (mut before, mut out) = (String::new(), vec![]);
+        for s in all {
+            let names = named_prs(&s) != Default::default();
+            let first = s.split(|c: char| !c.is_alphanumeric()).find(|w| !w.is_empty()).unwrap_or_default().to_lowercase();
+            let goes_on = !names && !before.is_empty() && GOES_ON.contains(&first.as_str());
+            if brings_in(&s) && (names || goes_on) {
+                out.push(if names { s.clone() } else { format!("{before} {s}") });
+            }
+            before = if names { s } else { String::new() };
+        }
+        out
     }
 
     fn asks_of_a_merge(&self) -> bool {
@@ -8266,6 +8278,17 @@ mod tests {
             ("| #61 | ready to land |\n| #62 | a draft |", vec![61]),
             ("```\ncargo test\n```\n#61 can land now.", vec![61]),
             ("test result: ok\n```\n#61 can land now.", vec![61]),
+            // It goes on about the one right before.
+            ("PR #61 is green. It can land now.", vec![61]),
+            ("PR #61 is green and reviewed.\n\nIt can go in now.", vec![61]),
+            ("- PR #61 is green\n- it is good to go", vec![61]),
+            ("PR #61 is green. OK to squash?", vec![61]),
+            ("PR #61: https://github.com/acme/shop/pull/61\n\n**Ready to land.**", vec![61]),
+            ("#61 and #62 are green. Both can go in.", vec![61, 62]),
+            ("#60 is in. It is in main now.", vec![]),
+            ("I built a switch, in draft PR #61. To use it, deploy to dev.", vec![]),
+            ("#61 is up. The shed is painted. It can go into dev.", vec![]),
+            ("The shed is painted. It can go into dev. #61 is up.", vec![]),
             // In already, or not known: that one alone would wait.
             ("#60 is in dev now.", vec![]),
             ("#60 is in dev now, #61 comes next.", vec![61]),

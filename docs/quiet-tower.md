@@ -918,6 +918,7 @@ card, means the card is still the user's but not now. Holding it
     "be merged"), and in other words ("go in", "land", "into dev", …) where a PR
     is named. A PR that another question names waits with that one, alone; so
     does one that the message names in one sentence with such other words ("#61
+    can land now"), or right before one that goes on about it ("#61 is green. It
     can land now").
   - Its row under "On hold", `tower hold`'s answer and the phone's `hold` say
     which. They are looked up again at each look, so a PR that comes later is
