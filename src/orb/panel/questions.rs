@@ -367,6 +367,11 @@ pub(super) struct Asks {
 }
 
 impl Asks {
+    /// The "Other" field is open, on whichever card.
+    pub(super) fn field_open(&self) -> bool {
+        self.other.is_some()
+    }
+
     /// The "Other" field, if it is open and has the keyboard: dictation and
     /// files go there.
     pub(super) fn other_focused(&self, window: &Window, cx: &App) -> Option<Entity<TextareaState>> {

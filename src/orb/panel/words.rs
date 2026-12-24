@@ -31,6 +31,8 @@ use crate::orb::model::{Decision, Kind};
 const LEAST: f32 = 0.45;
 /// and the part it may have before it scrolls at all: not for a line or two.
 const MOST: f32 = 0.55;
+/// How high it stays at least when a field is open on its card.
+const STAYS: f32 = 96.0;
 /// What a page leaves of the one before.
 const AGAIN: f32 = 24.0;
 /// A turn of the wheel that began in the text ends in it: this long after the last step it moved.
@@ -77,6 +79,8 @@ struct Seen {
     asked: bool,
     /// The wheel last moved the text.
     wheel: Option<Instant>,
+    /// It was fitted while a field was open on the card, which took some of the room.
+    around: bool,
 }
 
 impl Seen {
@@ -139,9 +143,11 @@ fn fitted(fit: Fit, room: f32, high: f32, view: f32) -> Fit {
 }
 
 /// An answer to it can't be taken back: it deletes, migrates, ships to
-/// production and the like. Its whole question is read first.
+/// production and the like. Its whole question is read first. (Not one that
+/// takes no answer here at all.)
 pub(super) fn for_good(d: &Decision) -> bool {
     match d.kind {
+        Kind::Question if d.cut => false,
         Kind::Merge => d.prs.iter().any(|p| crate::prs::is_prod(&p.base)),
         // (By its rule, and by its words: a session's own question has no rule.)
         _ => stake_word(d).is_some() || d.does.iter().any(|w| matches!(w.as_str(), "deploy" | "delete" | "spend" | "secrets")),
@@ -170,13 +176,21 @@ impl Panel {
             }
         }
         let (view, window) = (self.kept.view(), self.window_high);
+        let open = self.asks.field_open() || self.hold.field_open();
         {
             let mut seen = self.words.seen.borrow_mut();
-            if seen.window != window {
-                (seen.window, seen.fit) = (window, Fit::New);
+            if seen.window != window || seen.around && !open {
+                (seen.window, seen.fit, seen.around) = (window, Fit::New, false);
             }
+            seen.around |= open && matches!(seen.fit, Fit::New | Fit::Tight);
         }
-        let fit = self.words.seen.borrow().fit;
+        let fit = match self.words.seen.borrow().fit {
+            Fit::Box(high) => Fit::Box(high - self.kept.given(Some(high - STAYS))),
+            fit => {
+                self.kept.given((fit == Fit::Whole).then_some(0.0));
+                fit
+            }
+        };
         let inner = v_flex().w_full().gap(px(10.0)).children(parts);
         let measures = self.words_seen(view, cx.weak_entity());
         // (What came late and has no room there is news, as everywhere on the card.)
@@ -354,6 +368,10 @@ impl Panel {
     /// An answer was refused because there is more to read: that is shown.
     pub(super) fn read_on(&mut self, cx: &mut Context<Self>) {
         let max = f32::from(self.words.scroll.max_offset().y);
+        if max > 0.5 && self.kept.cuts(self.words.scroll.bounds()) {
+            // (Its card is longer than the window, and they are further down: a page they don't see isn't read.)
+            self.kept.to_its_top();
+        }
         if max > 0.5 {
             // (Told twice before it is drawn, it is there all the same: no part is passed over.)
             let to = unseen(&self.words.seen.borrow().was, max);

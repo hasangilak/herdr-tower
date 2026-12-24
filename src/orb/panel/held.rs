@@ -39,6 +39,7 @@ use super::prchip::{Line, MergeAct, asked_of};
 use super::questions::{Key, unread};
 use super::still::Still;
 use super::still::No;
+use super::words::for_good;
 use super::{CYAN, Panel, ROSE};
 use crate::orb::look::{self, rgb};
 use crate::orb::model::{Decision, Kind, Opt};
@@ -268,7 +269,7 @@ impl Held {
     /// `d` as it came up, and what of it is new.
     fn decision(&self, d: &mut Decision) -> News {
         let first = &self.d;
-        let stake = stake_word(d);
+        let (stake, gone) = (stake_word(d), for_good(d));
         let mut news = keep(&first.summary, &mut d.summary, News::Changed);
         if !matches!(d.kind, Kind::Blocked | Kind::Merge) {
             if first.kind != d.kind {
@@ -282,7 +283,9 @@ impl Held {
             if raw(first).1 == raw(d).1 {
                 d.detail = first.detail.clone();
             }
+            // (With what goes by those words: what was asked first, and what an answer does for good.)
             (d.kind, d.title, d.title_full) = (first.kind, first.title.clone(), first.title_full.clone());
+            (d.asked, d.also, d.does, d.cut) = (first.asked.clone(), first.also.clone(), first.does.clone(), first.cut);
         }
         // Its own answers. (A dialog's are in its set, a merge's are its PRs: what the tower writes to those is on no card.)
         if self.set.is_none() && !matches!(d.kind, Kind::Blocked | Kind::Merge) {
@@ -307,7 +310,7 @@ impl Held {
             news = news.max(News::More);
         }
         // What it would destroy is told by those words: never hidden.
-        if stake_word(d) != stake { News::Changed } else { news }
+        if stake_word(d) != stake || (gone && !for_good(d)) { News::Changed } else { news }
     }
 
     /// `d`'s own answers where they stood when it came up, and what of them is new.

@@ -268,6 +268,13 @@ fn title_of(d: &Decision) -> String {
     if d.for_good() { d.headline().to_string() } else { plain(d.headline()) }
 }
 
+/// The question as it was asked, where the card doesn't show it so: its headline
+/// is shorter, or leaves the tower's own numbers out. For its Details, over `whole`.
+fn as_it_came<'a>(d: &'a Decision, whole: &str) -> Option<&'a str> {
+    let asked = [d.title_full.trim(), d.headline().trim()].into_iter().find(|t| !t.is_empty())?;
+    (asked != title_of(d).trim() && asked != d.asked && !whole.contains(asked)).then_some(asked)
+}
+
 /// A PR's title as what it does: without the ticket and the commit's prefix
 /// (`API-311 feat(cards): refresh a saved card` is `Refresh a saved card`).
 pub(super) fn pr_title(title: &str) -> String {
@@ -580,11 +587,12 @@ impl Panel {
             (Some(set), _) => self.ask_words(d, set, step.unwrap_or(0), cx),
             _ => self.plain_words(d),
         };
-        // (Which text it is: another one is read anew.)
+        // (Which text it is: another one is read anew. A countdown that ticks on in it makes no other one.)
+        let steady = crate::questions::steady;
         let says = {
-            let asks = set.as_ref().map(|s| (step, s.detail.as_str(), s.tabs.iter().map(|t| (t.question.as_str(), t.was.as_str(), t.also.as_str())).collect::<Vec<_>>()));
+            let asks = set.as_ref().map(|s| (step, steady(&s.detail), s.tabs.iter().map(|t| (t.question.as_str(), t.was.as_str(), t.also.as_str())).collect::<Vec<_>>()));
             let does: Vec<_> = lines.iter().map(|l| (&l.key, &l.pr.head_sha, &l.pr.title, &l.pr.body, &l.pr.described)).collect();
-            format!("{} {:?} {:?} {:?} {asks:?} {does:?}", d.id, d.headline(), d.summary, d.detail)
+            format!("{} {} {:?} {:?} {:?} {asks:?} {does:?}", d.id, d.cut, steady(d.headline()), steady(&d.summary), steady(&d.detail))
         };
         body.extend(self.words_box((says, open && !lines.is_empty()), words, super::words::for_good(d), cx));
         if let Some(why) = self.tower.read(cx).deck.trouble(&d.id) {
@@ -1065,9 +1073,12 @@ impl Panel {
         };
         if let Some(field) = field {
             let (id2, d2, s2) = (id.clone(), d.clone(), set.map(|(s, t)| (s.clone(), t)));
+            let shows = self.comes_into_view(format!("words-{id}-{tab}"), cx);
             out.push(
                 v_flex()
+                    .relative()
                     .gap(px(8.0))
+                    .child(shows)
                     .child(
                         h_flex().items_end().pl_2().pr_1().py_1().rounded(px(12.0)).bg(g.pill).map(look::edged).text_color(g.pill_text).child(
                             div().flex_1().min_w_0().child(Textarea::new(&field).appearance(false).bordered(false).small().w_full().text_size(px(14.0)).text_color(g.pill_text)),
@@ -1239,8 +1250,7 @@ impl Panel {
             }
             return out;
         }
-        let asked = Some(d.title_full.trim()).filter(|t| !t.is_empty() && *t != d.headline().trim() && *t != d.asked && !whole.contains(*t));
-        let text = asked.into_iter().chain(Some(whole.as_str()).filter(|t| !t.is_empty())).collect::<Vec<_>>().join("\n\n");
+        let text = as_it_came(d, &whole).into_iter().chain(Some(whole.as_str()).filter(|t| !t.is_empty())).collect::<Vec<_>>().join("\n\n");
         if !text.is_empty() {
             out.push(markdown(&format!("text:{}", d.id), &text));
         }
@@ -1675,6 +1685,24 @@ mod tests {
         let cut = serde_json::json!({ "kind": "question", "title": "Shall I delete the old…", "title_full": "Shall I delete the old lists?", "asked": "Shall I delete the old lists?", "full": "All of it." });
         assert_eq!((d(cut.clone()).headline(), d(cut).unshown()), ("Shall I delete the old…", Some(("", "All of it."))));
         assert_eq!(d(serde_json::json!({ "kind": "question", "title": "Shall I delete the old…", "title_full": "Shall I delete the old lists?" })).headline(), "Shall I delete the old lists?");
+    }
+
+    /// What the headline leaves out of a question is said under Details.
+    #[test]
+    fn a_number_left_out_of_a_question_is_under_details() {
+        let of = |more: serde_json::Value| {
+            let mut d = serde_json::json!({ "kind": "question", "title": "Reset the counters (f20)?" });
+            d.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            serde_json::from_value::<Decision>(d).unwrap()
+        };
+        let short = of(serde_json::json!({}));
+        assert_eq!((title_of(&short), as_it_came(&short, "They count since May.")), ("Reset the counters?".into(), Some("Reset the counters (f20)?")));
+        // Not twice, and not where the headline has all of it.
+        assert_eq!(as_it_came(&short, "Reset the counters (f20)? They count since May."), None);
+        assert_eq!(as_it_came(&of(serde_json::json!({ "does": ["delete"] })), ""), None);
+        assert_eq!(as_it_came(&of(serde_json::json!({ "title": "Reset the counters?" })), ""), None);
+        let long = of(serde_json::json!({ "title": "Reset them?", "title_full": "Shall I reset the counters?" }));
+        assert_eq!((as_it_came(&long, ""), as_it_came(&Decision { asked: long.title_full.clone(), ..long.clone() }, "")), (Some("Shall I reset the counters?"), None));
     }
 
     #[test]

@@ -154,6 +154,148 @@ fn an_unread_card_can_be_put_away(cx: &mut TestAppContext) {
     }
 }
 
+/// A card with a long text is as high as the window: what one opens on it comes into view, with its
+/// buttons, also when it grows. Closed again, the card is back where it stood.
+#[gpui::test]
+fn a_field_opened_on_a_long_card_is_in_view(cx: &mut TestAppContext) {
+    for (look, full) in NEW {
+        for hold in [false, true] {
+            // (A card of its own: what is typed is kept for all tests of a run.)
+            let (id, what) = (format!("field{full}{hold}"), format!("{full} {hold}"));
+            let mut w = open(cx, "fieldinview", look, full, vec![long(&id, 24, "design")], vec![]);
+            wait(READ);
+            w.draw();
+            let (was, name, panel) = (w.answer(&id), w.at("words").expect("the text").top(), w.panel.clone());
+            let below = |w: &mut Win| {
+                let button = w.at(&format!("{}-{id}", if hold { "hold-go" } else { "send" })).expect("its button");
+                f32::from(w.panel.read_with(w.cx, |p, _| p.kept.list_bounds()).expect("the list").bottom() - button.bottom())
+            };
+            if hold {
+                let open = w.at(&format!("hold-{id}")).expect("Hold").center();
+                w.click(open, 1, 0);
+            } else {
+                w.cx.update(|window, cx| panel.update(cx, |p, cx| p.open_other(&id, 0, "", window, cx)));
+            }
+            w.draw();
+            w.draw();
+            assert!(below(&mut w) >= 0.0 && w.answer(&id).y < was.y, "{what}: {}", below(&mut w));
+            // It is the text that gives the room: whose card it is and its first line are still there.
+            assert_eq!(w.at("words").expect("the text").top(), name, "{what}");
+            let field = w.panel.read_with(w.cx, |p, _| if hold { p.hold_field(&id) } else { p.asks.other_of_card(&id) }).expect("the field");
+            w.cx.update(|window, cx| field.update(cx, |t, cx| t.set_value("one\ntwo\nthree\nfour", window, cx)));
+            for _ in 0..3 {
+                w.draw();
+            }
+            assert!(below(&mut w) >= 0.0, "{what}, four lines: {}", below(&mut w));
+            // In a lower window it comes into view again.
+            let had = w.cx.update(|window, _| window.viewport_size());
+            for size in [size(had.width, had.height - px(40.0)), had] {
+                w.cx.simulate_resize(size);
+                for _ in 0..5 {
+                    w.draw();
+                }
+                assert!(below(&mut w) >= 0.0, "{what}, {size:?}: {}", below(&mut w));
+            }
+            let cancel = w.at(&format!("{}-{id}", if hold { "hold-cancel" } else { "words-cancel" })).expect("Cancel").center();
+            w.click(cancel, 1, 0);
+            w.draw();
+            w.draw();
+            assert_eq!(w.answer(&id), was, "{what}: closed again");
+        }
+    }
+}
+
+/// With both fields open the list still goes where the wheel takes it.
+#[gpui::test]
+fn two_open_fields_leave_the_list_to_the_wheel(cx: &mut TestAppContext) {
+    for (look, full) in NEW {
+        let id = format!("both{full}");
+        let mut w = open(cx, "bothfields", look, full, vec![long(&id, 24, "design")], vec![]);
+        let panel = w.panel.clone();
+        w.cx.update(|window, cx| panel.update(cx, |p, cx| p.open_other(&id, 0, "", window, cx)));
+        w.draw();
+        let hold = w.at(&format!("hold-{id}")).expect("Hold").center();
+        w.click(hold, 1, 0);
+        for _ in 0..4 {
+            w.draw();
+        }
+        let list = w.panel.read_with(w.cx, |p, _| p.kept.list_bounds()).expect("the list");
+        assert!(w.at(&format!("hold-go-{id}")).expect("its button").bottom() <= list.bottom(), "{full}: out of view");
+        for by in [4000.0, -4000.0, 30.0] {
+            let was = w.answer(&id);
+            w.cx.simulate_event(ScrollEvent { position: point(list.left() + px(4.0), list.top() + px(4.0)), delta: ScrollDelta::Pixels(point(px(0.0), px(by))), ..Default::default() });
+            w.draw();
+            let went = w.answer(&id);
+            for _ in 0..3 {
+                w.draw();
+            }
+            assert_eq!(w.answer(&id), went, "{full} {by}: it is pulled back");
+            assert!(by > 100.0 || went.y != was.y, "{full} {by}: it stands still");
+        }
+    }
+}
+
+/// With more answers than the window has room for, the text is out of view at the last of them: a press
+/// there brings it back, so each one gets a page further.
+#[gpui::test]
+fn the_text_comes_back_for_a_press_on_the_last_answer(cx: &mut TestAppContext) {
+    for (look, full) in NEW {
+        let mut d = long("d1", 24, GONE);
+        let one = d["options"][0].clone();
+        d["options"] = (0..7).map(|i| { let mut o = one.clone(); (o["label"], o["why"]) = (json!(format!("Way {i}")), json!("It is what the last three were, and nobody had to change a thing for it. ".repeat(3))); o }).collect();
+        let mut w = open(cx, "lastanswer", look, full, vec![d], vec![]);
+        for n in 0.. {
+            assert!(n < 20, "{full}: there is no end to it");
+            let list = w.panel.read_with(w.cx, |p, _| p.kept.list_bounds()).expect("the list");
+            // (Beside the text, which would take the wheel.)
+            w.cx.simulate_event(ScrollEvent { position: point(list.left() + px(4.0), list.top() + px(4.0)), delta: ScrollDelta::Pixels(point(px(0.0), px(-4000.0))), ..Default::default() });
+            w.draw();
+            wait(READ);
+            w.draw();
+            let last = w.at("answer-d1-6").expect("the last answer").center();
+            assert!(last.y < list.bottom(), "{full}: out of view");
+            w.click(last, 1, 0);
+            if w.answered("d1") {
+                assert!(n > 0, "{full}: answered unread");
+                break;
+            }
+            assert_eq!(told(&mut w), Some(No::Unread), "{full} {n}");
+            w.draw();
+            assert!(w.at("words").expect("the text").top() >= list.top(), "{full} {n}: the text is out of view");
+        }
+    }
+}
+
+/// Hold answers nothing: with a reason, by its button or with Enter, it needs no reading either.
+#[gpui::test]
+fn an_unread_card_can_be_put_on_hold(cx: &mut TestAppContext) {
+    for (look, full) in NEW {
+        for enter in [false, true] {
+            // (A card of its own each time: what is on hold is kept for a run.)
+            let id = format!("held{full}{enter}");
+            let mut w = open(cx, "unreadhold", look, full, vec![long(&id, 24, GONE), question("d2")], vec![]);
+            wait(READ);
+            w.draw();
+            let hold = w.at(&format!("hold-{id}")).expect("Hold").center();
+            w.click(hold, 1, 0);
+            let field = w.panel.read_with(w.cx, |p, _| p.hold_field(&id)).expect("its field");
+            w.cx.update(|window, cx| field.update(cx, |t, cx| t.set_value("the new archive", window, cx)));
+            wait(READ);
+            w.draw();
+            assert!(!read(&mut w), "{full} {enter}");
+            if enter {
+                w.cx.simulate_keystrokes("enter");
+            } else {
+                let go = w.at(&format!("hold-go-{id}")).expect("its button").center();
+                w.click(go, 1, 0);
+            }
+            // (It went out: its field closes. No tower is there to take it.)
+            assert!(w.panel.read_with(w.cx, |p, _| p.hold_field(&id)).is_none(), "{full} {enter}: {:?}", told(&mut w));
+            assert!(!w.answered(&id), "{full} {enter}");
+        }
+    }
+}
+
 /// Other words are read anew; a text with room for all of it was read when it came up.
 #[gpui::test]
 fn other_words_are_read_anew(cx: &mut TestAppContext) {
@@ -204,32 +346,40 @@ fn the_wheel_moves_one_thing(cx: &mut TestAppContext) {
     assert!(w.answer("d1").y < was.y, "the list stands still");
 }
 
-/// Words of one's own are an answer too: with Enter they wait for the end of the question, and stay in their field.
+/// Words of one's own are an answer too: with Enter and by their button they wait for the end of the question, and stay in their field.
 #[gpui::test]
 fn typed_words_wait_for_the_end_too(cx: &mut TestAppContext) {
     for (look, full) in NEW {
-        // (A card of its own: what is typed is kept for all tests of a run.)
-        let mut w = open(cx, "unreadtyped", look, full, vec![long("typed2", 24, GONE)], vec![]);
-        let panel = w.panel.clone();
-        w.cx.update(|window, cx| panel.update(cx, |p, cx| p.open_other("typed2", 0, "", window, cx)));
-        w.draw();
-        let words = |w: &mut Win| w.panel.read_with(w.cx, |p, cx| p.asks.other_of_card("typed2").map(|f| f.read(cx).value().trim().to_string()));
-        let field = w.panel.read_with(w.cx, |p, _| p.asks.other_of_card("typed2")).expect("the field");
-        w.cx.update(|window, cx| field.update(cx, |t, cx| t.set_value("Keep those of this year", window, cx)));
-        for n in 0..20 {
-            wait(READ);
+        for enter in [true, false] {
+            // (A card of its own: what is typed is kept for all tests of a run.)
+            let (id, what) = (format!("typed{full}{enter}"), format!("{full} {enter}"));
+            let mut w = open(cx, "unreadtyped", look, full, vec![long(&id, 24, GONE)], vec![]);
+            let panel = w.panel.clone();
+            w.cx.update(|window, cx| panel.update(cx, |p, cx| p.open_other(&id, 0, "", window, cx)));
             w.draw();
-            let done = read(&mut w);
-            w.cx.simulate_keystrokes("enter");
-            w.draw();
-            assert_eq!(w.answered("typed2"), done, "{full}: {n}, {:?}", told(&mut w));
-            if done {
-                assert!(n > 0, "{full}: it was all there");
-                break;
+            let words = |w: &mut Win| w.panel.read_with(w.cx, |p, cx| p.asks.other_of_card(&id).map(|f| f.read(cx).value().trim().to_string()));
+            let field = w.panel.read_with(w.cx, |p, _| p.asks.other_of_card(&id)).expect("the field");
+            w.cx.update(|window, cx| field.update(cx, |t, cx| t.set_value("Keep those of this year", window, cx)));
+            for n in 0..20 {
+                wait(READ);
+                w.draw();
+                let done = read(&mut w);
+                if enter {
+                    w.cx.simulate_keystrokes("enter");
+                    w.draw();
+                } else {
+                    let send = w.at(&format!("send-{id}")).expect("Send").center();
+                    w.click(send, 1, 0);
+                }
+                assert_eq!(w.answered(&id), done, "{what}: {n}, {:?}", told(&mut w));
+                if done {
+                    assert!(n > 0, "{what}: it was all there");
+                    break;
+                }
+                assert_eq!((told(&mut w), words(&mut w).as_deref()), (Some(No::Unread), Some("Keep those of this year")), "{what}: {n}");
             }
-            assert_eq!((told(&mut w), words(&mut w).as_deref()), (Some(No::Unread), Some("Keep those of this year")), "{full}: {n}");
+            assert!(w.answered(&id), "{what}");
         }
-        assert!(w.answered("typed2"), "{full}");
     }
 }
 
@@ -291,6 +441,9 @@ fn a_question_that_deletes_is_for_good() {
     for (does, yes) in [(json!(["delete"]), true), (json!(["merge", "deploy"]), true), (json!(["spend"]), true), (json!(["merge"]), false), (json!(["unsure"]), false), (json!(null), false)] {
         assert_eq!(for_good(&of(does.clone())), yes, "{does}");
     }
+    // (One that is only for its session has no answer here that could wait for the reading.)
+    let there = json!({ "kind": "question", "title": "Go on?", "does": ["delete"], "cut": true });
+    assert!(!for_good(&serde_json::from_value(there).unwrap()));
 }
 
 #[test]

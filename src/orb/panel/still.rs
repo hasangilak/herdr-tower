@@ -97,6 +97,14 @@ pub(super) enum Takes {
     /// so it need not have stood for long. It still is the button that the
     /// press began on.
     Typed,
+    /// As `Typed`, for why a card is put on hold: that answers nothing.
+    Reason,
+}
+
+impl Takes {
+    fn typed(self) -> bool {
+        matches!(self, Takes::Typed | Takes::Reason)
+    }
 }
 
 /// A button is measured inside its border, and may have moved by `OFF` since: a press on its edge is one on it.
@@ -254,7 +262,7 @@ impl Places {
             return Err(None);
         }
         let no = match (down, self.there(id)) {
-            (Some((had, stood)), Some(is)) if had.what == is.what && had.since == is.since => (!stood && takes != Takes::Typed).then_some(had.was),
+            (Some((had, stood)), Some(is)) if had.what == is.what && had.since == is.since => (!stood && !takes.typed()).then_some(had.was),
             (_, Some(is)) => Some(is.was),
             _ => Some(No::Changed),
         };
@@ -263,7 +271,7 @@ impl Places {
             let now = Instant::now();
             self.went = Some(now);
             // (Typed words are never too soon: the tower is told nothing of how long their button was there.)
-            let since = self.there(id).map(|m| m.since).filter(|_| !matches!(takes, Takes::Typed | Takes::Beside));
+            let since = self.there(id).map(|m| m.since).filter(|_| !takes.typed() && takes != Takes::Beside);
             self.stood = since.zip(self.down.when).map(|(since, down)| (now, down.saturating_duration_since(since).as_millis() as u64));
         }
         no.map_or(Ok(()), |no| Err(Some(no)))
@@ -275,12 +283,12 @@ impl Places {
         (self.stood, self.refused) = (None, None);
         let no = match self.there(id) {
             None => Some(No::Changed),
-            Some(m) if takes != Takes::Typed && !m.stood(now) => Some(m.was),
-            Some(m) => (takes != Takes::Typed && !m.shown).then_some(No::Hidden),
+            Some(m) if !takes.typed() && !m.stood(now) => Some(m.was),
+            Some(m) => (!takes.typed() && !m.shown).then_some(No::Hidden),
         };
         if no.is_none() {
             self.went = Some(now);
-            if !matches!(takes, Takes::Typed | Takes::Beside) {
+            if !takes.typed() && takes != Takes::Beside {
                 self.key_goes(id, now);
             }
         }
@@ -583,7 +591,7 @@ impl Panel {
         // It says its words under what the card asks: under another question the same "Yes" is another answer.
         let face = self.shown_face.as_ref().filter(|_| takes != Takes::Beside).map_or("", |(face, _)| face.as_str());
         let what = format!("{}\u{1d}{face}", what.into());
-        let waits = !matches!(takes, Takes::Typed | Takes::Beside) && self.still.young(&id) || matches!(takes, Takes::Once | Takes::First) && self.unread().is_some();
+        let waits = !takes.typed() && takes != Takes::Beside && self.still.young(&id) || matches!(takes, Takes::Once | Takes::First) && self.unread().is_some();
         el.relative().when(waits, |el| el.opacity(WAITS)).child(self.still.mark(id.clone(), key, what)).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
             if this.counts(&id, ev, takes, cx) {
                 then(this, cx)
@@ -597,13 +605,13 @@ impl Panel {
             ClickEvent::Keyboard(_) => self.still.0.borrow_mut().typed_on(id, takes, Instant::now()),
             _ => self.still.0.borrow_mut().comes_up(id, ev.click_count(), takes),
         };
-        let counts = counts.and_then(|()| if self.fresh() && !matches!(takes, Takes::Typed | Takes::Beside) { Err(Some(No::Changed)) } else { Ok(()) });
+        let counts = counts.and_then(|()| if self.fresh() && !takes.typed() && takes != Takes::Beside { Err(Some(No::Changed)) } else { Ok(()) });
         let counts = counts.and_then(|()| if takes != Takes::Beside && self.other_by_now(cx) { Err(Some(No::Changed)) } else { Ok(()) });
         // (What is typed on a merge card is a change for its session.)
         let answers = match takes {
             Takes::Once | Takes::First => true,
             Takes::Typed => self.held_open().is_some_and(|d| d.kind != Kind::Merge),
-            Takes::Each | Takes::Beside | Takes::Away => false,
+            Takes::Each | Takes::Beside | Takes::Away | Takes::Reason => false,
         };
         let counts = counts.and_then(|()| self.unread().filter(|_| answers).map_or(Ok(()), |no| Err(Some(no))));
         // (Beside the card nothing of the card changed: the button itself came up there.)

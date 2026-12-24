@@ -98,6 +98,41 @@ fn the_answer_to_a_question_on_the_card_waits_behind_a_word(cx: &mut TestAppCont
     }
 }
 
+/// What an answer does for good is held with the question that says so, and the headline with it.
+/// That it can't be taken back by now is another question: the first press only shows that.
+#[gpui::test]
+fn what_an_answer_does_is_held_with_the_question(cx: &mut TestAppContext) {
+    let with = |does: Value| {
+        let mut d = question("d1");
+        (d["title"], d["does"]) = (json!("Reset the counters (f20)?"), does);
+        d
+    };
+    let drawn = |w: &mut Win| w.panel.update(w.cx, |p, cx| p.drawn_card(cx)).expect("the card").does;
+    for (look, full) in EVERY {
+        for (was, now, other) in [(json!(["merge"]), json!([]), false), (json!(["delete"]), json!(["unsure"]), false), (json!([]), json!(["delete"]), true)] {
+            let what = format!("{look:?} {full} {was} {now}");
+            let mut w = Win::open(cx, "does", look, full, vec![with(was.clone())], vec![]);
+            w.here();
+            wait(READ);
+            w.now_has(vec![with(now.clone())], vec![]);
+            w.draw();
+            assert_eq!((json!(drawn(&mut w)), news(&mut w)), (was, if other { News::Changed } else { News::None }), "{what}");
+            let spot = w.answer("d1");
+            w.click(spot, 1, 0);
+            if other {
+                assert!(!w.answered("d1") && told(&mut w) == Some(No::Changed), "{what}: {:?}", told(&mut w));
+                w.draw();
+                assert_eq!(json!(drawn(&mut w)), now, "{what}");
+                wait(READ);
+                w.draw();
+                let spot = w.answer("d1");
+                w.click(spot, 1, 0);
+            }
+            assert!(w.answered("d1"), "{what}: {:?}", told(&mut w));
+        }
+    }
+}
+
 /// That its session's PR has a conflict too comes late, and moves nothing either.
 #[gpui::test]
 fn what_else_its_session_has_waits_behind_a_word(cx: &mut TestAppContext) {

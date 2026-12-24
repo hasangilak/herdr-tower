@@ -213,6 +213,8 @@ pub struct Decision {
     /// What an answer does for good (`crate::stakes`); `unsure` when no word says so, empty from an older tower.
     #[serde(deserialize_with = "or_default")]
     pub does: Vec<String>,
+    /// Of a question: it can only be answered in its session (`questions::only_there`).
+    pub cut: bool,
     /// What it is about in a sentence or two (`crate::gist`): shown whole.
     /// "" for a command or a plan, which `detail` shows as it is.
     #[serde(deserialize_with = "or_default")]
@@ -597,6 +599,7 @@ pub fn adapt(sets: &[QuestionSet], prs: &BTreeMap<String, Pr>, agents: &Value, s
             asked: String::new(),
             also: String::new(),
             does: vec![],
+            cut: crate::questions::only_there(set),
             full: [&set.command, &set.message, &set.detail].into_iter().find(|t| !t.is_empty()).cloned().unwrap_or_default(),
             title: set.does.as_ref().map_or(title, |d| d.ask.clone()),
             detail: crate::decisions::detail_of(set),
@@ -677,6 +680,7 @@ pub fn adapt(sets: &[QuestionSet], prs: &BTreeMap<String, Pr>, agents: &Value, s
             asked: String::new(),
             also: String::new(),
             does: vec![],
+            cut: false,
             summary: String::new(),
             full: String::new(),
             detail: String::new(),
