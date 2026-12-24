@@ -1792,7 +1792,16 @@ impl Decisions {
     pub fn stopped(&self, set: &str, who: &str, why: &str) {
         self.change(|b, now| {
             if let Some(id) = b.of_question(set).map(|d| d.id.clone()) {
-                b.say_on(&id, &format!("Your answer to {who} didn't go in ({})", why.trim().trim_end_matches('.')), now);
+                b.answer_stopped(&id, who, why, now);
+            }
+        });
+    }
+
+    /// The next one went in (filled in, or sent): its card no longer says that one didn't.
+    pub fn went_in(&self, set: &str) {
+        self.change(|b, _| {
+            if let Some(id) = b.of_question(set).map(|d| d.id.clone()) {
+                b.answer_went_in(&id);
             }
         });
     }

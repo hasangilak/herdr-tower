@@ -519,6 +519,9 @@ impl Stood {
     }
 }
 
+/// What a card says of an answer of the user's that stopped on its way in (`Book::answer_stopped`).
+const STOPPED: &str = "didn't go in";
+
 /// Why a decision that was on hold came back, and when: its card says so.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -3321,6 +3324,18 @@ impl Book {
     pub fn say_on(&mut self, id: &str, why: &str, now: u64) {
         if let Some(d) = self.open.iter_mut().find(|d| d.id == id) {
             (d.back, d.again) = (None, Some(Back { why: why.trim().to_string(), at_ms: now }));
+        }
+    }
+
+    /// The user's answer stopped on its way in to `who`, for `why`: the open card `id` says so until one goes in.
+    pub fn answer_stopped(&mut self, id: &str, who: &str, why: &str, now: u64) {
+        self.say_on(id, &format!("Your answer to {who} {STOPPED} ({})", why.trim().trim_end_matches('.')), now);
+    }
+
+    /// One went in, sent or not yet: that line is over. (Any other line of its own stays.)
+    pub fn answer_went_in(&mut self, id: &str) {
+        if let Some(d) = self.open.iter_mut().find(|d| d.id == id) {
+            d.again.take_if(|a| a.why.starts_with("Your answer to ") && a.why.contains(STOPPED));
         }
     }
 
@@ -7959,6 +7974,20 @@ mod tests {
             b.hold_over(&id, &[own(7), own(8)], "not yet", "mac", at + 2 * MIN).unwrap();
             assert_eq!(b.open.len(), 2, "{dismissed}");
         }
+    }
+
+    /// That an answer didn't go in is on its card until one does. What else the card says stays.
+    #[test]
+    fn an_answer_that_goes_in_ends_the_line_about_one_that_did_not() {
+        let mut b = Book { open: vec![Decision { id: "d1".into(), ..Default::default() }], ..Default::default() };
+        let line = |b: &Book| b.open[0].again.as_ref().map(|a| a.why.clone());
+        b.answer_stopped("d1", "shop", "the prompt on screen isn't this one.", 5);
+        assert_eq!(line(&b).as_deref(), Some("Your answer to shop didn't go in (the prompt on screen isn't this one)"));
+        b.answer_went_in("d1");
+        assert_eq!(line(&b), None);
+        b.say_on("d1", "It may be answered already, a tower wrote there.", 6);
+        b.answer_went_in("d1");
+        assert!(line(&b).is_some());
     }
 
     /// What brings it back while its PR isn't ready is kept until it is: its session writes of it, a tower lets it go,

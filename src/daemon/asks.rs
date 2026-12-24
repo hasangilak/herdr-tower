@@ -1657,6 +1657,9 @@ impl Asks {
             card::apply(s, ev)?;
             s.clone()
         };
+        if matches!(ev, Ev::Filled | Ev::Submitted) && let Some(d) = self.decisions.get() {
+            d.went_in(id);
+        }
         self.publish();
         self.event("update", Some(&set), id);
         Ok(Some(set))
@@ -6971,6 +6974,26 @@ pub(super) mod tests {
         assert_eq!(phase(&a, &set.id), Phase::Closed { why: CloseWhy::AnsweredHere });
         let e = a.answer(&set.id, &ans0(), true).unwrap_err();
         assert!(format!("{e:#}").starts_with("already answered"), "{e:#}");
+    }
+
+    /// An answer that stopped on its way in is on the card of its question, and the next one that goes in, sent or only
+    /// filled in, ends that. One that stops again says so anew.
+    #[test]
+    fn a_card_says_that_an_answer_stopped_only_until_one_goes_in() {
+        for ev in [Ev::Filled, Ev::Submitted] {
+            let (a, d, _, _) = recording(None);
+            let set = perm(PERM);
+            a.upsert(set.clone());
+            escalate_perm(&a, &set);
+            let card = d.for_question(&set.id)[0].clone();
+            let line = || d.get(&card).unwrap().again.map(|a| a.why);
+            d.stopped(&set.id, "shop", "not free; nothing pressed");
+            assert_eq!(line().as_deref(), Some("Your answer to shop didn't go in (not free; nothing pressed)"));
+            assert_eq!(a.start_answering(&set.id, Answerer::User), Ok(true));
+            assert!(line().is_some(), "{ev:?}: it is only on its way");
+            a.transition(&set.id, &ev).unwrap();
+            assert_eq!(line(), None, "{ev:?}");
+        }
     }
 
     #[test]
