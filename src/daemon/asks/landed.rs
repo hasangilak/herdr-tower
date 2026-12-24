@@ -97,7 +97,7 @@ pub(super) struct Going {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     also: Option<String>,
     /// An answer was given again while this one went in, and whoever gave it
-    /// was told that it is answered, or that its words are on the card in a moment.
+    /// was told that it is answered, or that its words come back on the card.
     #[serde(default)]
     again: bool,
     /// This run types it now. (Never in the file: what a start finds there, nobody types any more.)
@@ -435,7 +435,7 @@ impl Asks {
         if first.also.is_none() {
             return Ok(Some(answered(set, &first.reply.text)));
         }
-        bail!(FirstThere(format!("{FIRST} is still on its way into {}: “{}”{} Your new one is on the card in a moment, to send if it should go in too.", first.who(), first.said(), stop(&first.said()))))
+        bail!(FirstThere(format!("{FIRST} is still on its way into {}: “{}”{} Your new one comes back on the card; if it doesn't, say it again.", first.who(), first.said(), stop(&first.said()))))
     }
 
     /// Whether the user answered `set`, wherever that answer is: no tower
@@ -2564,7 +2564,7 @@ mod tests {
 
     fn waits_on(e: anyhow::Error) {
         assert!(e.downcast_ref::<FirstThere>().is_some(), "{e:#}");
-        assert_eq!(e.to_string(), format!("Not sent: your first answer is still on its way into boats: “{YES}” Your new one is on the card in a moment, to send if it should go in too."));
+        assert_eq!(e.to_string(), format!("Not sent: your first answer is still on its way into boats: “{YES}” Your new one comes back on the card; if it doesn't, say it again."));
     }
 
     /// The user answers again while their first answer is still being typed: nothing more is
@@ -4327,10 +4327,15 @@ mod tests {
         assert!(lost.is_empty(), "{} of {seeds}:\n{}", lost.len(), lost.join("\n"));
     }
 
-    /// Orders in which a second answer stands on the card, the one after it isn't in either, and the question is over.
+    /// Orders in which a second answer stands on the card, the one after it isn't in either, and the question is over (the
+    /// first three); in which the next answer is given as the look for the first begins (two); and in which a third one is
+    /// given from the card as it was before the second stood on it (four). (Each kind has a test that forces it, too.)
     #[test]
     fn these_orders_lose_no_word() {
-        let lost: Vec<String> = [410, 683, 1078].into_iter().flat_map(|seed| (0..3).flat_map(move |_| storm(seed))).collect();
+        let lost: Vec<String> = std::thread::scope(|t| {
+            let runs: Vec<_> = [410, 683, 1078, 2855, 4125, 9199, 10147, 10427, 10822].map(|seed| t.spawn(move || (0..3).flat_map(|_| storm(seed)).collect::<Vec<_>>())).into();
+            runs.into_iter().flat_map(|r| r.join().unwrap()).collect()
+        });
         assert!(lost.is_empty(), "{}", lost.join("\n"));
     }
 
@@ -4490,11 +4495,11 @@ mod tests {
         }
         let sent = sent.into_inner().unwrap();
         // (One that was refused is still in the field it was typed in, unless its sender read that it is on its card.)
-        let taken = |said: &Option<String>| said.as_deref().is_none_or(|e| e.contains("is on the card in a moment") || e.contains(TOLD));
+        let taken = |said: &Option<String>| said.as_deref().is_none_or(|e| e.contains("comes back on the card") || e.contains(TOLD));
         for (at, words, said) in &sent {
             // (Of those that were to stand on the card the newest one counts, and one that came after it and arrived: that is
             // their word by then. One that came after it and isn't in either has the place of nothing.)
-            let on_the_card = |said: &Option<String>| said.as_deref().is_some_and(|e| e.contains("is on the card in a moment"));
+            let on_the_card = |said: &Option<String>| said.as_deref().is_some_and(|e| e.contains("comes back on the card"));
             let newer = said.is_some() && sent.iter().any(|(later, w, said)| later > at && (on_the_card(said) || arrived.contains(w.as_str())));
             if taken(said) && !newer && ![&arrived, &told, &back, &on_cards].iter().any(|all| all.contains(words.as_str())) {
                 lost.push(format!("seed {seed}: \"{words}\" ({said:?}) is nowhere.\n  {}\n  on cards: {on_cards}\n  told: {told}\n  its card: {:?}", log.lock().unwrap().join("\n  "), s.d.get(&card).map(|d| (d.state, d.answer))));
