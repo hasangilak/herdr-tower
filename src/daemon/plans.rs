@@ -199,6 +199,13 @@ struct Back {
 }
 
 impl Back {
+    /// The user is told that nothing is typed for it since `since`: after
+    /// minutes, or at once when they were told of it already, for a program
+    /// there that is over by now.
+    fn tells(&self, since: u64, now: u64) -> bool {
+        self.failed >= crate::brains::TELL_AFTER || now.saturating_sub(since) >= crate::brains::STARTING_MS
+    }
+
     /// Whether it runs, by what it says (`word`; at a question of Claude Code's
     /// it is on its way still), and whether it was started minutes ago.
     fn stands(&self, word: Option<&str>, now: u64) -> (bool, bool) {
@@ -712,8 +719,8 @@ impl Plans {
                     let since = *b.waits_ms.insert(waits.unwrap_or_else(now));
                     b.next_ms = now() + crate::brains::AGAIN_MS;
                     eprintln!("[plans] {id}: the planner isn't started yet: {n}");
-                    if now().saturating_sub(since) >= crate::brains::STARTING_MS {
-                        super::brains::planner_down(&plans::planner_name(&id), Some(&format!("nothing is typed there for minutes now: {n}")), n.left.as_deref());
+                    if b.tells(since, now()) {
+                        super::brains::planner_down(&plans::planner_name(&id), Some(&format!("{}: {n}", crate::brains::NOT_TYPED)), n.left.as_deref());
                     }
                 }
                 Ok(own) => {
@@ -1861,6 +1868,8 @@ mod tests {
             b.waits_ms = since;
             b.next_ms = 0;
         }
+        let told = |failed: u32, since: u64| Back { failed, ..Default::default() }.tells(since, crate::brains::STARTING_MS + 5);
+        assert!(told(0, 5) && !told(0, 6) && told(crate::brains::TELL_AFTER, 6) && !told(crate::brains::TELL_AFTER - 1, 6));
         // At its prompt: started, and nothing is left of it. (The three minutes until the user is told count from then
         // on, not from the end of the minute that it is waited for.)
         (*lock(&fake.fails), *lock(&fake.waits_ms)) = (None, 40);

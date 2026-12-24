@@ -861,6 +861,9 @@ pub struct Down {
     pub left: Option<String>,
 }
 
+/// What the user hears of a shell that isn't at its empty prompt, before why (`NotYet`).
+pub const NOT_TYPED: &str = "nothing is typed there";
+
 /// What the card's button says that has one started, before its terminal:
 /// `daemon::brains::start_here`.
 pub const START: &str = "brains:start:";

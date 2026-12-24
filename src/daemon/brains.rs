@@ -862,13 +862,15 @@ fn down_now(inner: &mut Inner, now: u64) -> Vec<Down> {
             None => {
                 inner.starting.remove(name);
                 inner.ran.remove(name);
-                let busy = inner.busy.get(name).filter(|(since, _)| now.saturating_sub(*since) >= brains::STARTING_MS);
-                match inner.failed.get(name) {
-                    Some((n, why)) if *n >= brains::TELL_AFTER => Some(why.clone()),
-                    _ if busy.is_some() => busy.map(|(since, n)| {
+                let failed = inner.failed.get(name).filter(|(n, _)| *n >= brains::TELL_AFTER);
+                // (Told of already, for a program there that is over by now: what it is now, at once.)
+                let busy = inner.busy.get(name).filter(|(since, _)| failed.is_some() || now.saturating_sub(*since) >= brains::STARTING_MS);
+                match failed {
+                    _ if let Some((_, n)) = busy => {
                         left = n.left.clone();
-                        format!("nothing is typed there for {} minutes now: {n}", now.saturating_sub(*since) / 60_000)
-                    }),
+                        Some(format!("{}: {n}", brains::NOT_TYPED))
+                    }
+                    Some((_, why)) => Some(why.clone()),
                     // Each start went well, and none lasted.
                     _ if *tries > brains::TELL_AFTER => Some("it ends again soon after it is started".into()),
                     _ => None,
@@ -1489,7 +1491,15 @@ mod tests {
             assert_eq!((i.main.tries, i.main.next_try_ms), (1, at + brains::AGAIN_MS), "{n}");
         }
         assert!(down_now(&mut i, 7).is_empty());
-        assert_eq!(names(down_now(&mut i, 4 + brains::STARTING_MS)), ["tower: nothing is typed there for 3 minutes now: its shell is busy"]);
+        assert_eq!(names(down_now(&mut i, 4 + brains::STARTING_MS)), ["tower: nothing is typed there: its shell is busy"]);
+        // Told of for a program there, which is over by now: the card says what it is now, at once.
+        i.busy.clear();
+        i.failed.insert("tower".into(), (brains::TELL_AFTER, "vim runs there".into()));
+        assert_eq!(names(down_now(&mut i, 7)), ["tower: vim runs there"]);
+        not_yet(&mut i, "tower", NotYet { why: "a line may stand there".into(), left: Some("t1".into()) }, 8);
+        let now = down_now(&mut i, 9);
+        assert!(now[0].left.as_deref() == Some("t1") && names(now) == ["tower: nothing is typed there: a line may stand there"]);
+        (i.failed, i.main.tries) = (Default::default(), 1);
         i.lives.insert("Barn".into(), Life { tries: 2, ..Default::default() });
         not_yet(&mut i, "tower-barn", NotYet::new("its shell is busy"), 5);
         assert_eq!((i.lives["Barn"].tries, i.main.tries), (1, 1));
