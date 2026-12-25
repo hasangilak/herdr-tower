@@ -176,6 +176,6 @@ impl Tower for Daemon {
 
     fn ask(&self, text: &str, phone: Option<String>, source: &str, space: Option<&str>) -> Result<()> {
         super::timing::start("asked");
-        super::stt::deliver_to(&self.shared, &self.mouth, text, super::ack_delay(&self.cfg), phone, source, space, false)
+        super::stt::deliver_to(&self.shared, &self.mouth, text, super::ack_delay(&self.cfg), phone, source, space, false).map(|_| ())
     }
 }

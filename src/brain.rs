@@ -6,13 +6,18 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use crate::config::{self, Config};
 use crate::hc;
 use handed::Of;
 
 pub mod handed;
+
+pub mod inside;
+pub mod start;
+
+use inside::{Inside, inside};
 
 pub const NAME: &str = "tower";
 pub const VOICE_NAME: &str = "tower-voice";
@@ -102,18 +107,38 @@ fn run(name: &str, dir: &str, argv: &[String], labels: &[String]) -> Result<Stri
     Ok(v["address"].as_str().unwrap_or(name).to_string())
 }
 
+/// Whether a brain's agent runs in the terminal, or is on its way there: a
+/// shell that Herdr kept under its name is none (`inside`).
+pub fn is_up(terminal: &str) -> bool {
+    hc::get(terminal).is_some_and(|t| up(&t))
+}
+
+/// `is_up`, of a terminal as `hc get` has it. (A look that doesn't say: it is live.)
+pub fn up(t: &serde_json::Value) -> bool {
+    !inside(t).absent().unwrap_or(false)
+}
+
+/// Starts a brain's program unless it runs: in the terminal it has, when
+/// only a shell stands there, else in a new one (`start`).
+fn bring_up(name: &str, dir: &str, argv: &[String], labels: &[String]) -> Result<start::Up> {
+    let make = || run(name, dir, argv, labels);
+    start::start(&start::Real { make: &make }, name, &crate::failover::resume_line(dir, argv))
+}
+
 /// Starts the brain unless it runs. Returns its address.
 pub fn launch(cfg: &Config, which: &str) -> Result<String> {
-    if let Some(t) = hc::get(NAME).filter(|t| t["state"] == "live") {
-        return Ok(t["address"].as_str().unwrap_or(NAME).to_string());
+    let name = name();
+    let _alone = start::alone(&name)?;
+    if let Some(t) = hc::get(&name).filter(up) {
+        return Ok(t["address"].as_str().unwrap_or(&name).to_string());
     }
     write_files()?;
     let dir = config::brain_dir().display().to_string();
     let tower = config::tower_bin().display().to_string();
     // Its model and effort are the brains' setting (`tower model`); every
     // step the brain takes is silence for the user.
-    let argv = on_available_account(crate::brains::argv(which, NAME, &dir, &tower, cfg)?);
-    let address = run(NAME, &dir, &argv, &[])?;
+    let argv = on_available_account(crate::brains::argv(which, &name, &dir, &tower, cfg)?);
+    let address = bring_up(&name, &dir, &argv, &[])?.address();
     settle(&address);
     Ok(address)
 }
@@ -124,14 +149,15 @@ pub fn launch(cfg: &Config, which: &str) -> Result<String> {
 /// sees it past its first-run question.
 pub fn launch_space(space: &str, mission: &serde_json::Value, cfg: &Config) -> Result<String> {
     let name = crate::brains::name_for(space);
-    if let Some(t) = hc::get(&name).filter(|t| t["state"] == "live") {
+    let _alone = start::alone(&name)?;
+    if let Some(t) = hc::get(&name).filter(up) {
         return Ok(t["address"].as_str().unwrap_or(&name).to_string());
     }
     let (dir, _) = crate::brains::write_space_files(space, mission)?;
     let dir = dir.display().to_string();
     let tower = config::tower_bin().display().to_string();
     let argv = on_available_account(crate::brains::argv(&cfg.brain, &name, &dir, &tower, cfg)?);
-    run(&name, &dir, &argv, &[format!("{}={space}", crate::brains::LABEL_SPACE)])
+    Ok(bring_up(&name, &dir, &argv, &[format!("{}={space}", crate::brains::LABEL_SPACE)])?.address())
 }
 
 /// A brain runs plain `claude`, on the default account, unless the tower
@@ -192,8 +218,7 @@ pub fn settle(address: &str) {
 }
 
 /// The keys that answer "yes" to a folder-trust question on screen, if one
-/// is showing: Claude Code's ("Yes, I trust this folder", sometimes below a
-/// highlighted "No, exit") and Codex's.
+/// is showing (`trust_keys`).
 fn trust_answer(screen: &str) -> Option<Vec<&'static str>> {
     trust_keys(screen, true)
 }
@@ -217,9 +242,32 @@ pub fn trust_reply(text: &str) -> Option<bool> {
     }
 }
 
-/// The keys that pick its yes (`yes`) or its no on a folder-trust question
-/// on screen ("Yes, I trust this folder" / "No, exit"), from where its
-/// cursor is. None: no such question shows.
+/// What Claude Code asks before it runs in a folder, by version: "Do you
+/// trust the files in this folder?" (Yes, proceed / No, exit), "Quick safety
+/// check: Is this a project you created or one you trust?", and from 2.1.358
+/// on "Trust this folder?" (both: Yes, I trust this folder / No, exit).
+/// Codex has the last one's words too, over options of its own.
+fn asks_about_folder(dialog: &str) -> bool {
+    let (text, low) = (one_line(dialog), one_line(&dialog.to_lowercase()));
+    // (With its capital: "Add and trust this folder?" is about one more folder.)
+    text.contains("Trust this folder?") || low.contains(OLD_QUESTION) || low.contains("is this a project you created or one you trust?")
+}
+
+const OLD_QUESTION: &str = "do you trust the files in this folder?";
+
+/// A terminal breaks a line anywhere between two words.
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The keys that pick its yes (`yes`) or its no on Claude Code's question
+/// whether it may trust the folder it starts in, from where its cursor is.
+/// None: that question doesn't show, or it looks different by now.
+///
+/// It is known by its own words and its own two options, one under the other,
+/// and by nothing less: a yes and the word trust stand in others as well
+/// ("Allow external CLAUDE.md file imports?", "Only use Claude Code with files
+/// you trust", "Yes, allow external imports"), and those are the user's.
 ///
 /// Only the dialog at the bottom of the screen counts: from its cursor up to
 /// the rule over it (no rule: the whole screen). The conversation above it
@@ -229,34 +277,70 @@ pub fn trust_reply(text: &str) -> Option<bool> {
 /// that dialog.
 pub fn trust_keys(screen: &str, yes: bool) -> Option<Vec<&'static str>> {
     let all: Vec<&str> = screen.lines().collect();
-    let cursor_on = |l: &str| l.trim_start().starts_with(['❯', '›', '>']);
-    let rule = |l: &str| l.trim().chars().count() > 10 && l.trim().chars().all(|c| matches!(c, '─' | '━' | '▔' | '╌' | '-'));
-    let last_cursor = all.iter().rposition(|l| cursor_on(l))?;
-    let top = all[..last_cursor].iter().rposition(|l| rule(l)).map_or(0, |i| i + 1);
-    let lines = &all[top..];
-    if !lines.iter().any(|l| l.to_lowercase().contains("trust")) {
-        return None;
-    }
+    let (rule, cursor) = dialog(&all)?;
+    let top = rule.map_or(0, |i| i + 1);
+    let (lines, cursor) = (&all[top..], cursor - top);
     // An option's words, past its cursor and its number ("❯ 1. Yes, …").
     let option = |l: &str| {
         let l = l.trim_start().trim_start_matches(['❯', '›', '>']).trim_start();
-        l.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ')').trim_start().to_lowercase()
+        one_line(l.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ')')).to_lowercase()
     };
-    let yes = lines.iter().rposition(|l| {
-        let l = option(l);
-        if yes {
-            l.starts_with("yes") && (l.contains("trust") || l.contains("proceed") || l.contains("allow"))
-        } else {
-            l.starts_with("no") && (l.contains("exit") || l.contains("trust") || l.contains("quit"))
-        }
-    })?;
-    // Its cursor: the dialog's, the last on the screen.
-    let cursor = last_cursor - top;
-    Some(match cursor.cmp(&yes) {
-        std::cmp::Ordering::Less => std::iter::repeat_n("down", yes - cursor).chain(["enter"]).collect(),
-        std::cmp::Ordering::Greater => std::iter::repeat_n("up", cursor - yes).chain(["enter"]).collect(),
+    // (In a worktree: "… and its repository".)
+    let trusts = |o: &str| o.strip_prefix("yes, i trust this folder").is_some_and(|rest| rest.is_empty() || rest.starts_with(" and its"));
+    let of = |is: &dyn Fn(&str) -> bool| lines.iter().rposition(|l| is(&option(l)));
+    let (old, no) = (of(&|o| o == "yes, proceed"), of(&|o| o == "no, exit")?);
+    let its_yes = of(&trusts).or(old)?;
+    let (first, last) = (its_yes.min(no), its_yes.max(no));
+    if ![first, last].contains(&cursor) || lines[first + 1..last].iter().any(|l| !l.trim().is_empty()) {
+        return None;
+    }
+    let question = lines[..first].join("\n");
+    if !asks_about_folder(&question) || (old == Some(its_yes) && !one_line(&question.to_lowercase()).contains(OLD_QUESTION)) {
+        return None;
+    }
+    Some(match cursor.cmp(&if yes { its_yes } else { no }) {
+        std::cmp::Ordering::Less => vec!["down", "enter"],
+        std::cmp::Ordering::Greater => vec!["up", "enter"],
         std::cmp::Ordering::Equal => vec!["enter"],
     })
+}
+
+/// A question that is not whether to trust the folder stands at the bottom of
+/// a screen that speaks of trust: what it asks.
+pub fn other_question(screen: &str) -> Option<String> {
+    let all: Vec<&str> = screen.lines().collect();
+    let (rule, cursor) = dialog(&all)?;
+    if asks_about_folder(&all[rule? + 1..cursor].join("\n")) { None } else { asked_on(screen) }
+}
+
+/// The dialog at the bottom of a screen: where the rule over it is, if there
+/// is one, and its cursor.
+fn dialog(all: &[&str]) -> Option<(Option<usize>, usize)> {
+    let rule = |l: &str| l.trim().chars().count() > 10 && l.trim().chars().all(|c| matches!(c, '─' | '━' | '▔' | '╌' | '-'));
+    let cursor = all.iter().rposition(|l| l.trim_start().starts_with(['❯', '›', '>']))?;
+    Some((all[..cursor].iter().rposition(|l| rule(l)), cursor))
+}
+
+/// What the dialog at the bottom of a screen asks: its first line, over its
+/// options. None: none stands there (an agent's input has its cursor right
+/// under the rule), or it can't be told where it begins.
+pub fn asked_on(screen: &str) -> Option<String> {
+    let all: Vec<&str> = screen.lines().collect();
+    let (rule, cursor) = dialog(&all)?;
+    let first = all[rule? + 1..cursor].iter().map(|l| l.trim()).find(|l| !l.is_empty())?;
+    Some(crate::gist::cut_at_word(first, 120).to_string())
+}
+
+/// What stands on the screen of one that doesn't get through its start, for the user.
+pub fn stuck_at(address: &str) -> String {
+    stuck_words(address, hc::screen(address).ok().filter(|o| o.code == 0).and_then(|o| asked_on(&o.stdout)))
+}
+
+fn stuck_words(address: &str, asks: Option<String>) -> String {
+    match asks {
+        Some(q) => format!("it asks \"{q}\" in its terminal ({address}), and that is yours to answer"),
+        None => format!("something in its terminal ({address}) may wait for an answer"),
+    }
 }
 
 /// A brain to hand something to.
@@ -294,14 +378,26 @@ pub fn ask(text: &str, radar: &str, source: &str) -> Result<()> {
 /// `ask`, of the brain `to`. What is asked of a space's own brain is kept
 /// in the history as that space's request.
 pub fn ask_as(to: &Target, text: &str, radar: &str, source: &str) -> Result<()> {
-    hand(to, &request(text, radar, source), Of::User, false, hc::send)?;
-    // The orb's working line is the main brain's.
-    if to.space.is_none() {
-        crate::activity::start();
-    }
-    told(&to.name, text, crate::history::now_ms());
+    let msg = request(text, radar, source);
+    note_by(to, &msg, Of::User, false, &Herdrs(hc::HISTORY_ENDS, &|_, _| true))?;
+    asked(to, text, crate::history::now_ms());
     let (text, source, space) = (text.to_string(), source.to_string(), to.space.clone());
     crate::history::later(move || crate::history::record_request(&text, &source, space));
+    Ok(())
+}
+
+/// Beside what was being typed as the daemon stopped.
+pub const MAY_BE_IN: &str = " (The tower's daemon stopped as this was handed over: if you have it already, leave it.)";
+
+/// Hands the main brain what the user said at `at`, when it wasn't there: it
+/// is in the history since then. `hc::NotFree`: somebody is at its terminal.
+/// `may_be_in`: it may have it already. `going`: `kept_soon`.
+pub fn ask_late(text: &str, radar: &str, source: &str, at: u64, may_be_in: bool, going: &dyn Fn(&str, &str) -> bool) -> Result<()> {
+    let to = Target::main();
+    let again = if may_be_in { MAY_BE_IN } else { "" };
+    let late = format!("(Said {}, when no tower ran: handed on now.){again} {radar}", crate::failover::when(at, crate::history::now_ms()));
+    note_by(&to, &request(text, late.trim_end(), source), Of::User, false, &Herdrs(hc::SOON, going))?;
+    asked(&to, text, at);
     Ok(())
 }
 
@@ -319,6 +415,16 @@ fn request(text: &str, radar: &str, source: &str) -> String {
         msg.push_str(&hint);
     }
     msg
+}
+
+/// `to` has what the user said at `at`: it works on that now.
+fn asked(to: &Target, text: &str, at: u64) {
+    set_turn(&to.name, Turn { question: false, ..turn_of(&to.name) });
+    // The orb's working line is the main brain's.
+    if to.space.is_none() {
+        crate::activity::start();
+    }
+    told(&to.name, text, at);
 }
 
 /// The last things the user said to each brain (by its name) and to each
@@ -574,31 +680,150 @@ pub fn note_as(text: &str, record: bool) -> Result<()> {
 
 /// `note_as`, for the brain `to` (the main one, or a space's own).
 pub fn note_to(to: &Target, text: &str, record: bool) -> Result<()> {
-    hand(to, text, Of::Other, record, hc::send)
+    note_by(to, text, Of::Other, record, &Herdrs(hc::HISTORY_ENDS, &|_, _| true))
 }
 
 /// `text`, on which the brain `to` stopped before it was done with it, once
 /// more: whose it was, it is still.
 pub fn again(to: &Target, text: &str) -> Result<()> {
-    hand(to, text, handed::whose_again(&to.name, text), false, hc::send)
+    note_by(to, text, handed::whose_again(&to.name, text), false, &Herdrs(hc::HISTORY_ENDS, &|_, _| true))
 }
 
 /// `note_to`, for a caller that has notes for others too (`hc::NotFree`: again at its next round).
 pub fn note_soon(to: &Target, text: &str, record: bool) -> Result<()> {
-    hand(to, text, Of::Other, record, hc::send_soon)
+    note_by(to, text, Of::Other, record, &Herdrs(hc::SOON, &|_, _| true))
+}
+
+/// `note_soon`, for what was kept: `going` is asked right before its first
+/// key goes in (the terminal, and the text as it is typed), and writes that
+/// down. Its no is `TakenBack`: nothing is typed.
+pub fn kept_soon(to: &Target, text: &str, record: bool, going: &dyn Fn(&str, &str) -> bool) -> Result<()> {
+    note_by(to, text, Of::Other, record, &Herdrs(hc::SOON, going))
+}
+
+/// The user took back what was about to be typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TakenBack;
+
+impl std::fmt::Display for TakenBack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the user took it back")
+    }
+}
+
+impl std::error::Error for TakenBack {}
+
+/// hc was given something to type, and didn't say whether it did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MayBeIn;
+
+impl std::fmt::Display for MayBeIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("it may be typed or not")
+    }
+}
+
+/// What a note needs of Herdr.
+trait Hands {
+    /// The terminal for this note alone, once nobody else is at it.
+    fn typing(&self, terminal: &str) -> Result<Box<dyn std::any::Any>>;
+    fn get(&self, terminal: &str) -> Option<serde_json::Value>;
+    /// Types there while it stands exactly so (None: however it stands).
+    /// (Asked while the terminal is its caller's: `typing`.)
+    fn send(&self, terminal: &str, text: &str, status: Option<&str>) -> Result<()>;
+}
+
+/// Herdr's own, how long a note waits for whoever is at the terminal, and
+/// what is asked right before it is typed (`kept_soon`).
+struct Herdrs<'a>(Duration, &'a dyn Fn(&str, &str) -> bool);
+
+impl Hands for Herdrs<'_> {
+    fn typing(&self, terminal: &str) -> Result<Box<dyn std::any::Any>> {
+        Ok(Box::new(hc::typing_within(terminal, self.0)?))
+    }
+
+    fn get(&self, terminal: &str) -> Option<serde_json::Value> {
+        hc::get(terminal)
+    }
+
+    fn send(&self, terminal: &str, text: &str, status: Option<&str>) -> Result<()> {
+        let text = hc::clean(text);
+        let held: Vec<&str> = status.map_or(vec![], |s| vec!["--if", s]);
+        if !(self.1)(terminal, &text) {
+            return Err(TakenBack.into());
+        }
+        let out = hc::run(&[&["send", "--json"][..], &held, &["--", terminal, &text]].concat()).context(MayBeIn)?;
+        if out.code != 0 {
+            bail!("{}", if out.stderr.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() });
+        }
+        Ok(())
+    }
+}
+
+/// Why a brain took nothing: none is there (only a shell, or a program of
+/// the user's), or it is only starting. What was meant for it is kept
+/// (`crate::daemon::brains::note`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Away {
+    Absent,
+    Starting,
+}
+
+impl std::fmt::Display for Away {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Away::Absent => "brain-absent",
+            Away::Starting => "brain-starting",
+        })
+    }
+}
+
+impl std::error::Error for Away {}
+
+/// How often a note is tried at a brain whose status changes under it.
+const TRIES: u32 = 3;
+
+/// Types `text` for the brain `to`, if its agent runs in its terminal. Looked at once nobody else is at that terminal (that can take a
+/// while). While hc waits for somebody's half line there, it looks once more
+/// as it types, and refuses when the status changed; but it can be held only
+/// to `idle` and `working`. A brain at rest says `done`: one that ends in just
+/// that wait is typed to all the same. Where the tower started it that ends
+/// its terminal, and hc refuses; under one that was started by hand in a shell
+/// the text reaches that shell.
+fn hand_over(to: &Target, text: &str, whose: Of, h: &dyn Hands) -> Result<()> {
+    let terminal = to.terminal.as_str();
+    // (Where no brain is, nobody is waited for.)
+    if !h.get(terminal).is_some_and(|t| up(&t)) {
+        return Err(Away::Absent.into());
+    }
+    let _typing = h.typing(terminal)?;
+    let mut tries = 0;
+    loop {
+        let Some(t) = h.get(terminal) else { return Err(Away::Absent.into()) };
+        match inside(&t) {
+            Inside::Agent => {}
+            Inside::Starting | Inside::Unknown => return Err(Away::Starting.into()),
+            Inside::Shell | Inside::Other(_) | Inside::Ended => return Err(Away::Absent.into()),
+        }
+        let status = hc::status_word(&t);
+        if status.as_deref() == Some("blocked") {
+            bail!("brain-blocked");
+        }
+        // (The two that hc can hold it to, in its own words.)
+        let own = t["status"]["state"].as_str().or_else(|| t["status"].as_str());
+        let exactly = own.filter(|s| matches!(*s, "idle" | "working"));
+        // (A busy brain takes it after its turn; the transcript says when.)
+        match type_in(to, text, whose, status.as_deref() != Some("working"), |terminal, text| h.send(terminal, text, exactly)) {
+            Ok(()) => return Ok(()),
+            Err(e) if exactly.is_some() && tries + 1 < TRIES && e.to_string().contains("status_mismatch") => tries += 1,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Hands `text` to the brain `to`; `whose` it is, the caller knows by the way it came.
-fn hand(to: &Target, text: &str, whose: Of, record: bool, send: impl Fn(&str, &str) -> Result<()>) -> Result<()> {
-    let Some(t) = hc::get(&to.terminal).filter(|t| t["state"] == "live") else {
-        bail!("brain-absent");
-    };
-    let status = hc::status_word(&t);
-    if status.as_deref() == Some("blocked") {
-        bail!("brain-blocked");
-    }
-    // (A busy brain takes it after its turn; the transcript says when.)
-    type_in(to, text, whose, status.as_deref() != Some("working"), send)?;
+fn note_by(to: &Target, text: &str, whose: Of, record: bool, h: &dyn Hands) -> Result<()> {
+    hand_over(to, text, whose, h)?;
     if let Some(report) = text.strip_prefix("[watch] ") {
         // Without what only the brain is told (that it is for the record).
         let report = report.strip_suffix(crate::tell::NOTE_TAIL).unwrap_or(report).to_string();
@@ -621,7 +846,7 @@ fn type_in(to: &Target, text: &str, whose: Of, at_rest: bool, send: impl Fn(&str
     let id = handed::note(&to.name, &text, whose);
     let sent = send(&to.terminal, &text);
     match &sent {
-        Err(e) if e.is::<hc::NotFree>() => handed::not_typed(&to.name, id),
+        Err(e) if e.is::<hc::NotFree>() || e.is::<TakenBack>() || e.to_string().contains("status_mismatch") => handed::not_typed(&to.name, id),
         // (After any other error it may be in all the same.)
         _ => handed::typed(&to.name, id),
     }
@@ -635,6 +860,8 @@ fn type_in(to: &Target, text: &str, whose: Of, at_rest: bool, send: impl Fn(&str
 pub fn spoken_error(msg: &str) -> String {
     if msg.contains("brain-absent") {
         "The tower isn't running. Start it with tower up.".into()
+    } else if msg.contains("brain-starting") {
+        "The tower is only just starting. Try again in a moment.".into()
     } else if msg.contains("brain-blocked") {
         "I'm waiting on a permission question on my own screen. Have a look at the tower terminal.".into()
     } else {
@@ -708,6 +935,94 @@ pub fn brain_dir_exists() -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::inside::tests::{BARE, brain, shell, starting, term};
+
+    /// A made-up terminal: what each look says in turn (the last one stays), and what was typed, at which status.
+    struct Fake {
+        looks: std::cell::RefCell<Vec<serde_json::Value>>,
+        typed: std::cell::RefCell<Vec<(String, Option<String>)>>,
+        /// How hc refuses, the first time it is asked to type.
+        refuses: std::cell::Cell<bool>,
+    }
+
+    fn fake(looks: &[serde_json::Value]) -> Fake {
+        Fake { looks: looks.to_vec().into(), typed: Default::default(), refuses: false.into() }
+    }
+
+    impl super::Hands for Fake {
+        fn typing(&self, _: &str) -> anyhow::Result<Box<dyn std::any::Any>> {
+            Ok(Box::new(()))
+        }
+        fn get(&self, _: &str) -> Option<serde_json::Value> {
+            let mut l = self.looks.borrow_mut();
+            if l.len() > 1 { Some(l.remove(0)) } else { l.first().cloned() }
+        }
+        fn send(&self, _: &str, text: &str, status: Option<&str>) -> anyhow::Result<()> {
+            if self.refuses.take() {
+                anyhow::bail!("{{\"error\":{{\"hint\":\"nothing was typed\",\"kind\":\"status_mismatch\"}}}}");
+            }
+            self.typed.borrow_mut().push((text.into(), status.map(String::from)));
+            Ok(())
+        }
+    }
+
+    fn told(f: &Fake) -> Result<(), String> {
+        let to = super::Target { name: "tower-gate-test".into(), terminal: "t1".into(), space: None };
+        super::note_by(&to, "[question] t5 `rm x`?", super::Of::Other, false, f).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn nothing_is_typed_into_a_shell_under_the_brains_name() {
+        for t in [shell(), term(&BARE, &["vim", "a.md"], 140, serde_json::Value::Null), serde_json::json!({ "state": "finished" })] {
+            let f = fake(std::slice::from_ref(&t));
+            assert_eq!((told(&f), f.typed.borrow().len()), (Err("brain-absent".into()), 0), "{t}");
+        }
+        let f = fake(&[]);
+        assert_eq!(told(&f), Err("brain-absent".into()), "no terminal at all");
+        // Its program ended while somebody else was at the terminal: seen once it is free.
+        let f = fake(&[brain("done"), shell()]);
+        assert_eq!((told(&f), f.typed.borrow().len()), (Err("brain-absent".into()), 0));
+    }
+
+    #[test]
+    fn a_brain_that_only_starts_is_not_typed_at_and_not_absent() {
+        for t in [starting(), term(&BARE, &["claude", "-n", "tower"], 100, serde_json::Value::Null)] {
+            let f = fake(&[t]);
+            assert_eq!((told(&f), f.typed.borrow().len()), (Err("brain-starting".into()), 0));
+        }
+    }
+
+    #[test]
+    fn a_brain_that_runs_is_told_at_the_status_it_has() {
+        for (status, held) in [("idle", Some("idle")), ("working", Some("working")), ("done", None), ("error", None)] {
+            let f = fake(&[brain(status)]);
+            assert_eq!(told(&f), Ok(()), "{status}");
+            assert_eq!(*f.typed.borrow(), [("[question] t5 `rm x`?".to_string(), held.map(String::from))]);
+        }
+        let f = fake(&[brain("blocked")]);
+        assert_eq!((told(&f), f.typed.borrow().len()), (Err("brain-blocked".into()), 0));
+    }
+
+    #[test]
+    fn words_handed_on_late_are_still_paired_with_their_request() {
+        use crate::history::{Entry, request_for_prompt};
+        let asked = Entry { at: 40, kind: "request".into(), text: "Deploy the shop, please".into(), source: Some("mac".into()), ..Default::default() };
+        let typed = super::request("Deploy the shop, please", "(Said 18:50, when no tower ran: handed on now.) [radar] no agents running", "phone:x");
+        assert!(typed.starts_with("[voice] Deploy the shop, please [phone] (Said 18:50"), "{typed}");
+        assert_eq!(request_for_prompt(&[asked], &typed, None), Some(40));
+        assert!(super::spoken_error("brain-starting").contains("starting"));
+    }
+
+    #[test]
+    fn a_status_that_changed_as_it_was_typed_is_looked_at_again() {
+        // It began a turn: told then, once.
+        let f = Fake { refuses: true.into(), ..fake(&[brain("idle"), brain("idle"), brain("working")]) };
+        assert_eq!((told(&f), f.typed.borrow().len()), (Ok(()), 1));
+        // Its program ended in that moment.
+        let f = Fake { refuses: true.into(), ..fake(&[brain("idle"), brain("idle"), shell()]) };
+        assert_eq!((told(&f), f.typed.borrow().len()), (Err("brain-absent".into()), 0));
+    }
+
     #[test]
     fn the_last_things_the_user_said_are_kept_for_each() {
         use crate::brain::{TOLD_KEPT, heard, last_asked, told};
@@ -898,8 +1213,15 @@ mod tests {
         super::began(&to.name, "[voice] and now?", Some("a"));
         assert!(!users(asked) && turn_by(&to.name, "[voice] and now?", Some("a")).user == Some(true));
         type_in(&to, "[watch] t9 is done", Of::Other, true, |_, _| Ok(())).unwrap();
-        // Somebody else was at that terminal: not a key went in. After any other error it may be in all the same.
-        for (text, error, stays) in [("[voice] one", crate::hc::NotFree::test("t0"), false), ("[voice] two", anyhow::anyhow!("hc send took longer than 60s"), true)] {
+        // Somebody else was at that terminal, they took it back, its status changed: not a key went in. After any
+        // other error it may be in all the same.
+        for (text, error, stays) in [
+            ("[voice] one", crate::hc::NotFree::test("t0"), false),
+            ("[voice] three", super::TakenBack.into(), false),
+            ("[voice] four", anyhow::anyhow!("status_mismatch: t0 is working"), false),
+            ("[voice] two", anyhow::anyhow!("hc send took longer than 60s"), true),
+            ("[voice] five", anyhow::anyhow!("no answer").context(super::MayBeIn), true),
+        ] {
             let error = std::cell::RefCell::new(Some(error));
             assert!(type_in(&to, text, Of::User, true, |_, _| Err(error.take().unwrap())).is_err());
             assert_eq!((users(text), turn_of(&to.name).user), (stays, Some(false)), "{text}");
@@ -1015,7 +1337,10 @@ mod tests {
         let screen = " Quick safety check: Is this a project you created or one you trust?\n ❯ No, exit\n   Yes, I trust this folder\n Enter to confirm";
         // Its no, too: already under the cursor.
         assert_eq!(trust_keys(screen, false), Some(vec!["enter"]));
-        assert_eq!(trust_keys(" ❯ Yes, I trust this folder\n   No, exit\n Enter to confirm", false), Some(vec!["down", "enter"]));
+        let turned = " Is this a project you created or one you trust?\n ❯ Yes, I trust this folder\n   No, exit\n Enter to confirm";
+        assert_eq!(trust_keys(turned, false), Some(vec!["down", "enter"]));
+        // Its options without its question over them: nobody can tell what they answer.
+        assert_eq!(trust_keys(" ❯ Yes, I trust this folder\n   No, exit\n Enter to confirm", false), None);
         assert_eq!(trust_keys("no question here", true), None);
         for (t, want) in [("yes", Some(true)), ("Yes, trust it", Some(true)), ("y", Some(true)), ("trust it.", Some(true)), ("No", Some(false)), ("No, exit", Some(false)), ("don't", Some(false)), ("archive the old notes", None), ("About \"May it trust the folder?\": the user decided: Yes, trust it.", Some(true)), ("About \"Trust it?\": the user says: no, leave it", Some(false)), ("About \"Trust it?\": the user decided: Later.", None)] {
             assert_eq!(trust_reply(t), want, "{t}");
@@ -1024,6 +1349,58 @@ mod tests {
         let screen = " Do you trust the files in this folder?\n ❯ 1. Yes, proceed\n   2. No, exit";
         assert_eq!(trust_answer(screen), Some(vec!["enter"]));
         assert_eq!(trust_answer("Welcome to Claude Code"), None);
+        // Its words over other options, its options under other words, a third thing between them, a cursor elsewhere.
+        let old = " Do you trust the files in this folder?\n ❯ 1. Yes, proceed\n   2. No, exit";
+        for (what, other) in [
+            ("another yes", old.replace("Yes, proceed", "Yes, allow it")),
+            ("another no", old.replace("No, exit", "No, continue without its permissions")),
+            ("another question", old.replace("Do you trust the files in this folder?", "Proceed only with files you trust?")),
+            ("the old yes under the new words", old.replace("Do you trust the files in this folder?", "Trust this folder?")),
+            ("one between them", old.replace("\n   2.", "\n   2. Yes, and never ask again\n   3.")),
+            ("a third one, chosen", old.replace("❯ 1.", "  1.") + "\n ❯ 3. Learn more"),
+            ("one more folder", " Add and trust this folder?\n ❯ Yes, add it\n   No, exit".into()),
+            ("one more folder, the same yes", " Add and trust this folder?\n ❯ Yes, I trust this folder\n   No, exit".into()),
+            ("Codex", " Trust this folder? Codex can read, edit, and run files here.\n › 1. Trust and continue\n   2. Open restricted".into()),
+            ("Codex, full access", " Exercise caution: only with folders you trust.\n › 1. Yes, continue anyway\n   2. Go back without enabling full access".into()),
+        ] {
+            assert_eq!((trust_keys(&other, true), trust_keys(&other, false)), (None, None), "{what}: {other}");
+        }
+        // A narrow terminal breaks the question; a worktree's yes says more.
+        let broken = " Quick safety check: Is this a project you\n created or one you trust?\n\n ❯ No, exit\n   Yes, I trust this folder and its repository\n\n enter to confirm";
+        assert_eq!((trust_keys(broken, true), trust_keys(broken, false)), (Some(vec!["down", "enter"]), Some(vec!["enter"])));
+        // As 2.1.358 asks it, under the line that started it.
+        let screen = format!("% cd /w/shop && claude\n{}\n Trust this folder?\n /w/shop\n Files here can run code without asking. Learn more\n ❯ No, exit\n   Yes, I trust this folder\n enter to confirm · esc to cancel\n", "─".repeat(60));
+        assert_eq!(trust_answer(&screen), Some(vec!["down", "enter"]));
+        // Another question of its own, with a yes and a word on trust: the user's.
+        let imports = format!(
+            "{}\n  Allow external CLAUDE.md file imports?\n  This project's CLAUDE.md or .claude/rules imports files outside the current working directory. Never allow this for third-party repositories.\n  External imports:\n    /w/notes/MORE.md\n  Important: Only use Claude Code with files you trust. Accessing untrusted files may pose security risks\n  ❯ No, disable external imports\n    Yes, allow external imports\n  enter to confirm · esc to disable\n",
+            "─".repeat(60)
+        );
+        assert_eq!((trust_keys(&imports, true), trust_keys(&imports, false)), (None, None));
+        // One that nobody knows, with trust in it and options much like it.
+        let unknown = format!("{}\n  Let this project run its own tools?\n  Say yes only in a folder you trust.\n  ❯ Yes, allow and trust them\n    No, exit\n", "─".repeat(60));
+        assert_eq!((trust_keys(&unknown, true), trust_keys(&unknown, false)), (None, None));
+        // What a session's notice calls it: not the folder's.
+        assert_eq!(super::other_question(&imports).as_deref(), Some("Allow external CLAUDE.md file imports?"));
+        assert_eq!(super::other_question(&unknown).as_deref(), Some("Let this project run its own tools?"));
+        assert_eq!(super::other_question(&screen), None);
+        // The card says which question that is.
+        assert_eq!(super::asked_on(&imports).as_deref(), Some("Allow external CLAUDE.md file imports?"));
+        assert_eq!(super::asked_on(&screen).as_deref(), Some("Trust this folder?"));
+        assert!(super::stuck_words("t1", super::asked_on(&imports)).contains("it asks \"Allow external CLAUDE.md file imports?\" in its terminal (t1)"));
+        // At its prompt it asks nothing, whatever was said above; nor where nothing says where a dialog begins.
+        let rule = "─".repeat(60);
+        for none in [format!(" Trust this folder?\n{rule}\n❯ \n{rule}\n auto mode on\n"), "% claude\nTrust this folder?\n❯ No, exit\n".into(), "% ".into()] {
+            assert_eq!(super::asked_on(&none), None, "{none}");
+        }
+        assert!(super::stuck_words("t1", None).contains("may wait for an answer"));
+    }
+
+    #[test]
+    fn what_the_user_took_back_is_not_typed() {
+        let h = super::Herdrs(std::time::Duration::ZERO, &|_, _| false);
+        // (Before hc is asked for anything.)
+        assert!(super::Hands::send(&h, "t0", "merge it", None).is_err_and(|e| e.is::<super::TakenBack>()));
     }
 
     /// Only the dialog at the bottom of the screen is read. After a move to

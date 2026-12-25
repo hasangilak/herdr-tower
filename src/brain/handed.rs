@@ -609,18 +609,22 @@ mod tests {
     fn only_what_the_tower_was_asked_is_handed_on_as_the_users() {
         let all = code();
         let says: Vec<(&str, usize)> = all.iter().map(|(f, code)| (f.as_str(), code.matches("Of::User").count())).filter(|(f, n)| *n > 0 && *f != "handed.rs").collect();
-        assert_eq!(says, [("brain.rs", 2)], "ask_as, and what type_in does with it");
+        assert_eq!(says, [("brain.rs", 3)], "ask_as, ask_late, and what type_in does with it");
         let after = |file: &str, from: &str, to: &str| {
             let code = &all.iter().find(|(f, code)| f == file && code.contains(from)).unwrap_or_else(|| panic!("{file}: {from}")).1;
             let part = &code[code.find(from).unwrap()..];
             part[..part.find(to).unwrap_or_else(|| panic!("{file}: {to}"))].to_string()
         };
-        assert!(after("brain.rs", "pub fn ask_as(", "\n}").contains("hand(to, &request(text, radar, source), Of::User, "));
+        assert!(after("brain.rs", "pub fn ask_as(", "\n}").contains("let msg = request(text, radar, source);\n    note_by(to, &msg, Of::User, "));
+        // What they said while no tower ran, kept in their own words.
+        assert!(after("brain.rs", "pub fn ask_late(", "\n}").contains("note_by(&to, &request(text, late.trim_end(), source), Of::User, "));
+        assert!(after("brains.rs", "if p.kind == book::ASKED {", "return Ok(());").contains("brain::ask_late(&p.msg, "));
         // The other ways into a tower's terminal, and what stands before the first key there.
         assert!(after("sendq.rs", "fn send_as(&self, session: &str, text: &str, busy: bool, by: &str) -> Result<()> {", "hc::send_started(").contains("handed::note(&tower, text, crate::brain::handed::Of::Other), tower));"));
         assert!(after("sendq.rs", "super::typed::done(id, sent.is_ok());", "if sent? {").contains("if sent.is_ok() { crate::brain::handed::typed(&tower, id) } else { crate::brain::handed::not_typed(&tower, id) }"));
         assert!(after("mod.rs", "let added = match &route {", "self.sendq.add_by(session, text, ").contains("{ brain::unmarked(text) }"));
         assert!(after("mod.rs", "Request::Limited { hit } => {", "self.failover.limited(hit)").contains("handed::stopped_on(tower, &hit.prompt);"));
-        assert!(after("failover.rs", "let to = crate::brain::Target { name: name.to_string()", "\n    }\n").contains("crate::brain::again(&to, text)"));
+        assert!(after("failover.rs", "let to = crate::brain::Target { name: name.to_string()", "\n    }\n").contains("super::brains::again_or_keep(&to, text)"));
+        assert!(after("brains.rs", "pub(super) fn again_or_keep(", "\n}").contains("|| brain::again(to, text))"));
     }
 }

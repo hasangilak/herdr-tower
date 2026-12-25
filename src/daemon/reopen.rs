@@ -62,7 +62,7 @@ fn over(space: &str) -> bool {
 
 /// The tower's own brain isn't running (a test daemon never starts the real one).
 fn brain_down() -> bool {
-    !super::watch::test_daemon() && !crate::hc::is_live(crate::brain::NAME)
+    !super::watch::test_daemon() && !crate::brain::is_up(&crate::brain::name())
 }
 
 impl Reopen {

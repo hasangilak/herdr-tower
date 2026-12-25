@@ -666,6 +666,47 @@ tower "…"`).
   gone from Herdr, or has had no live session for three minutes. One that
   dies is started again, each time later (15 s, 30 s, 1 min, … up to 10
   min). A space's own is only started while the main brain runs.
+- **After a restart of the Mac** Herdr may bring a terminal back with only a
+  shell in it, under the name it had. That is no tower: nothing is typed
+  there, and `tower status` says `absent`. The voice starts the program
+  again in that same terminal, the main tower first, then the spaces' own
+  and the planners that have something to do, wait for your word or have
+  something in their queue, your answers for instance. A planner goes on
+  with its own conversation, the whole of it (not a summary); if Claude
+  Code doesn't have that any more, a new one starts there with the plan as
+  it stands, and the main tower hears so. What waits in its queue goes in
+  either way. It starts none twice, and none over what you run in that
+  shell, a stopped program (ctrl+z) included: that is looked at again every
+  minute, and once it is over they come back. It types only at the shell's
+  empty prompt: one whose profile still runs, that is in a loop or waits for
+  a line or a key of yours, or in which somebody types is left alone and
+  looked at again, and after three minutes the card says so. A prompt counts
+  as empty when nobody typed in that shell since it began, or when it looks
+  as it did then. With any doubt nothing is pressed, no ctrl+c either: the
+  card says that something of yours may stand there, and its button starts
+  the tower or the planner over it (a line at the prompt is thrown away
+  then, never run; what runs there is never touched). That is always so in
+  a zsh with little or no profile and in bash, which read their terminal
+  once as they begin. A plain `sh` is never seen at its prompt.
+  Notes, reports and your own words meant for it meanwhile are kept, and go
+  in once it runs, in their order, once; your words say when you said them.
+  Notes older than a day are dropped, your words never, also where they
+  stand in a note: your answer to a card whose session is gone, a question
+  you asked on one. When no tower comes for those in ten minutes, you hear
+  that they wait. A request can be taken back until it is typed; taken back
+  as it goes in, its tower is stopped. If the voice itself is stopped while
+  it types one, the next start looks at the transcript of that conversation:
+  what is in isn't typed again, and what surely isn't goes in. Where nobody
+  can tell, a note of the tower's own goes in again, with the remark that it
+  may be there already; your own words don't. A card shows them to you, with
+  "Send it again" and "Leave it". A tower that is only just starting has
+  its program in front but no status yet: it gets them a moment later. When
+  one doesn't start after three tries, or waits in its start for three minutes, one card says so, and
+  goes once they all run. At its start the tower answers only whether it
+  trusts its own folder, and that a planner's long conversation goes on
+  whole. Any other question is yours: nothing is pressed, what is meant for
+  that one waits, and the card says what it asks. A tower you stopped (`tower down`, or by ending
+  its terminal) stays off.
 - What it gets: the notes about its space's sessions (their finishes,
   their questions, the queue's and the agenda's news), what those
   sessions write to "the tower", and what you type in that space's view

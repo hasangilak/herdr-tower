@@ -108,6 +108,18 @@ pub fn places(address: &str) -> Vec<Place> {
     paths.into_iter().map(|(path, its_own)| Place { len: len(&path), path, its_own }).collect()
 }
 
+/// `places`, also of a session that was only just started: it has no
+/// transcript before its first prompt, and the one it will write is empty.
+pub fn places_begun(address: &str) -> Vec<Place> {
+    let all = places(address);
+    let begun = || {
+        let hc::Lookup::Found(t) = hc::lookup(address) else { return None };
+        let pid = t["foreground"]["pid"].as_u64().filter(|_| hc::agent_app(&t).as_deref() == Some("claude-code"))?;
+        crate::questions::transcript_path_to_be(pid as u32).map(|path| Place { len: 0, path, its_own: true })
+    };
+    if all.is_empty() && !address.contains('/') { begun().into_iter().collect() } else { all }
+}
+
 /// `arrived`, for a text typed after its transcripts ended at `from`: read
 /// from there on, whatever the times of the lines. None as well when the
 /// session writes another transcript by now (`/clear`, a move to another account).
