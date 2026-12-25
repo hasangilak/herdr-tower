@@ -87,6 +87,24 @@ pub struct Later {
     pub added: bool,
     /// All of it as it was given, and who said it.
     pub report: Report,
+    /// The space at work on the finding hasn't been told this yet (the
+    /// daemon was away, the space was ready, the command was ended before it
+    /// got there): it is, with what is learned next or when the same is said
+    /// again (`tell_space`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub untold: bool,
+}
+
+impl Later {
+    /// The same words of the same moment, told or not.
+    fn is(&self, o: &Later) -> bool {
+        (self.at, self.added, &self.report) == (o.at, o.added, &o.report)
+    }
+
+    /// Said from the space that works on `f`: it knows.
+    fn from_space_of(&self, f: &Finding) -> bool {
+        f.spun_to.trim().eq_ignore_ascii_case(self.report.space.trim())
+    }
 }
 
 /// A finding, as kept (`findings.json`).
@@ -602,7 +620,7 @@ fn seen(l: &Later) -> String {
         (name, address) => format!(", by {name} ({address})"),
     };
     let space = if r.space.trim().is_empty() { String::new() } else { format!(" in the space \"{}\"", r.space.trim()) };
-    format!("{} {}{who}{space}", if l.added { "Learned" } else { "Seen again" }, when(l.at))
+    crate::plans::one_line(&format!("{} {}{who}{space}", if l.added { "Learned" } else { "Seen again" }, when(l.at)))
 }
 
 // ---- what is learned later ----
@@ -637,12 +655,14 @@ fn new_in(r: &Report, said: &[&Report]) -> Report {
 }
 
 /// Keeps `l` with `f`, whole, in its place by when it was seen. Not when
-/// every word of it stands there already. Whether it was kept.
-fn learn(f: &mut Finding, l: Later) -> bool {
+/// every word of it stands there already. Whether it was kept. A space at
+/// work on `f` has yet to be told of it, unless it comes from there.
+fn learn(f: &mut Finding, mut l: Later) -> bool {
     let new = new_in(&l.report, &said(f, f.later.len()));
     if [&new.title, &new.what, &new.repo, &new.repro, &new.evidence].iter().all(|t| t.is_empty()) && new.places.is_empty() {
         return false;
     }
+    l.untold = f.state == "spun-out" && !l.from_space_of(f);
     let at = f.later.iter().position(|o| o.at > l.at).unwrap_or(f.later.len());
     f.later.insert(at, l);
     f.artifact_older = true;
@@ -650,23 +670,26 @@ fn learn(f: &mut Finding, l: Later) -> bool {
 }
 
 /// The one line a space at work on `f` gets of what was learned since
-/// (`new`: those of `f.later` it doesn't have), with the file that has all of it.
+/// (`new`: those of `f.later` it doesn't have), with the file that has all
+/// of it. One line whatever stands in its parts; the more there is to say,
+/// the less of each.
 fn told_since(f: &Finding, new: &[&Later], md: &Path) -> String {
+    let most = (2_800 / new.len().max(1)).clamp(120, 700);
     let one = |l: &&Later| {
         let i = f.later.iter().position(|o| o == *l).unwrap_or(0);
         let r = new_in(&l.report, &said(f, i));
         let places = r.places.join(", ");
         let parts = [("", &r.title), ("", &r.what), ("in ", &places), ("to reproduce: ", &r.repro), ("evidence: ", &r.evidence)];
         let text = parts.into_iter().filter(|(_, t)| !t.is_empty()).map(|(name, t)| format!("{name}{}", t.trim_end_matches('.'))).collect::<Vec<_>>().join("; ");
-        format!("{}: {}", seen(l), clip(&text.split_whitespace().collect::<Vec<_>>().join(" "), 700))
+        format!("{}: {}", seen(l), clip(&crate::plans::one_line(&text), most))
     };
-    format!(
+    crate::plans::one_line(&format!(
         "More about the bug this space works on ({}, \"{}\"). {}. All of it stands under \"Learned since\" in {}: take it into account, and carry on.",
         f.id,
         f.report.title.trim().trim_end_matches('.'),
         new.iter().map(one).collect::<Vec<_>>().join(". "),
         md.display()
-    )
+    ))
 }
 
 fn when(at: u64) -> String {
@@ -865,16 +888,20 @@ pub fn load_from(p: &Path) -> Book {
     std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
+/// The lock `name` in the folder `dir`, held until it is dropped (or whoever holds it ends).
+fn locked(dir: &Path, name: &str) -> Option<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    let _ = std::fs::create_dir_all(dir);
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(name)).ok()?;
+    // SAFETY: flock on a file we hold open; released when it closes.
+    unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) };
+    Some(lock)
+}
+
 /// Reads the book, changes it, writes it back: one writer at a time.
 pub fn update_at<R>(p: &Path, f: impl FnOnce(&mut Book) -> R) -> R {
-    use std::os::fd::AsRawFd;
     let dir = p.parent().unwrap_or(Path::new("."));
-    let _ = std::fs::create_dir_all(dir);
-    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(".findings.lock")).ok();
-    if let Some(l) = &lock {
-        // SAFETY: flock on a file we hold open; released when it closes.
-        unsafe { libc::flock(l.as_raw_fd(), libc::LOCK_EX) };
-    }
+    let _lock = locked(dir, ".findings.lock");
     let mut b = load_from(p);
     let before = b.clone();
     let r = f(&mut b);
@@ -975,7 +1002,7 @@ pub fn file_apart(book: &mut Book, r: Report, now: u64, open: impl Fn(&str) -> b
             f.again.push(who);
         }
         // What it says stays with the finding, also from the session that found it first.
-        learn(f, Later { at: now, added: false, report: r });
+        learn(f, Later { at: now, report: r, ..Default::default() });
         return Filed::Again(f.clone());
     }
     book.next += 1;
@@ -1527,7 +1554,7 @@ pub fn report(a: &Args, now: u64) -> Result<Value> {
                 "next": format!("Would be filed new, as {}; nothing was changed.", f.id) }),
         });
     }
-    let later = Later { at: now, added: false, report: r.clone() };
+    let later = Later { at: now, report: r.clone(), ..Default::default() };
     let (filed, kept) = file_in(&path(), r, now, |space| space_open(&s, space), &apart)?;
     match filed {
         // (Whether there is room matters only to one in line.)
@@ -1573,7 +1600,7 @@ fn write_up(p: &Path, f: &Finding) -> std::io::Result<()> {
 /// An error unless the book as it is on disk has finding `f` with all that
 /// was learned of it: `update_at` doesn't say when a full disk took nothing.
 fn saved(p: &Path, f: &Finding) -> Result<()> {
-    if load_from(p).findings.iter().any(|o| o.id == f.id && f.later.iter().all(|l| o.later.contains(l))) {
+    if load_from(p).findings.iter().any(|o| o.id == f.id && f.later.iter().all(|l| o.later.iter().any(|k| k.is(l)))) {
         return Ok(());
     }
     bail!("{} couldn't be written (is the disk full?): nothing of this was kept with {}, run it again", p.display(), f.id)
@@ -1595,9 +1622,45 @@ pub fn file_in(p: &Path, r: Report, now: u64, open: impl Fn(&str) -> bool, apart
     Ok((filed, kept))
 }
 
+/// The finding that the space of `f` is at work on now: a space's name is
+/// given again once the space is gone, so it is the last one spun out to
+/// a space of that name.
+fn has_space_of<'a>(book: &'a Book, f: &Finding) -> Option<&'a Finding> {
+    let there = |o: &&Finding| o.state == "spun-out" && o.spun_to.trim().eq_ignore_ascii_case(f.spun_to.trim());
+    book.findings.iter().filter(there).max_by_key(|o| o.opened_at)
+}
+
+/// Tells `session` (none: who works in its space) in one line all that was
+/// learned of finding `id` and that its space hasn't been told, and notes
+/// that it was. One command at a time, so nobody hears a thing twice. Who
+/// was told, and what; or why nobody was: then it stays to be told.
+fn tell_space(p: &Path, w: &mut dyn World, id: &str, session: Option<&str>) -> std::result::Result<(String, Vec<Later>), String> {
+    let _lock = locked(p.parent().unwrap_or(Path::new(".")), ".findings-telling.lock");
+    let book = load_from(p);
+    let f = book.findings.iter().find(|f| f.id == id).ok_or("the finding is gone")?;
+    let untold: Vec<&Later> = f.later.iter().filter(|l| l.untold).collect();
+    if untold.is_empty() {
+        return Err(format!("another command has just told \"{}\" this with its own", f.spun_to));
+    }
+    let address = session.map_or_else(|| w.who_works(&f.spun_to), |s| Ok(s.to_string()))?;
+    if !w.tell(&address, &told_since(f, &untold, &writeups_of(p).join(format!("{id}.md")))) {
+        return Err(format!(
+            "the message to {address} in \"{}\" didn't go out (the tower's daemon didn't take it). It goes out with what is learned next, or when this is run again",
+            f.spun_to
+        ));
+    }
+    update_at(p, |b| {
+        for l in b.findings.iter_mut().filter(|f| f.id == id).flat_map(|f| &mut f.later) {
+            l.untold &= !untold.iter().any(|t| t.is(l));
+        }
+    });
+    Ok((address, untold.into_iter().cloned().collect()))
+}
+
 /// What came of the words of `l`, a later report of `f` or something added
 /// to it, for whoever ran it: where they are kept, that the artifact is
-/// older now, and the space at work on it told in one line.
+/// older now, and the space at work on it told in one line, also of what
+/// it wasn't told before.
 fn since_in(p: &Path, w: &mut dyn World, f: &Finding, l: &Later, kept: &Kept) -> Value {
     let md = writeups_of(p).join(format!("{}.md", f.id));
     let mut says = if kept.new {
@@ -1608,22 +1671,27 @@ fn since_in(p: &Path, w: &mut dyn World, f: &Finding, l: &Later, kept: &Kept) ->
     if let Some(e) = &kept.unwritten {
         says += &format!(" That file couldn't be written, though ({e}): `tower finding show {}` has all of it.", f.id);
     }
-    if !kept.new {
+    let untold = f.later.iter().any(|l| l.untold);
+    if !kept.new && !untold {
         return json!({ "kept": false, "writeup": md, "says": says });
     }
-    if let Some(note) = older_note(f, &md) {
+    if let Some(note) = older_note(f, &md).filter(|_| kept.new) {
         says += &format!(" {note}");
     }
+    let book = load_from(p);
+    let its_space = has_space_of(&book, f).filter(|o| o.id != f.id);
     let mut told = None;
     let not_told = match f.state.as_str() {
-        // (Who says it is in that space: it knows.)
-        "spun-out" if f.spun_to.trim().eq_ignore_ascii_case(l.report.space.trim()) => format!("it comes from \"{}\", which works on it", f.spun_to),
-        "spun-out" => match w.who_works(&f.spun_to) {
-            Ok(address) if w.tell(&address, &told_since(f, &[l], &md)) => {
-                told = Some(address);
+        "spun-out" if let Some(o) = its_space => format!(
+            "its space \"{}\" has closed, and the space of that name works on {} now. If the bug is still there, report it with --not-same {} (tower finding report): that files it new and opens a space",
+            f.spun_to, o.id, f.id
+        ),
+        "spun-out" if !untold => format!("it comes from \"{}\", which works on it", f.spun_to),
+        "spun-out" => match tell_space(p, w, &f.id, None) {
+            Ok(it) => {
+                told = Some(it);
                 String::new()
             }
-            Ok(address) => format!("the message to {address} in \"{}\" didn't go out (the tower's daemon didn't take it)", f.spun_to),
             Err(why) => why,
         },
         "publishing" => "its space is opening, and is told once it is open".into(),
@@ -1632,10 +1700,18 @@ fn since_in(p: &Path, w: &mut dyn World, f: &Finding, l: &Later, kept: &Kept) ->
         _ => "it isn't published yet, so no space works on it".into(),
     };
     says += &match &told {
-        Some(address) => format!(" {address}, which works on it in \"{}\", is told in one line.", f.spun_to),
+        Some((address, all)) => {
+            let what = match (all.iter().any(|t| t.is(l)), all.len()) {
+                (true, 1) => "",
+                (true, _) => ", with what was learned before and hadn't reached it",
+                (false, _) => " what was learned before and hadn't reached it",
+            };
+            format!(" {address}, which works on it in \"{}\", is told in one line{what}.", f.spun_to)
+        }
         None => format!(" No session is told: {not_told}."),
     };
-    json!({ "kept": true, "writeup": md, "artifact_older": f.artifact_older && !f.url.is_empty(), "told": told, "not_told": not_told, "says": says })
+    let told = told.map(|(address, _)| address);
+    json!({ "kept": kept.new, "writeup": md, "artifact_older": f.artifact_older && !f.url.is_empty(), "told": told, "not_told": not_told, "says": says })
 }
 
 /// What to do about an artifact that is older than its write-up `md`:
@@ -1730,7 +1806,7 @@ fn add(a: &Args, now: u64) -> Result<Value> {
         session,
         session_name,
     };
-    add_in(&path(), &mut Live::to_tell(), id, Later { at, added: true, report }, a.dry_run)
+    add_in(&path(), &mut Live::to_tell(), id, Later { at, added: true, report, ..Default::default() }, a.dry_run)
 }
 
 /// `add`, in book `p` and world `w`.
@@ -2186,17 +2262,20 @@ fn open_claimed(p: &Path, w: &mut dyn World, asked: &Finding, now: u64) -> Resul
     let f = update_at(p, |b| {
         let f = b.findings.iter_mut().find(|f| f.id == id)?;
         (f.state, f.spun_to, f.opened_at, f.open_error, f.open_tries) = ("spun-out".into(), space.clone(), now, String::new(), 0);
+        // Learned while its space opened: its session was asked without it.
+        for l in f.later.iter_mut().filter(|l| !asked.later.iter().any(|a| a.is(l))) {
+            l.untold = true;
+        }
         // The write-up kept with the link, for whoever reads it from the folder.
         let _ = write_up(p, f);
         Some(f.clone())
     })
     .context("the finding went while its space opened")?;
-    // Learned while its space opened: its session was asked without it.
-    let missed: Vec<&Later> = f.later.iter().filter(|l| !asked.later.contains(l)).collect();
-    if !missed.is_empty()
+    if f.later.iter().any(|l| l.untold)
         && let Some(session) = r["session"].as_str()
     {
-        w.tell(session, &told_since(&f, &missed, &writeups_of(p).join(format!("{}.md", f.id))));
+        // (Not taken: it stays to be told.)
+        let _ = tell_space(p, w, id, Some(session));
     }
     // (The tower's own findings have no session to tell.)
     let told = !f.report.session.is_empty() && w.tell(&f.report.session, &told_finder(&f, false));
@@ -3988,7 +4067,7 @@ mod tests {
         let title = if added { "" } else { "Password reset mail links to the staging host" };
         let mut r = rep(title, what, if added { "" } else { "/w/shop-api" }, if place.is_empty() { &[] } else { std::slice::from_ref(&place) });
         (r.space, r.session, r.session_name, r.evidence) = ("admin".into(), format!("t-{name}"), name.into(), evidence.into());
-        Later { at, added, report: r }
+        Later { at, added, report: r, ..Default::default() }
     }
 
     /// `tower finding report`, once the bug was judged off its goal.
@@ -4068,6 +4147,7 @@ mod tests {
         assert_eq!(open_next_in(&p, &mut w, 60_000).unwrap().unwrap()["id"], "f3");
         let (_, asked) = w.launched.last().unwrap();
         once_in_order(asked, &parts);
+        assert!(!w.told.iter().any(|(a, _)| a == "fix-f3") && untold(&p) == 0, "its ticket has it: not told once more");
         assert!(asked.contains(&format!("Its write-up: {} (that page may be older than the write-up below", url("f3"))), "{asked}");
         once_in_order(&md(&p, "f3"), &parts);
         assert!(md(&p, "f3").ends_with(&format!("\nArtifact: {}\n", url("f3"))));
@@ -4085,7 +4165,7 @@ mod tests {
         let before = md(&p, "f3");
         for (at, who) in [(20_000, "t33"), (21_000, "t50")] {
             same.session = who.into();
-            let v = report_again(&p, &mut w, &Later { at, added: false, report: same.clone() });
+            let v = report_again(&p, &mut w, &Later { at, report: same.clone(), ..Default::default() });
             assert_eq!((v["kept"].as_bool(), v["artifact_older"].is_null()), (Some(false), true));
             assert!(v["next"].as_str().unwrap().contains("Every word of it stands in f3 already"), "{v}");
         }
@@ -4157,6 +4237,230 @@ mod tests {
         // Nothing came in: its session is asked, and told nothing more.
         published_in(&p, &mut w, "f2", &url("f2"), 12_000).unwrap();
         assert!(!w.told.iter().any(|(a, _)| a == "fix-f2"));
+    }
+
+    /// What the session at work in the bug's space was told.
+    fn to_fix(w: &Fake) -> Vec<String> {
+        w.told.iter().filter(|(a, _)| a == "t90" || a == "fix-f1").map(|(_, t)| t.clone()).collect()
+    }
+
+    fn untold(p: &Path) -> usize {
+        load_from(p).findings.iter().flat_map(|f| &f.later).filter(|l| l.untold).count()
+    }
+
+    /// The daemon was away for a moment: the words were kept, and the same
+    /// command again said that every word stood there and told nobody.
+    #[test]
+    fn a_line_nobody_took_goes_out_with_the_next_one_or_the_same_command() {
+        let (p, mut w) = three_in_line("untold");
+        let space = load_from(&p).findings[0].spun_to.clone();
+        let add = |w: &mut Fake, at: u64, what: &str| add_in(&p, w, "f1", since(at, true, "ops", what, "", ""), false).unwrap();
+        w.deaf = true;
+        let v = add(&mut w, 20_000, "Refunds have it too.");
+        assert_eq!((v["kept"].as_bool(), v["told"].is_null(), untold(&p)), (Some(true), true, 1));
+        assert!(v["next"].as_str().unwrap().contains("It goes out with what is learned next, or when this is run again."), "{v}");
+        // Still away: still to be told.
+        assert_eq!((add(&mut w, 21_000, "Refunds have it too.")["kept"].as_bool(), untold(&p)), (Some(false), 1));
+        // The same command once it is back: told, once.
+        w.deaf = false;
+        let v = add(&mut w, 22_000, "Refunds have it too.");
+        assert_eq!((v["kept"].as_bool(), v["told"].as_str(), untold(&p), load_from(&p).findings[0].later.len()), (Some(false), Some("t90"), 0, 1));
+        assert!(v["next"].as_str().unwrap().contains("nothing was added. t90, which works on it in") && v["next"].as_str().unwrap().contains("is told in one line what was learned before and hadn't reached it."), "{v}");
+        assert!(to_fix(&w).len() == 1 && to_fix(&w)[0].contains("Refunds have it too"), "{:?}", w.told);
+        assert!(!std::fs::read_to_string(&p).unwrap().contains("untold"), "a file with nothing to tell has not a word of it");
+        assert!(add(&mut w, 23_000, "Refunds have it too.")["told"].is_null());
+        assert_eq!(to_fix(&w).len(), 1);
+        // With the next one: both in one line, in order, each once.
+        w.deaf = true;
+        add(&mut w, 24_000, "Credit notes have it too.");
+        w.deaf = false;
+        let v = add(&mut w, 25_000, "Only the total is wrong.");
+        assert!(v["next"].as_str().unwrap().contains("is told in one line, with what was learned before and hadn't reached it."), "{v}");
+        assert_eq!((to_fix(&w).len(), untold(&p)), (2, 0));
+        once_in_order(&to_fix(&w)[1], &["Credit notes have it too", "Only the total is wrong"]);
+        assert!(!to_fix(&w)[1].contains("Refunds"), "{:?}", to_fix(&w));
+        // Its space was ready: told once it is at work again, also when what comes next comes from there.
+        w.ready.insert(space.clone());
+        add(&mut w, 26_000, "Drafts have it too.");
+        assert_eq!((to_fix(&w).len(), untold(&p)), (2, 1));
+        w.ready.clear();
+        let mut own = since(27_000, true, "fix", "The renderer has the currency fixed.", "", "");
+        own.report.space = format!(" {}", space.to_uppercase());
+        let v = add_in(&p, &mut w, "f1", own, false).unwrap();
+        assert_eq!((v["kept"].as_bool(), v["told"].as_str(), untold(&p)), (Some(true), Some("t90"), 0));
+        assert!(v["next"].as_str().unwrap().contains("is told in one line what was learned before and hadn't reached it."), "{v}");
+        assert!(to_fix(&w)[2].contains("Drafts have it too") && !to_fix(&w)[2].contains("The renderer"), "{:?}", to_fix(&w));
+        // The command was ended between keeping the words and telling them.
+        update_at(&p, |b| learn(&mut b.findings[0], since(28_000, true, "ops", "Since the 3rd.", "", "")));
+        add(&mut w, 29_000, "Since the 3rd.");
+        assert!(to_fix(&w).len() == 4 && to_fix(&w)[3].contains("Since the 3rd"), "{:?}", to_fix(&w));
+        // Another command told it between this one's look and its turn: nothing goes out.
+        assert!(tell_space(&p, &mut w, "f1", None).unwrap_err().contains("another command has just told"));
+        assert_eq!(to_fix(&w).len(), 4);
+        // And words are kept whether that has been told by then or not.
+        let mut f = load_from(&p).findings[0].clone();
+        f.later[0].untold = true;
+        assert!(saved(&p, &f).is_ok());
+        f.later[0].report.what += " And more.";
+        assert!(saved(&p, &f).is_err());
+        // What waits in line has nobody to tell: its ticket has it.
+        add_in(&p, &mut w, "f3", since(30_000, true, "ops", "It began with the last release.", "", ""), false).unwrap();
+        assert_eq!(untold(&p), 0);
+    }
+
+    /// A bug reported again while the daemon was away: the command fails
+    /// (its finder isn't told), and run again it tells both.
+    #[test]
+    fn a_report_nobody_was_told_of_is_told_when_it_is_made_again() {
+        let (p, mut w) = three_in_line("untold-report");
+        let mut l = since(20_000, false, "ui", "The currency is read from the server's locale.", "", "");
+        l.report.title = "Invoice PDF renders totals in the wrong currency".into();
+        w.deaf = true;
+        let (Filed::Again(f), kept) = file_in(&p, l.report.clone(), l.at, |_| true, &Apart::default()).unwrap() else { panic!("again") };
+        assert!(again_in(&p, &mut w, &f, &l, &kept, l.at).is_err());
+        w.deaf = false;
+        l.at = 21_000;
+        assert_eq!(report_again(&p, &mut w, &l)["told"], "t90");
+        assert_eq!((to_fix(&w).len(), w.told.iter().filter(|(a, _)| a == "t-ui").count(), untold(&p)), (1, 1, 0));
+    }
+
+    /// What came in while its space opened, and its session didn't take.
+    #[test]
+    fn what_a_new_space_didnt_take_is_told_later() {
+        let p = book_file("untold-opening");
+        four_bugs(&p);
+        let l = since(11_000, true, "ops", "Refunds have it too.", "", "");
+        let mut w = Fake { deaf: true, meanwhile: Some((p.clone(), "f1".into(), l.clone())), ..Default::default() };
+        published_in(&p, &mut w, "f1", &url("f1"), 10_000).unwrap();
+        assert_eq!(untold(&p), 1);
+        w.deaf = false;
+        add_in(&p, &mut w, "f1", l, false).unwrap();
+        assert!(to_fix(&w).len() == 1 && to_fix(&w)[0].contains("Refunds have it too") && untold(&p) == 0, "{:?}", w.told);
+        // Taken: told once, and no more.
+        w.meanwhile = Some((p.clone(), "f2".into(), since(12_000, true, "ops", "Since the 3rd.", "", "")));
+        published_in(&p, &mut w, "f2", &url("f2"), 12_000).unwrap();
+        assert_eq!((w.told.iter().filter(|(a, t)| a == "fix-f2" && t.contains("Since the 3rd")).count(), untold(&p)), (1, 0));
+    }
+
+    #[test]
+    fn several_at_once_are_each_told_once() {
+        let (p, w) = three_in_line("at-once");
+        let told: Vec<String> = std::thread::scope(|s| {
+            let runs: Vec<_> = (0..8)
+                .map(|i| {
+                    let (p, mut w) = (p.clone(), Fake { at_work: w.at_work.clone(), ..Default::default() });
+                    s.spawn(move || {
+                        for n in 0..3 {
+                            let v = add_in(&p, &mut w, "f1", since(20_000 + n, true, "ops", &format!("Seen on host-{i}-{n}-."), "", ""), false).unwrap();
+                            assert_eq!(v["kept"], true, "{v}");
+                        }
+                        to_fix(&w)
+                    })
+                })
+                .collect();
+            runs.into_iter().flat_map(|r| r.join().unwrap()).collect()
+        });
+        for (i, n) in (0..8).flat_map(|i| (0..3).map(move |n| (i, n))) {
+            assert_eq!(told.iter().map(|t| t.matches(&format!("host-{i}-{n}-")).count()).sum::<usize>(), 1, "host-{i}-{n} in {told:?}");
+        }
+        assert_eq!((load_from(&p).findings[0].later.len(), untold(&p)), (24, 0));
+    }
+
+    /// A space's name is free again once the space is gone: what is learned
+    /// of the first finding is nothing for the session of the second one's.
+    #[test]
+    fn a_name_given_again_is_the_last_findings_space() {
+        let (p, mut w) = three_in_line("name-again");
+        let space = load_from(&p).findings[0].spun_to.clone();
+        let spun = |i: usize, name: &str, at: u64| update_at(&p, |b| (b.findings[i].state, b.findings[i].spun_to, b.findings[i].opened_at) = ("spun-out".into(), name.into(), at));
+        let add = |w: &mut Fake, id: &str, at: u64, what: &str| add_in(&p, w, id, since(at, true, "ops", what, "", ""), false).unwrap();
+        spun(1, &format!("{} ", space.to_uppercase()), 30_000);
+        let v = add(&mut w, "f1", 40_000, "Refunds have it too.");
+        assert_eq!((v["kept"].as_bool(), v["told"].is_null(), to_fix(&w).len()), (Some(true), true, 0));
+        let says = format!("No session is told: its space \"{space}\" has closed, and the space of that name works on f2 now. If the bug is still there, report it with --not-same f1");
+        assert!(v["next"].as_str().unwrap().contains(&says), "{v}");
+        // Also not when the second one's session says it: it doesn't work on the first.
+        let mut own = since(41_000, true, "fix", "Seen while I looked at the index.", "", "");
+        own.report.space = space.clone();
+        assert!(add_in(&p, &mut w, "f1", own, false).unwrap()["next"].as_str().unwrap().contains(&says));
+        // The second one's is told, of its own.
+        w.at_work.insert(load_from(&p).findings[1].spun_to.clone());
+        assert_eq!(add(&mut w, "f2", 42_000, "Umlauts are dropped too.")["told"], "t90");
+        assert!(to_fix(&w).len() == 1 && to_fix(&w)[0].contains("Umlauts") && !to_fix(&w)[0].contains("Refunds"), "{:?}", to_fix(&w));
+        // The last is the one that opened last, not the one filed last; of two that don't say when, the one filed last.
+        spun(0, &space, 50_000);
+        assert_eq!(add(&mut w, "f1", 60_000, "Credit notes have it too.")["told"], "t90");
+        spun(0, &space, 0);
+        spun(1, &space, 0);
+        assert!(add(&mut w, "f1", 61_000, "Drafts have it too.")["told"].is_null());
+        assert_eq!(add(&mut w, "f2", 62_000, "Ligatures too.")["told"], "t90");
+        // One that waits in line has no space, whatever its field says.
+        update_at(&p, |b| (b.findings[2].spun_to, b.findings[2].opened_at) = (space.clone(), 90_000));
+        assert_eq!(add(&mut w, "f2", 63_000, "Digits too.")["told"], "t90");
+    }
+
+    #[test]
+    fn what_a_space_is_told_is_one_line_whatever_its_parts_have() {
+        for br in ["\n", "\r", "\r\n", "\u{2028}", "\u{85}", "\u{b}"] {
+            let p = book_file("one-line");
+            four_bugs(&p);
+            update_at(&p, |b| b.findings[0].report.title = format!("Invoice PDF{br}renders totals"));
+            let part = |name: &str| format!("{name}-a{br}{name}-b");
+            let l = |at: u64| {
+                let report = Report {
+                    title: part("title"),
+                    what: part(&format!("what{at}")),
+                    repo: part("repo"),
+                    places: vec![part("place")],
+                    repro: part("repro"),
+                    evidence: part("evidence"),
+                    space: part("space"),
+                    session: part("address"),
+                    session_name: part("name"),
+                };
+                Later { at, added: true, report, ..Default::default() }
+            };
+            // To a space that has just opened, and to one at work.
+            let mut w = Fake { meanwhile: Some((p.clone(), "f1".into(), l(11_000))), ..Default::default() };
+            published_in(&p, &mut w, "f1", &url("f1"), 10_000).unwrap();
+            add_in(&p, &mut w, "f1", l(20_000), false).unwrap();
+            let lines = to_fix(&w);
+            let more: Vec<&String> = lines.iter().filter(|t| t.starts_with("More about")).collect();
+            assert_eq!(more.len(), 2, "{lines:?}");
+            for t in &more {
+                assert!(!t.contains(|c: char| c.is_control() || c == '\u{2028}'), "{t:?}");
+                for name in ["address", "name", "space"] {
+                    assert!(t.contains(&format!("{name}-a {name}-b")), "{name} in {t:?}");
+                }
+                assert!(t.contains("Invoice PDF renders totals"), "{t:?}");
+            }
+            for name in ["title", "what11000", "place", "repro", "evidence"] {
+                assert!(more[0].contains(&format!("{name}-a {name}-b")), "{name} in {:?}", more[0]);
+            }
+            // And who said it is one line in the write-up.
+            assert_eq!(md(&p, "f1").lines().filter(|t| t.starts_with("### Learned") && t.ends_with("in the space \"space-a space-b\"")).count(), 2);
+        }
+    }
+
+    /// A ready space can have much to be told once it is at work again.
+    #[test]
+    fn the_more_there_is_to_tell_the_less_of_each() {
+        let (p, mut w) = three_in_line("much");
+        let space = load_from(&p).findings[0].spun_to.clone();
+        let long = |i: u64| since(20_000 + i, true, "ops", &format!("Case-{i}- {}", "and so on ".repeat(100)), "", "");
+        add_in(&p, &mut w, "f1", long(0), false).unwrap();
+        w.ready.insert(space);
+        for i in 1..=30 {
+            add_in(&p, &mut w, "f1", long(i), false).unwrap();
+        }
+        w.ready.clear();
+        add_in(&p, &mut w, "f1", long(30), false).unwrap();
+        let lines = to_fix(&w);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].chars().count() > 700 && lines[1].chars().count() < 7_000, "{} {}", lines[0].chars().count(), lines[1].chars().count());
+        for i in 1..=30 {
+            assert_eq!(lines[1].matches(&format!("Case-{i}-")).count(), 1, "{i} in {}", lines[1]);
+        }
     }
 
     #[test]

@@ -873,7 +873,11 @@ under "Learned since", in the order they were seen ("Seen again …", "Learned
 asked first. A bug space at work on it already gets one line in its session's
 queue, with the words and the file that has all of them; a ready, quiet or
 closed one gets none (a turn there is bug work again), and the answer says who
-was told, or why nobody was. In `findings.json` they are the finding's `later`.
+was told, or why nobody was. What didn't reach that session (the daemon was
+away, the space was ready) stays to be told (`untold`), and goes out once, with
+what is learned next or when the same command is run again. A space's name can
+be given again once the space is gone: then only the last finding of that name
+has it. In `findings.json` they are the finding's `later`.
 
 An artifact can be changed only from the account that published it, and
 nothing publishes one by itself. So a finding remembers that its artifact may
