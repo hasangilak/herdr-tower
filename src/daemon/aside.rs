@@ -647,9 +647,10 @@ fn adopt(address: &str) {
 /// Why nothing is asked while an earlier question of the tower's isn't over.
 const NOT_ANSWERED: &str = "the side question before this one isn't answered yet";
 
-/// A question as it is typed: on one line, and as `hc::clean` has it.
+/// A question as it is typed: on one line, each word as `hc::clean` has it, with one space between two. (The panel shows
+/// it that way, and it is known by that.)
 fn as_typed(question: &str) -> String {
-    hc::clean(&question.split_whitespace().collect::<Vec<_>>().join(" "))
+    question.split_whitespace().map(hc::clean).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
 /// Asks a working Claude Code session `question` with `/btw`, and closes its
@@ -1090,6 +1091,8 @@ pub mod tests {
     #[test]
     fn a_question_is_typed_on_one_line_without_keys() {
         assert_eq!(as_typed(" is the \u{202a}12 34 56\u{202c}\r\n  on the\tdoor\u{1b}[A? "), "is the 12 34 56 on the door[A?");
+        // A sign that stands alone leaves nothing behind, no second space either.
+        assert_eq!(as_typed("is it \u{200e} on the \u{2066}\u{2069} door? \u{1b} \u{200f}"), "is it on the door?");
     }
 
     #[test]
