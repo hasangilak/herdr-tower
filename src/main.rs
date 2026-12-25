@@ -549,14 +549,18 @@ enum Cmd {
     /// `tower pr track <pr> [--session <address>] [--space <space>]`: a PR the tower didn't see
     /// opened (opened through GitHub's API or a web page) becomes that session's (yours when
     /// none is given), in its space: its chip, its review, its release line, and once reviewed
-    /// its merge card (one merged already: its release line only). A PR is its key
-    /// (owner/repo#12), its link, or #12 (in the session's repo).
+    /// its merge card (one merged already: its release line only).
+    /// `tower pr hold <pr> [<pr> …] --reason "<the user's words>"`: they said not to merge it yet.
+    /// It is on hold with those words, card or no card, and nothing but their press merges it,
+    /// until `tower pr unhold <pr>`: they said it may go in after all. One the tower doesn't know
+    /// yet is on hold as soon as it does. A PR is its key (owner/repo#12), its link, or #12 (in
+    /// the session's repo).
     Pr {
-        /// cant-fix, resolve or track.
+        /// cant-fix, resolve, track, hold or unhold.
         action: String,
         /// The PR: owner/repo#12, its link, or #12.
         pr: String,
-        /// Why it can't be resolved.
+        /// Why it can't be resolved. hold, unhold: more PRs.
         why: Vec<String>,
         /// track: the session that opened it (its address, as `t12`); you when not given.
         #[arg(long)]
@@ -564,6 +568,9 @@ enum Cmd {
         /// track: the space it is in; the session's own when not given.
         #[arg(long)]
         space: Option<String>,
+        /// hold, unhold: what the user said, in their words.
+        #[arg(long, default_value = "")]
+        reason: String,
         #[arg(long)]
         json: bool,
     },
@@ -1402,7 +1409,10 @@ fn run(cli: Cli) -> Result<()> {
             findings::cmd(findings::Args { action, id, from, title, what, repo, places, repro, evidence, url, off_goal, not_same, new, dry_run, bug_sessions, sessions, memory, free_percent, swap_gb, json })
         }
         Cmd::Impact { pr, verdict, text, json } => impact_cmd(&pr, verdict.as_deref(), &text.join(" "), json),
-        Cmd::Pr { action, pr, why, session, space, json } if action == "track" => track_cmd(&pr, session.as_deref(), space.as_deref(), json && why.is_empty()),
+        Cmd::Pr { action, pr, why, session, space, json, .. } if action == "track" => track_cmd(&pr, session.as_deref(), space.as_deref(), json && why.is_empty()),
+        Cmd::Pr { action, pr, why, reason, .. } if action == "hold" || action == "unhold" => {
+            hold_prs_cmd(&std::iter::once(pr).chain(why).collect::<Vec<_>>(), &reason, action == "unhold")
+        }
         Cmd::Pr { action, pr, why, .. } => pr_cmd(&action, &pr, &why.join(" ")),
         Cmd::Validate { pr, check, status, evidence, predicted: Some(predicted), json } if check.is_none() && status.is_none() && evidence.is_none() => predicted_cmd(&pr, &predicted, json),
         Cmd::Validate { predicted: Some(_), .. } => bail!("tower validate <pr> --predicted <plan>:<n> takes no check: re-link it first, then report"),
@@ -1650,8 +1660,8 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Dismiss { id, user_said } => {
-            answers::dismiss_as(&id, peers::caller(), &user_said)?;
-            println!("Dismissed {id}.");
+            let says = answers::dismiss_as(&id, peers::caller(), &user_said)?;
+            println!("Dismissed {id}.{}{says}", if says.is_empty() { "" } else { " " });
             Ok(())
         }
         Cmd::Hold { id, reason } => hold_cmd(&id, &reason, false),
@@ -2006,7 +2016,7 @@ fn pr_cmd(action: &str, pr: &str, why: &str) -> Result<()> {
         return Ok(());
     }
     if action != "cant-fix" {
-        bail!("tower pr cant-fix <pr> \"<why you can't resolve its conflicts or repair its checks>\", tower pr resolve <pr>, or tower pr track <pr> --session <address>");
+        bail!("tower pr cant-fix <pr> \"<why you can't resolve its conflicts or repair its checks>\", tower pr resolve <pr>, tower pr track <pr> --session <address>, or tower pr hold <pr> --reason \"<the user's words>\"");
     }
     if why.trim().is_empty() {
         bail!("say why: tower pr cant-fix {pr} \"<why you can't resolve its conflicts or repair its checks>\"");
@@ -2793,6 +2803,73 @@ fn hold_cmd(id: &str, words: &str, unhold: bool) -> Result<()> {
     Ok(())
 }
 
+/// `tower pr hold` and `tower pr unhold`.
+fn hold_prs_cmd(args: &[String], reason: &str, unhold: bool) -> Result<()> {
+    let (lines, refused) = hold_prs(args, reason, unhold, &|req| protocol::send(req))?;
+    lines.iter().for_each(|l| println!("{l}"));
+    if !refused.is_empty() {
+        bail!("{}", refused.join("\n"));
+    }
+    Ok(())
+}
+
+/// Each PR named is one of its own: what became of each, as lines, and those it wasn't done to, and why. One that
+/// couldn't be held keeps no other from it. Err: nothing was done at all.
+fn hold_prs(args: &[String], reason: &str, unhold: bool, send: &dyn Fn(&Request) -> Result<protocol::Response>) -> Result<(Vec<String>, Vec<String>)> {
+    let said = daemon::named::typed(args);
+    let words = std::iter::once(reason.trim()).chain(said.words.iter().map(String::as_str)).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    let (command, all) = (if unhold { "unhold" } else { "hold" }, said.prs.join(" "));
+    if !unhold && words.is_empty() {
+        bail!("say what they said: tower pr hold {all} --reason \"<the user's words>\"");
+    }
+    let stray: Vec<String> = said.stray.iter().map(|s| format!("{s} stands among their words: tower pr {command} {all} {s} if it is meant as well, or all of what they said in --reason \"…\"")).collect();
+    // (What isn't meant for sure is never let go.)
+    if unhold && !stray.is_empty() {
+        bail!("Nothing was let go: {}.", stray.join("; "));
+    }
+    let (mut lines, mut refused, mut notes) = (vec![], vec![], vec![]);
+    let mut note = |n: &str| if !n.is_empty() && !notes.iter().any(|x| x == n) { notes.push(n.to_string()) };
+    for pr in &said.prs {
+        let of = |e: String| if said.prs.len() > 1 { e.lines().map(|l| format!("{pr}: {l}")).collect::<Vec<_>>().join("\n") } else { e };
+        let r = match send(&Request::Hold { id: pr.clone(), reason: words.clone(), unhold, by: String::new(), from: peers::caller() }) {
+            Ok(r) => r,
+            Err(e) => {
+                refused.push(of(format!("{e:#}")));
+                continue;
+            }
+        };
+        let v = r.state.unwrap_or_default();
+        for p in v["prs"].as_array().into_iter().flatten() {
+            lines.push(held_line(p, unhold));
+            note(p["says"].as_str().unwrap_or(""));
+        }
+        note(v["several"].as_str().unwrap_or(""));
+        refused.extend(r.error.map(of).or_else(|| (!r.ok).then(|| of("the tower said no".into()))));
+    }
+    refused.extend(stray.iter().map(|s| format!("Not put on hold: {s}.")));
+    Ok((lines.into_iter().chain(notes).collect(), refused))
+}
+
+/// What became of one PR (`daemon::hold_named`), as its line.
+fn held_line(p: &serde_json::Value, unhold: bool) -> String {
+    let s = |k: &str| p[k].as_str().unwrap_or("");
+    let k = s("pr");
+    if unhold {
+        return format!("{k} is on hold no longer. {}", s("line"));
+    }
+    if p["ahead"] == true {
+        return format!(
+            "{k}: the tower doesn't know this PR yet. What they said is kept (\"{}\"): it is on hold from the moment the tower knows it, and then only the user's press merges it. Until then it is listed in tower decisions. Once they say it may go in: tower pr unhold {k}",
+            s("reason")
+        );
+    }
+    format!(
+        "{k} is on hold (\"{}\"): only the user's press merges it. It is listed under On hold ({}), and comes back to them when it is updated. Once they say it may go in: tower pr unhold {k}",
+        p["hold"]["reason"].as_str().unwrap_or(""),
+        s("id")
+    )
+}
+
 fn decisions_cmd(space: Option<String>, as_json: bool, all: bool) -> Result<()> {
     let r = protocol::send(&Request::Decisions { space, all })?;
     if !r.ok {
@@ -2828,6 +2905,16 @@ fn decisions_cmd(space: Option<String>, as_json: bool, all: bool) -> Result<()> 
             println!("{}  {:<10} {}  {}  [{reason}]", d.id, d.kind.word(), phone::ago(d.hold.as_ref().map(|h| h.since_ms).unwrap_or(d.last_ms)), d.title);
         }
         println!("(tower unhold <id>: it waits for you again)");
+    }
+    let ahead = v["holds_ahead"].as_array().cloned().unwrap_or_default();
+    if !ahead.is_empty() {
+        println!("On hold as soon as the tower knows them:");
+        for a in &ahead {
+            println!("{}  {}  [\"{}\"]", a["pr"].as_str().unwrap_or(""), phone::ago(a["since_ms"].as_u64().unwrap_or(0)), a["reason"].as_str().unwrap_or(""));
+        }
+    }
+    if let Some(unkept) = v["unkept"].as_str() {
+        println!("What is on hold: {unkept}");
     }
     let closed = rows("closed");
     if !closed.is_empty() {

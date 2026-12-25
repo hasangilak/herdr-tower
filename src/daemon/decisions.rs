@@ -64,6 +64,8 @@ pub struct Decisions {
     book: Arc<Mutex<Book>>,
     /// `decisions.json`, when they are kept (the daemon's; tests keep none unless they say where).
     path: Option<Arc<PathBuf>>,
+    /// That file couldn't be written the last time.
+    unkept: Arc<std::sync::atomic::AtomicBool>,
     shared: Shared,
     /// The muted spaces now (`spaces.json`).
     muted: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
@@ -109,6 +111,7 @@ impl Decisions {
         Decisions {
             book: Arc::default(),
             path: None,
+            unkept: Arc::default(),
             shared,
             muted: Arc::new(Vec::new),
             level: crate::tell::level,
@@ -126,10 +129,20 @@ impl Decisions {
 
     /// The daemon's: `decisions.json` in the state folder, as the last run left it.
     pub fn open(shared: Shared) -> Decisions {
-        let mut d = Decisions::at(shared, Self::path());
+        let mut d = Decisions::or_aside(shared, Self::path());
         d.muted = Arc::new(|| crate::spaces::load().mute.into_iter().collect());
         d.judge = Some(judge_merged);
         d.refresh();
+        d
+    }
+
+    /// `at`, with a file that can't be read put aside whole. The new one says so at once: what was on hold isn't known.
+    fn or_aside(shared: Shared, path: PathBuf) -> Decisions {
+        let lost = crate::kept::or_aside::<Book>(&path, "the cards that were open");
+        let d = Decisions::at(shared, path);
+        if lost {
+            d.change(|b, _| b.holds_lost = true);
+        }
         d
     }
 
@@ -174,11 +187,33 @@ impl Decisions {
     }
 
     fn save(&self, book: &Book) {
-        if let Some(path) = &self.path
-            && let Err(e) = book.save(path)
-        {
-            eprintln!("[decisions] can't keep them in {}: {e:#}", path.display());
+        if let Some(path) = &self.path {
+            let kept = book.save(path);
+            let failed_before = self.unkept.swap(kept.is_err(), std::sync::atomic::Ordering::SeqCst);
+            // (Said once a stretch: it is tried every few seconds.)
+            if let Err(e) = kept
+                && !failed_before
+            {
+                eprintln!("[decisions] can't keep them in {} ({e:#}): tried again", path.display());
+            }
         }
+    }
+
+    /// Written again, when the last write failed (a full disk, say): what is on hold would be lost at the next start.
+    pub fn save_again(&self) {
+        if self.unkept.load(std::sync::atomic::Ordering::SeqCst) {
+            self.save(&lock(&self.book));
+        }
+    }
+
+    /// `says`, the answer to a hold or a dismissal of a merge; and that no file has that yet, where this one couldn't be
+    /// written nor the PRs' (`owe_marks`): a tower that stops before it can be wouldn't know it at its next start.
+    fn and_kept(&self, says: String) -> String {
+        let nowhere = self.unkept.load(std::sync::atomic::Ordering::SeqCst) && {
+            let b = lock(&self.book);
+            !b.marks_owed.is_empty() || !b.holds_ahead.is_empty()
+        };
+        [says.as_str(), if nowhere { NOWHERE } else { "" }].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
     }
 
     /// The open decisions in queue order as the state carries them (each
@@ -413,7 +448,39 @@ impl Decisions {
     /// The merge of `pr` is on hold, on its card or on what a session asks. (Asked right before a merge
     /// goes out: it is here a moment before it is on the PR itself.)
     pub fn holds_merge(&self, pr: &Pr) -> bool {
-        lock(&self.book).open.iter().any(|d| d.holds(pr))
+        let b = lock(&self.book);
+        b.open.iter().any(|d| d.holds(pr)) || b.ahead(&pr.key()).is_some()
+    }
+
+    /// The hold on `k` from before the tower knew that PR (`Book::holds_ahead`).
+    pub fn ahead(&self, k: &str) -> Option<decisions::Ahead> {
+        lock(&self.book).ahead(k).cloned()
+    }
+
+    /// `tower pr hold` of a PR that the tower doesn't know yet: their `words` are kept, and count from the moment it is
+    /// there, for whoever is about to merge it (`holds_merge`), before a card has them (`turned_up`).
+    pub fn hold_ahead(&self, k: &str, words: &str, by: &str) -> Value {
+        let reason = words.split_whitespace().collect::<Vec<_>>().join(" ");
+        self.change(|b, now| b.holds_ahead.insert(k.to_lowercase(), decisions::Ahead { pr: k.into(), reason: reason.clone(), by: by.into(), since_ms: now }));
+        eprintln!("[decisions] {k} is on hold as soon as it is known ({by}): \"{reason}\"");
+        json!({ "pr": k, "ahead": true, "reason": reason, "says": self.and_kept(String::new()) })
+    }
+
+    /// Those of `prs` that they held before the tower knew them are on hold on a card from now on, as if said now. One
+    /// that is over by then needs none.
+    pub(super) fn turned_up(&self, prs: &[Pr]) {
+        if lock(&self.book).holds_ahead.is_empty() {
+            return;
+        }
+        for pr in prs {
+            let Some(a) = self.ahead(&pr.key()) else { continue };
+            if !pr.open() {
+                eprintln!("[decisions] {} is {} already: nothing is left of it to hold", pr.key(), pr.state);
+                self.change(|b, _| b.holds_ahead.remove(&pr.key().to_lowercase()));
+            } else if let Err(e) = self.hold_pr(pr, &a.reason, &a.by) {
+                eprintln!("[decisions] {} is held by what they said before it was known, and has no card yet: {e}", pr.key());
+            }
+        }
     }
 
     /// `held_merges`, with what is asked there looked up among `prs` first.
@@ -449,10 +516,35 @@ impl Decisions {
         }
     }
 
+    /// The holds that the PRs' own file may not have yet (`Book::marks_owed`).
+    pub fn marks_owed(&self) -> std::collections::BTreeMap<String, crate::decisions::Mark> {
+        lock(&self.book).marks_owed.clone()
+    }
+
+    /// The merges of `keys` are on hold since `since_ms`, or their card was dismissed then (`wiped`), and the PRs' file
+    /// couldn't be written with it: kept here meanwhile.
+    pub fn owe_marks(&self, keys: &[String], since_ms: u64, wiped: bool) {
+        let new = |b: &crate::decisions::Book| keys.iter().filter(|k| b.marks_owed.get(*k).is_none_or(|m| m.since_ms < since_ms)).cloned().collect::<Vec<_>>();
+        if !new(&lock(&self.book)).is_empty() {
+            self.change(|b, _| {
+                for k in new(b) {
+                    b.marks_owed.insert(k, crate::decisions::Mark { since_ms, wiped });
+                }
+            });
+        }
+    }
+
+    /// The PRs' file has these by now.
+    pub fn marks_kept(&self, kept: &std::collections::BTreeMap<String, crate::decisions::Mark>) {
+        if !kept.is_empty() {
+            self.change(|b, _| b.marks_owed.retain(|k, m| kept.get(k) != Some(m)));
+        }
+    }
+
     /// The user pressed at `at_ms` to merge these PRs: their card is on hold no longer.
     pub(super) fn pressed(&self, keys: &[String], at_ms: u64) {
-        let any = lock(&self.book).open.iter().any(Decision::held);
-        if any {
+        let any = |b: &crate::decisions::Book| !b.marks_owed.is_empty() || b.open.iter().any(Decision::held);
+        if any(&lock(&self.book)) {
             for d in self.change(|b, _| b.pressed(keys, at_ms)) {
                 eprintln!("[decisions] {} is on hold no longer: they pressed to merge it: {}", d.id, d.title);
                 record_hold(&d, "you pressed to merge it");
@@ -503,17 +595,35 @@ impl Decisions {
             r => (r, None),
         };
         match r {
-            Ok(d) => {
-                let mut v = d.view(in_muted(&d, &(self.muted)()));
-                if let Some(says) = says.filter(|s| !s.is_empty()) {
-                    v["says"] = says.into();
-                }
-                Ok(v)
-            }
+            Ok(d) => Ok(self.with_says(&d, says)),
             Err(e) => Err(match self.get(id) {
                 Some(d) if d.closed_ms.is_some() => Refused::Closed { id: id.to_string(), state: d.state },
                 _ => Refused::Bad(format!("{e:#}")),
             }),
+        }
+    }
+
+    fn with_says(&self, d: &Decision, says: Option<String>) -> Value {
+        let mut v = d.view(in_muted(d, &(self.muted)()));
+        if let Some(says) = says.map(|s| self.and_kept(s)).filter(|s| !s.is_empty()) {
+            v["says"] = says.into();
+        }
+        v
+    }
+
+    /// `tower pr hold`: `pr`, open, is on hold on a card of its own (`Book::hold_pr`), with `words`, the user's. As `hold_with`.
+    pub fn hold_pr(&self, pr: &Pr, words: &str, by: &str) -> Result<Value, Refused> {
+        let card = Decision { kind: decisions::Kind::Merge, prs: vec![decisions::PrRef::of(pr)], ..Default::default() };
+        let stand = || self.stand(&card).and_then(Result::ok).unwrap_or_default();
+        let d = self.held_by(&stand(), by, |b, now| b.hold_pr(pr, words, by, now)).map_err(|e| Refused::Failed(format!("{e:#}")))?;
+        Ok(self.with_says(&d, Some(says_of_hold(&stand(), false))))
+    }
+
+    /// `tower pr unhold`: no card holds the merge of `k` any more. (The mark on the PR itself goes after this: `Prs::let_go`.)
+    pub fn unhold_pr(&self, k: &str) {
+        for d in self.change(|b, now| b.unhold_pr(k, now)) {
+            eprintln!("[decisions] {} is on hold no longer: they said it may go in: {}", d.id, d.title);
+            record_hold(&d, "you said it may go in");
         }
     }
 
@@ -1146,6 +1256,14 @@ impl Decisions {
         // Answers that wait for their session's turn to end: each can be taken back.
         let waiting: Vec<Value> = self.shared.with(|s| s.answers_waiting.clone()).into_iter().filter(|v| space.is_none() || v["space"].as_str().is_some_and(|s| space.as_deref().is_some_and(|w| w.eq_ignore_ascii_case(s)))).collect();
         let mut v = json!({ "space": space, "count": list.len(), "decisions": list, "on_hold": held, "answers_waiting": waiting });
+        // (Of no space yet, so listed in each.)
+        if !b.holds_ahead.is_empty() {
+            v["holds_ahead"] = json!(b.holds_ahead.values().collect::<Vec<_>>());
+        }
+        let unkept = self.unkept.load(std::sync::atomic::Ordering::SeqCst);
+        if unkept && !(b.marks_owed.is_empty() && b.holds_ahead.is_empty()) {
+            v["unkept"] = NOWHERE.into();
+        }
         if all {
             // Those that are over go without all there was to read (each may be pages long): one of them by its id has it.
             let over = |d: &Decision| {
@@ -1764,7 +1882,16 @@ impl Decisions {
     pub fn stopped(&self, set: &str, who: &str, why: &str) {
         self.change(|b, now| {
             if let Some(id) = b.of_question(set).map(|d| d.id.clone()) {
-                b.say_on(&id, &format!("Your answer to {who} didn't go in ({})", why.trim().trim_end_matches('.')), now);
+                b.answer_stopped(&id, who, why, now);
+            }
+        });
+    }
+
+    /// The next one went in (filled in, or sent): its card no longer says that one didn't.
+    pub fn went_in(&self, set: &str) {
+        self.change(|b, _| {
+            if let Some(id) = b.of_question(set).map(|d| d.id.clone()) {
+                b.answer_went_in(&id);
             }
         });
     }
@@ -1883,8 +2010,11 @@ impl Decisions {
     /// dialog changes under it: one the user hasn't seen stays open.
     pub fn dismiss_shown(&self, id: &str, shown: &[String], asks: &Asks) -> Result<Value, Refused> {
         let Some(d) = self.get(id) else { return Err(Refused::Unknown(id.to_string())) };
+        let merges = d.kind == decisions::Kind::Merge;
         if d.closed_ms.is_some() {
-            return Ok(json!({ "id": id, "state": d.state.word() }));
+            // (A merge card that went by itself just before: the tower takes its PR over, say. Their word counts all the same.)
+            let says = if merges && d.state == State::Stopped { self.not_behind_their_back(&d) } else { String::new() };
+            return Ok(dismissed(id, d.state, &if merges { self.and_kept(says) } else { says }));
         }
         if d.kind.asks() {
             let unseen = d.sessions.iter().filter_map(|w| w.question_id.as_deref()).any(|q| asks.another_than(shown, q));
@@ -1908,11 +2038,37 @@ impl Decisions {
                 Some(_) => Err(Refused::Failed(errors.join("; "))),
             };
         }
+        let says = if merges { self.not_behind_their_back(&d) } else { String::new() };
         match self.dismiss(id) {
-            Ok(d) => Ok(json!({ "id": id, "state": d.state.word() })),
+            Ok(d) => Ok(dismissed(id, d.state, &if merges { self.and_kept(says) } else { says })),
             Err(e) => Err(Refused::Failed(format!("{e:#}"))),
         }
     }
+
+    /// The user dismisses the merge card `d`: nothing of it is merged until they press for it, by the tower itself or
+    /// by a "Merge all" under way. (Before the card goes: in between the tower could take a PR of it over.) What is to
+    /// be said of it: what GitHub was merging already.
+    fn not_behind_their_back(&self, d: &Decision) -> String {
+        let hold = decisions::Hold { since_ms: crate::history::now_ms(), wiped: true, ..Default::default() };
+        let theirs = Decision { hold: Some(hold), ..d.clone() };
+        if let Some((hears, _)) = self.on_hold.get() {
+            hears(&theirs);
+        }
+        let out: Vec<String> = self.stand(&theirs).and_then(Result::ok).unwrap_or_default().iter().filter(|(out, p)| *out && p.open()).map(|(_, p)| p.key()).collect();
+        if out.is_empty() { String::new() } else { format!("GitHub is merging {} at this moment: that came too late for it.", decisions::in_numbers(&out)) }
+    }
+}
+
+/// What the user hears of a hold or a dismissal that no file could take yet.
+pub(super) const NOWHERE: &str = "It couldn't be written down yet (is the disk full?): it counts while this tower runs, and is written once there is room. If the tower stops before that, it is lost: say it again then.";
+
+/// What dismissing the decision `id` answers.
+fn dismissed(id: &str, state: State, says: &str) -> Value {
+    let mut v = json!({ "id": id, "state": state.word() });
+    if !says.is_empty() {
+        v["says"] = says.into();
+    }
+    v
 }
 
 /// A decision that is over, written down (kind `decision`, for the record).
@@ -2688,6 +2844,15 @@ pub(super) mod tests {
         }
     }
 
+    #[test]
+    fn a_book_that_cant_be_read_is_never_written_over() {
+        let dir = std::env::temp_dir().join(format!("tower-book-stays-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::kept::tests::stays_until_put_aside::<Book>(&dir.join("decisions.json"), |p| Book::default().save(p));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A book that can't be read says nothing of what is on hold: not known, until the PRs say so, over a restart as
     /// well. None at all is none on hold.
     #[test]
@@ -2704,6 +2869,30 @@ pub(super) mod tests {
             }
             let d = Decisions::at(shared(), path.clone());
             assert_eq!(d.holds_lost(), text.is_some(), "{what}");
+            // As the daemon opens it: put aside, and the one after it knows as well.
+            let other = dir.join(format!("{what}, aside.json"));
+            match text {
+                Some("") => std::fs::create_dir(&other).unwrap(),
+                Some(t) => std::fs::write(&other, t).unwrap(),
+                None => {}
+            }
+            // (With no room to write another in its place, too.)
+            let beside = other.with_extension(format!("json.{}.tmp", std::process::id()));
+            for full in [true, true, false, false] {
+                if full {
+                    std::fs::create_dir(&beside).unwrap();
+                }
+                assert_eq!(Decisions::or_aside(shared(), other.clone()).holds_lost(), text.is_some(), "{what}, full {full}");
+                // What was in it is whole, in one file beside it.
+                let kept: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|f| f.path()).filter(|f| f.to_string_lossy().contains(&format!("{what}, aside.bad-"))).collect();
+                assert_eq!(kept.len(), usize::from(text.is_some()), "{what}, full {full}");
+                if let (Some(at), Some(t)) = (kept.first(), text.filter(|t| !t.is_empty())) {
+                    assert_eq!(std::fs::read_to_string(at).unwrap(), t, "{what}, full {full}");
+                }
+                if full {
+                    std::fs::remove_dir(&beside).unwrap();
+                }
+            }
             if what == "cut off" {
                 // Something else is written before the PRs are marked, and it stops there.
                 d.raise(raise("Shop", "t1", "Ship the release?"));

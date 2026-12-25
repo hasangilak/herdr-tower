@@ -390,8 +390,14 @@ fn a_double_press_on_merge_all_doesnt_stop_it_as_before(cx: &mut TestAppContext)
             press(&mut w);
             assert_eq!(stops(), 0, "{what}: the second press stopped it");
             wait(READ);
+            // (What the tower says to it is on the card.)
+            crate::protocol::WITH.set(Some(json!({ "says": "It couldn't be written down yet." })));
             press(&mut w);
             assert_eq!(stops(), 1, "{what}: \"Stop merging\" is dead");
+            w.cx.run_until_parked();
+            let noted = w.panel.read_with(w.cx, |p, cx| p.tower.read(cx).deck.receipts(crate::history::now_ms()).iter().map(|r| (r.id.clone(), r.text.clone())).collect::<Vec<_>>());
+            assert_eq!(noted, [("m1".to_string(), "It couldn't be written down yet.".to_string())], "{what}");
+            crate::protocol::WITH.set(None);
             crate::protocol::SENT.set(None);
         }
     }

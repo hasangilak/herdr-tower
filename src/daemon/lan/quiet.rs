@@ -451,7 +451,13 @@ pub(super) fn too_soon(soon: &crate::pressed::Soon) -> Response {
 fn dismiss_decision(t: &dyn Tower, id: &str) -> Answered {
     decision(t, id)?;
     match t.dismiss(id) {
-        Ok(v) => Ok(Response::json(200, &json!({ "dismissed": id, "state": v["state"] }))),
+        Ok(v) => {
+            let mut said = json!({ "dismissed": id, "state": v["state"] });
+            if !v["says"].is_null() {
+                said["says"] = v["says"].clone();
+            }
+            Ok(Response::json(200, &said))
+        }
         Err(Refused::Unknown(_)) => Err(Response::error(404, "no_decision", "no decision with that id")),
         Err(e) => Err(Response::error(409, "cannot_dismiss", &e.to_string())),
     }
@@ -1262,6 +1268,36 @@ mod tests {
         r.tower.decisions.sync_prs(&[crate::prs::Pr { state: "merged".into(), ..pr.clone() }]);
         let (st, v) = hold(true);
         assert_eq!((st, code(&v), v["error"]["message"].as_str()), (409, Some("closed"), Some("Not put on hold: the tower merged PR #7 already.")), "{v}");
+    }
+
+    /// A merge card dismissed on the phone: its PR is said to wait before the card goes, also when it went by itself just
+    /// before; once more, or for a card that ended otherwise, nothing is. What GitHub was merging already is said.
+    #[test]
+    fn a_merge_card_is_dismissed_from_the_phone() {
+        let r = rig("wipe-merge");
+        let pr = crate::prs::Pr { repo: "acme/shop".into(), number: 7, base: "dev".into(), state: "open".into(), waiting: true, space: Some("Shop".into()), ..Default::default() };
+        let (heard, out): (Arc<Mutex<Vec<(bool, bool)>>>, Arc<Mutex<bool>>) = Default::default();
+        let (hears, is_out, stand, d) = (heard.clone(), out.clone(), pr.clone(), r.tower.decisions.clone());
+        r.tower.decisions.on_hold(
+            move |w| hears.lock().unwrap().push((w.hold.as_ref().unwrap().wiped, d.get(&w.id).unwrap().closed_ms.is_none())),
+            move |_| Ok(vec![(*is_out.lock().unwrap(), stand.clone())]),
+        );
+        let card = |changed: &str| {
+            r.tower.decisions.sync_prs(&[crate::prs::Pr { head_sha: changed.into(), ..pr.clone() }]);
+            r.tower.decisions.merge_card()
+        };
+        let id = card("s1");
+        for _ in 0..2 {
+            assert_eq!(r.delete(&format!("/v1/decisions/{id}")), (200, json!({ "dismissed": id, "state": "dismissed" })));
+            assert_eq!(*heard.lock().unwrap(), [(true, true)]);
+        }
+        let id = card("s2");
+        r.tower.decisions.sync_prs(&[]);
+        assert_eq!(r.delete(&format!("/v1/decisions/{id}")), (200, json!({ "dismissed": id, "state": "stopped" })));
+        assert_eq!(*heard.lock().unwrap(), [(true, true), (true, false)]);
+        let id = card("s3");
+        *out.lock().unwrap() = true;
+        assert_eq!(r.delete(&format!("/v1/decisions/{id}")).1["says"], "GitHub is merging #7 at this moment: that came too late for it.");
     }
 
     /// The phone's Undo while an answer still waits: `take-back`, by the

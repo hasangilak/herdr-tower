@@ -46,6 +46,7 @@ pub mod tts;
 pub mod typed;
 pub mod unread;
 pub mod watch;
+pub mod named;
 mod word;
 pub mod youtrack;
 
@@ -112,7 +113,7 @@ pub fn run() -> Result<()> {
     let hub = std::sync::Arc::new(lan::hub::Hub::default());
     // What only the user can decide, one decision each, as the last run left them.
     let decisions = decisions::Decisions::open(shared.clone());
-    let asks = asks::Asks::new(shared.clone(), hub.clone(), &cfg.question_policy).stored_at(asks::Asks::path()).with_decisions(decisions.clone());
+    let asks = asks::Asks::new(shared.clone(), hub.clone(), &cfg.question_policy).stored_at(asks::Asks::path_at_start()).with_decisions(decisions.clone());
     // (Before any card closes: an answer that is noted there as going in isn't its card's to give back.)
     decisions.noted_there(&asks.noted());
     if !voiceless {
@@ -369,6 +370,10 @@ pub fn run() -> Result<()> {
     // A space's goal follows the user's requests there.
     goals::start();
     agendas.start(agendas::Ctx { sendq: sendq.clone(), watches: watches.clone(), asks: asks.clone(), shared: shared.clone(), decisions: decisions.clone() });
+    // (All that is read at the start only is read by now.)
+    for line in crate::kept::put_aside() {
+        watches.raise("", &line);
+    }
     // Claude sessions in one space are told who the others are, as they join.
     let introducer = introduce::Introducer::new(sendq.clone());
     introducer.start();
@@ -836,6 +841,97 @@ fn impact_report(prs: &crate::prs::Prs, pr: &str, verdict: &str, text: &str, fro
     }))
 }
 
+/// `tower pr hold` and `tower pr unhold` of `pr`: the merge the user doesn't want yet, or wants after all. Let go, it goes
+/// its way as if it had never been held (`line`: which way that is).
+fn hold_pr(decisions: &decisions::Decisions, prs: &crate::prs::Prs, pr: &crate::prs::Pr, words: &str, unhold: bool, by: &str, on: bool) -> Result<serde_json::Value, decisions::Refused> {
+    let (k, not) = (pr.key(), if unhold { "Not let go from hold" } else { "Not put on hold" });
+    if !pr.open() {
+        return Err(decisions::Refused::TooLate(format!("{not}: {}.", crate::decisions::ended_before(pr))));
+    }
+    if !unhold {
+        return decisions.hold_pr(pr, words, by);
+    }
+    if pr.held_ms.is_none() && !decisions.holds_merge(pr) {
+        return Err(decisions::Refused::Bad(format!("{not}: the merge of PR #{} isn't on hold.", pr.number)));
+    }
+    decisions.unhold_pr(&k);
+    prs.let_go(&k, crate::history::now_ms());
+    let line = prs.get(&k).and_then(|p| crate::prscore::auto_line(&p, on)).unwrap_or_else(|| "Yours to merge.".into());
+    Ok(serde_json::json!({ "pr": k, "line": line }))
+}
+
+/// Where a PR's name comes from that somebody typed: the terminal, its space, and the repo it runs in.
+struct NamedFrom<'a> {
+    from: Option<&'a str>,
+    space: Option<&'a str>,
+    here: &'a dyn Fn() -> Option<String>,
+}
+
+/// `tower pr hold` (`tower pr unhold`) of the PR that `name` means, wherever it stands. More than one that fits are all
+/// held, and named; let go is only one that is clear. `may`: whether whoever asks may do that to this one (Err: why not).
+/// What became of each (`prs`), and what there is to say of it; Err as well: those that weren't, and why.
+#[allow(clippy::too_many_arguments)]
+fn hold_named(decisions: &decisions::Decisions, prs: &crate::prs::Prs, name: &str, typed: &NamedFrom, words: &str, unhold: bool, by: &str, on: bool, may: &dyn Fn(&str) -> Result<(), String>) -> Response {
+    let not = if unhold { "Not let go from hold" } else { "Not put on hold" };
+    let mut fits = match named::find(prs, name, typed.from, typed.space, typed.here) {
+        Ok(l) => l,
+        Err(e) => return Response::err(format!("{not}: {e}.")),
+    };
+    if unhold {
+        let held = |t: &named::Target| match prs.get(&t.key()) {
+            Some(p) => p.held_ms.is_some() || decisions.holds_merge(&p),
+            None => decisions.ahead(&t.key()).is_some(),
+        };
+        let on_hold: Vec<named::Target> = fits.iter().filter(|t| held(t)).cloned().collect();
+        let keys: Vec<String> = on_hold.iter().map(named::Target::key).collect();
+        // (One PR in two spellings is one.)
+        if keys.iter().any(|k| !k.eq_ignore_ascii_case(&keys[0])) {
+            return Response::err(format!("{not}: \"{}\" may be {}, and each of them is on hold. Say which one they mean, by its key.", name.trim(), keys.join(" or ")));
+        }
+        match (on_hold.is_empty(), &fits[..]) {
+            (true, [named::Target::Ahead(..)]) => return Response::err(format!("{not}: the tower doesn't know {} yet, and nobody put it on hold.", fits[0].key())),
+            (true, [_, _, ..]) => return Response::err(format!("{not}: \"{}\" may be {}, and none of them is on hold.", name.trim(), fits.iter().map(named::Target::key).collect::<Vec<_>>().join(" or "))),
+            (true, _) => {}
+            (false, _) => fits = on_hold,
+        }
+    }
+    let (mut done, mut refused) = (vec![], vec![]);
+    for t in &fits {
+        let k = t.key();
+        match may(&k).and_then(|()| hold_one(decisions, prs, t, words, unhold, by, on).map_err(|e| e.to_string())) {
+            Ok(mut v) => {
+                v["pr"] = k.into();
+                done.push(v);
+            }
+            Err(e) => refused.push(if fits.len() > 1 { format!("{k}: {e}") } else { e }),
+        }
+    }
+    let several = (!unhold && done.len() > 1).then(|| {
+        let keys: Vec<&str> = done.iter().filter_map(|v| v["pr"].as_str()).collect();
+        format!("\"{}\" may be {}: each of them is on hold until they say which one they mean.", name.trim(), keys.join(" or "))
+    });
+    Response { ok: refused.is_empty(), error: Some(refused.join("\n")).filter(|e| !e.is_empty()), state: Some(serde_json::json!({ "prs": done, "several": several })) }
+}
+
+fn hold_one(decisions: &decisions::Decisions, prs: &crate::prs::Prs, t: &named::Target, words: &str, unhold: bool, by: &str, on: bool) -> Result<serde_json::Value, decisions::Refused> {
+    let k = t.key();
+    if !unhold && prs.get(&k).is_none() {
+        let v = decisions.hold_ahead(&k, words, by);
+        // (It came while that was written down: it has its card at once.)
+        if prs.get(&k).is_some() {
+            sync_merges_as(decisions, prs, on);
+        }
+        return Ok(v);
+    }
+    match prs.get(&k) {
+        Some(pr) => hold_pr(decisions, prs, &pr, words, unhold, by, on),
+        None => {
+            decisions.unhold_pr(&k);
+            Ok(serde_json::json!({ "line": "The tower doesn't know it yet: once it does, it goes its way like any other." }))
+        }
+    }
+}
+
 /// A PR as a session names it (its key, its link, or `#12`: the caller's
 /// own), as its key; one the tower doesn't know yet is looked up on GitHub
 /// now as the caller's, as its turn's end would.
@@ -845,7 +941,7 @@ fn pr_key(prs: &crate::prs::Prs, pr: &str, from: Option<&str>) -> anyhow::Result
     }
     let Some((repo, n)) = crate::reviews::pr_of(pr) else { anyhow::bail!("give the PR: its key (owner/repo#12), its link, or #12") };
     let key = match repo {
-        Some(r) => crate::prs::key(&r, n),
+        Some(r) => prs.key_of(&r, n),
         None => prs
             .list()
             .into_iter()
@@ -954,6 +1050,15 @@ fn sync_merges_as(decisions: &decisions::Decisions, prs: &crate::prs::Prs, on: b
         }
         decisions.mark_holds(prs.saved());
     }
+    let owed = decisions.marks_owed();
+    for (k, m) in &owed {
+        prs.hold_as(std::slice::from_ref(k), m.since_ms, m.wiped);
+    }
+    if prs.saved() {
+        decisions.marks_kept(&owed);
+    }
+    // (What they held before the PR was here has the first word: no card of it comes up in front of them.)
+    decisions.turned_up(&prs.list());
     // (Before what is asked there goes into the merge card its PR gets now.)
     for (keys, since) in decisions.held_among(&prs.list()) {
         prs.hold_merging(&keys, since);
@@ -962,6 +1067,9 @@ fn sync_merges_as(decisions: &decisions::Decisions, prs: &crate::prs::Prs, on: b
     // What a card on hold has is held, those too that weren't known when it was put there, or that an older tower's card has.
     for (keys, since) in decisions.held_merges() {
         prs.hold_merging(&keys, since);
+        if !prs.saved() {
+            decisions.owe_marks(&keys, since, false);
+        }
     }
 }
 
@@ -1080,6 +1188,11 @@ impl Daemon {
     }
 
     fn handle(&self, req: Request) -> Response {
+        // A PR held by its name: which one that is, and whose word it is for each.
+        let req = match req {
+            Request::Hold { id, reason, unhold, by, from } if !crate::decisions::is_id(&id) => return self.hold_prs(&id, &reason, unhold, &by, from.as_deref()),
+            req => req,
+        };
         // What only the user decides: theirs, or on what they said (`word`).
         let req = match self.on_their_word(req) {
             Ok(r) => r,
@@ -2056,6 +2169,22 @@ impl Daemon {
             Err(decisions::Refused::MergeWaits(says)) => Response { ok: true, error: None, state: Some(serde_json::json!({ "id": id, "hold": null, "says": says })) },
             Err(e) => Response::err(e),
         }
+    }
+
+    /// `tower pr hold` / `tower pr unhold`, for the PR that `name` means (`hold_named`).
+    fn hold_prs(&self, name: &str, reason: &str, unhold: bool, by: &str, from: Option<&str>) -> Response {
+        let terminal = from.and_then(|f| crate::hc::get(f.trim()));
+        let space = terminal.as_ref().and_then(crate::spaces::space_of);
+        let here = || terminal.as_ref().and_then(reviews::repo_of_terminal).and_then(|d| crate::prs::repo_at(&d));
+        let who = match by.trim() {
+            "" => from.and_then(brains::name_at).unwrap_or_else(|| "cli".into()),
+            b => b.to_string(),
+        };
+        let may = |k: &str| {
+            let one = Request::Hold { id: k.into(), reason: reason.into(), unhold, by: by.into(), from: from.map(String::from) };
+            self.on_their_word(one).map(|_| ())
+        };
+        hold_named(&self.decisions, &self.prs, name, &NamedFrom { from, space: space.as_deref(), here: &here }, reason, unhold, &who, auto_merge_on(), &may)
     }
 
     /// `tower take-back`, Undo on a card: an answer that is still on its way

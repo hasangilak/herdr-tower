@@ -26,6 +26,9 @@ use super::state::Shared;
 use crate::prs::{Pr, Prs};
 use crate::reviews::{self, Book, Review};
 
+/// A review that has been over for longer than this no longer brings back its PR (`Reviews::name_prs`).
+const NAMED_WITHIN_MS: u64 = 14 * 24 * 60 * 60_000;
+
 /// A reviewer that hasn't opened this long after its review began never will.
 const OPEN_MS: u64 = 5 * 60_000;
 
@@ -278,6 +281,37 @@ impl Reviews {
         for pr in self.prs.list().iter().filter(|p| p.open() && p.review.is_some() && self.get(&p.key()).is_none()) {
             self.prs.set_review(&pr.key(), None);
         }
+    }
+
+    /// An open PR that says it is under a review these don't have (their file is older than the PRs', or
+    /// was taken away) would wait for it for good, on no card: it is reviewed from the start, and where
+    /// no reviewer is wanted any more it is the user's to merge.
+    fn lost(&self) {
+        for pr in self.prs.list().iter().filter(|p| p.open() && p.under_review() && self.get(&p.key()).is_none()) {
+            eprintln!("[reviews] {}: under a review nobody has any more: it begins again", pr.key());
+            self.prs.set_review(&pr.key(), None);
+            self.pr_changed("open", pr);
+        }
+    }
+
+    /// The PRs that have a review and that the tower doesn't know (the user went on without the file they
+    /// were kept in) are found again, each its session's: what began for them would lead nowhere.
+    pub fn name_prs(&self) {
+        let known: HashSet<String> = self.prs.list().iter().map(Pr::key).collect();
+        let since = crate::history::now_ms().saturating_sub(NAMED_WITHIN_MS);
+        let of: Vec<Review> = {
+            let b = lock(&self.book);
+            // (Over: a PR that isn't open any more isn't taken in. One whose review was given up is the user's to merge.)
+            let named = |r: &&Review| !r.status.over() || r.updated_ms >= since;
+            b.reviews.iter().filter(named).filter(|r| !known.contains(&r.key)).cloned().collect()
+        };
+        let me = self.clone();
+        self.run(move || {
+            for r in of {
+                me.prs.found(&[(r.repo.clone(), r.number)], &r.owner, &r.owner_name, Some(&r.space).filter(|s| !s.is_empty()).map(String::as_str), true);
+                me.publish(&r.key);
+            }
+        });
     }
 
     /// Written again, when the last write failed.
@@ -745,6 +779,7 @@ impl Reviews {
         if self.waits().is_some() || self.prs.unread().is_some() {
             return vec![];
         }
+        self.lost();
         // Agreed ones whose PR was pushed to since (a push the tower didn't hear while it was down).
         let agreed: Vec<String> = lock(&self.book).reviews.iter().filter(|r| r.status == reviews::Status::Agreed).map(|r| r.key.clone()).collect();
         for key in agreed {
@@ -2202,5 +2237,61 @@ mod tests {
         reviews.save_again();
         assert_eq!(kept(), reviews::Status::Agreed);
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// The file of the reviews is older than the PRs' (its last write failed, then the tower started again), or it is
+    /// gone: a PR under review that nobody reviews would wait for good, on no card. It is reviewed from the start;
+    /// is no review wanted there any more, it is the user's to merge.
+    #[test]
+    fn a_pr_whose_review_nobody_has_any_more_is_reviewed_again_or_is_the_users() {
+        for review in [true, false] {
+            let (first, hands, prs, base) = setup(&format!("lost-{review}"));
+            found(&prs, &first, "t3", "fix-login");
+            assert!(prs.get("o/app#12").unwrap().under_review());
+            std::fs::remove_file(base.join("reviews.json")).unwrap();
+            if !review {
+                lock(&hands.off).insert("fix-login".into());
+            }
+            let prs = Prs::at(base.join("prs.json"), prs.gh().to_path_buf());
+            let reviews = Reviews::at(base.join("reviews.json"), base.join("own"), prs.clone(), None, hands.clone());
+            reviews.tell_prs();
+            let started = lock(&hands.started).len();
+            reviews.sweep();
+            let pr = prs.get("o/app#12").unwrap();
+            assert_eq!((pr.under_review(), pr.waiting, reviews.get("o/app#12").is_some()), (review, true, review));
+            assert_eq!(lock(&hands.started).len() - started, usize::from(review), "a reviewer");
+            reviews.sweep();
+            assert_eq!(lock(&hands.started).len() - started, usize::from(review), "once");
+            let _ = std::fs::remove_dir_all(base);
+        }
+    }
+
+    /// The user went on without the file of the PRs: those with a review are found again, each its session's, however
+    /// old. Without that an agreement would be for no PR, and nobody would hear of it.
+    #[test]
+    fn prs_with_a_review_are_found_again_after_going_on_without_their_file() {
+        use crate::kept::tests::spoil;
+        for how in ["reviewing", "agreed", "ended"] {
+            let (first, hands, prs, base) = setup(&format!("named-{how}"));
+            found(&prs, &first, "t3", "fix-login");
+            match how {
+                "agreed" => drop(first.request("agree", "o/app#12", None, "fine", Some("t9")).unwrap()),
+                "ended" => {
+                    lock(&hands.off).insert("fix-login".into());
+                    first.sweep();
+                }
+                _ => {}
+            }
+            spoil(&base.join("prs.json"), "cut off");
+            let prs = Prs::at(base.join("prs.json"), prs.gh().to_path_buf());
+            let reviews = Reviews::at(base.join("reviews.json"), base.join("own"), prs.clone(), None, hands);
+            let decisions = crate::daemon::decisions::Decisions::new(crate::daemon::state::Shared::new(crate::daemon::state::State::new("off", "test", "test")));
+            let files = crate::daemon::unread::Files { ui: base.join("ui"), prs: prs.clone(), reviews: reviews.clone(), decisions, known: Arc::new(|| ()) };
+            files.go_on_without(crate::daemon::unread::Kept::Prs).unwrap();
+            let pr = prs.get("o/app#12").expect("found again");
+            assert_eq!((pr.session.as_str(), pr.space.as_deref(), pr.waiting), ("t3", Some("fix-login"), true));
+            assert_eq!(pr.review.map(|r| r.status).as_deref(), Some(how));
+            let _ = std::fs::remove_dir_all(base);
+        }
     }
 }

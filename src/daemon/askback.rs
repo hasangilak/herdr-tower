@@ -1248,7 +1248,7 @@ pub(crate) mod tests {
         let r = rig();
         let id = r.raise();
         r.said.lock().unwrap().clear();
-        let answer = || Err(Refused::Changed("Not sent: your first answer is still on its way into shop app: “Yes” Your new one is on the card in a moment, to send if it should go in too.".into()));
+        let answer = || Err(Refused::Changed("Not sent: your first answer is still on its way into shop app: “Yes” Your new one comes back on the card; if it doesn't, say it again.".into()));
         let long = format!("{WORDS} {}", "Paint the pier, then count the boats. ".repeat(8));
         first(&r.d, &id, &json!({ "other": long, "by": "mac" }), true, r.reads.clone(), Then { answer: Box::new(answer), ask: Box::new(|_, _| panic!("nobody is asked")) }).unwrap();
         r.says.send(Ok(true)).unwrap();

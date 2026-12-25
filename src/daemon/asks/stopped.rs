@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use super::tests::{Tmp, stored, text_q, tmp, until};
+use super::tests::{Tmp, stored, text_q, tmp, types_with, until};
 use super::*;
 use crate::daemon::arrived::Place;
 use crate::daemon::decisions::Decisions;
@@ -68,7 +68,7 @@ fn run(dir: &Path, at_typing: impl Fn(&Asks) + Send + Sync + 'static) -> Run {
     a.brain = Arc::new(move |text: &str| b.lock().unwrap().push(text.to_string()));
     a.set_notify(move |_, text| h.lock().unwrap().push(text.to_string()));
     let (t, me) = (typed.clone(), a.clone());
-    a.types = Arc::new(move |_: &str, text: &str| {
+    a.types = types_with(move |_: &str, text: &str| {
         at_typing(&me);
         t.lock().unwrap().push(text.to_string());
         Ok(())
@@ -429,7 +429,7 @@ fn a_towers_waiting_answer_steps_back_for_the_users() {
     r.a.reply_to(&q, &says(NO), false, Some(row("working", 4))).unwrap();
     let mut mine = r.a.clone();
     let (a, typed) = (r.a.clone(), r.typed.clone());
-    mine.types = Arc::new(move |_: &str, text: &str| {
+    mine.types = types_with(move |_: &str, text: &str| {
         typed.lock().unwrap().push(text.to_string());
         a.seen(HERE, &row("done", 5), &SessionStatus::parse("done"));
         Ok(())
@@ -487,7 +487,7 @@ fn one_answer_goes_in_at_a_time() {
     let dir = tmp("stop-two-none");
     let mut r = run(&dir.0, |_| ());
     let q = r.a.asked_after(asks_now(), true);
-    r.a.types = Arc::new(|_: &str, _: &str| bail!("no terminal"));
+    r.a.types = types_with(|_: &str, _: &str| bail!("no terminal"));
     assert!(r.a.reply_to(&q, &says(YES), false, Some(row("done", 4))).is_err());
     assert!(r.a.inner.lock().unwrap().going.is_empty() && Saved::load(&dir.0.join("questions.json")).going.is_empty() && r.a.get(&q.id).is_some());
 }

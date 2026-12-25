@@ -43,6 +43,7 @@
 
 use std::time::{Duration, Instant};
 
+use super::last_look::{Bare, Latest, Look, NotYet, latest};
 use super::*;
 use crate::daemon::arrived::{self, Hand, NoWord, Place};
 use crate::daemon::typed::words;
@@ -96,7 +97,7 @@ pub(super) struct Going {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     also: Option<String>,
     /// An answer was given again while this one went in, and whoever gave it
-    /// was told that it is answered, or that its words are on the card in a moment.
+    /// was told that it is answered, or that its words come back on the card.
     #[serde(default)]
     again: bool,
     /// This run types it now. (Never in the file: what a start finds there, nobody types any more.)
@@ -145,6 +146,22 @@ impl Going {
 
     fn card(&self) -> Option<&QuestionSet> {
         self.reply.card.as_ref().map(|c| &c.set)
+    }
+
+    pub(super) fn is_to(&self, set: &str) -> bool {
+        self.reply.set == set
+    }
+
+    /// The answer given since, which wasn't typed.
+    pub(super) fn also(&self) -> Option<&str> {
+        self.also.as_deref()
+    }
+
+    /// What stood on its card before it was given, and is with it since then. (Its card came back, so that is said by
+    /// nobody else. It is in: that has the place of those.)
+    pub(super) fn stood_with(&self) -> Vec<String> {
+        let back = self.back_ms.is_some() && self.told_ms.is_none();
+        self.card().filter(|_| back).map(|c| since_on(c, &[self.reply.text.as_str()])).unwrap_or_default()
     }
 
     /// Whose answer it is, as a sentence begins.
@@ -198,6 +215,8 @@ pub(super) struct Arrivals {
     pub there: Arc<dyn Fn(&str, &str, &[Place]) -> Result<Option<bool>, NoWord> + Send + Sync>,
     /// What came in behind there in place of the answer.
     pub by_hand: Arc<dyn Fn(&str, &str, &[Place]) -> Option<Hand> + Send + Sync>,
+    /// What a session said last, right before an answer is typed (`last_look`).
+    pub said: Arc<dyn Fn(&Look) -> Latest + Send + Sync>,
     /// Whether the call a dialog stood for was answered since then. None: it has no result yet, or nobody can tell.
     pub result: Arc<dyn Fn(&QuestionSet, u64) -> Option<bool> + Send + Sync>,
     /// Reads a session's dialog again.
@@ -207,15 +226,20 @@ pub(super) struct Arrivals {
     pub read: Duration,
     /// How long a look that failed is made again while the user waits for it.
     pub insist: Duration,
+    /// A card is opened for the user's other answer, or is over with the first: one whole after the other.
+    pub settles: Arc<Mutex<()>>,
 }
 
 impl Default for Arrivals {
     fn default() -> Arrivals {
+        let settles = Arc::default();
         if cfg!(test) {
             return Arrivals {
+                settles,
                 places: Arc::new(|_: &str| vec![]),
                 there: Arc::new(|_: &str, _: &str, _: &[Place]| Ok(Some(true))),
                 by_hand: Arc::new(|_: &str, _: &str, _: &[Place]| None),
+                said: Arc::new(|look: &Look| Latest::Said(questions::message_of(look.asked).into())),
                 result: Arc::new(|_: &QuestionSet, _: u64| None),
                 look: Arc::new(|_: &Asks, _: &str| {}),
                 within: Duration::ZERO,
@@ -225,9 +249,11 @@ impl Default for Arrivals {
             };
         }
         Arrivals {
+            settles,
             places: Arc::new(arrived::places),
             there: Arc::new(arrived::arrived_behind),
             by_hand: Arc::new(arrived::by_hand),
+            said: Arc::new(latest),
             result: Arc::new(|set: &QuestionSet, since: u64| {
                 let path = withdrawn::transcript(&set.session, &Value::Null)?;
                 match set.kind.as_str() {
@@ -287,13 +313,60 @@ pub(super) enum Went {
 }
 
 /// Not a key of an answer went, by the error it came to: a side question's panel is open there (from a phone nobody
-/// can close it), its session began to work, or to be restarted, just then, or somebody else is at its terminal. (Never of
-/// one that was typed once: `until_in`.)
+/// can close it), its session began to work, or to be restarted, just then, somebody else is at its terminal, or what its
+/// last turn said isn't known for a moment. (Never of one that was typed once: `until_in`.)
 fn not_a_key(e: &anyhow::Error) -> bool {
-    e.is::<crate::daemon::aside::InTheWay>() || e.is::<AtWork>() || e.is::<crate::hc::NotFree>()
+    e.is::<crate::daemon::aside::InTheWay>() || e.is::<AtWork>() || e.is::<crate::hc::NotFree>() || e.is::<NotYet>()
+}
+
+/// What the user answered since, which stood on a card only, as its question is over.
+pub(super) struct Left {
+    set: String,
+    session: String,
+    name: String,
+    words: Vec<String>,
+}
+
+impl Left {
+    /// What stands so on the card `over` (`since_on`), and those noted beside its first answer (`also`), without those
+    /// that were told already (`but`).
+    pub(super) fn of(over: &QuestionSet, also: Vec<String>, but: &[&str]) -> Option<Left> {
+        let words = each_once(since_on(over, but).into_iter().chain(also), but);
+        let (set, session, name) = (over.id.clone(), over.session.clone(), over.name.clone());
+        (!words.is_empty()).then_some(Left { set, session, name, words })
+    }
+}
+
+impl Reply {
+    /// For the note that this answer of the user's isn't in, and its question over: what they had answered since on its
+    /// card before they gave this one, which had the place of it (but `also`, which that note has).
+    pub(super) fn stood_before(&self, also: Option<&str>) -> String {
+        let but: Vec<&str> = [Some(self.text.as_str()), also].into_iter().flatten().collect();
+        let before = self.card.as_ref().map(|c| since_on(&c.set, &but)).unwrap_or_default();
+        before.iter().map(|w| format!("\n\nOn its card before that: \"{}\"", w.trim())).collect()
+    }
+
+    /// `stood` (`Inner::stands_on`) is on the card that this answer keeps: said with it when it isn't in.
+    pub(super) fn has_the_place_of(&mut self, stood: &[String]) {
+        let Some(card) = self.card.as_mut().filter(|c| c.set.kind == "text" && c.set.tabs.len() == 1) else { return };
+        for w in stood {
+            if !since_on(&card.set, &[]).iter().any(|s| same_answer(s, w)) {
+                stands_since(&mut card.set, w);
+            }
+        }
+    }
 }
 
 impl Inner {
+    /// What the user answered to the question `id` since their first answer, and nobody sent: on its card, or still with
+    /// that answer (a moment before the card has it, or as the card offers those words anyway).
+    fn stands_on(&self, id: &str) -> Vec<String> {
+        let on_it = self.sets.iter().find(|s| s.id == id).map(|s| since_on(s, &[])).unwrap_or_default();
+        let first = self.going.iter().find(|g| g.reply.set == id);
+        let with_it = first.into_iter().flat_map(|g| g.stood_with().into_iter().chain(g.also.clone()));
+        each_once(on_it.into_iter().chain(self.beside.get(id).cloned().unwrap_or_default()).chain(with_it), &[])
+    }
+
     /// An answer is typed into `address` this moment, or isn't known to be in yet.
     pub(super) fn goes_into(&self, address: &str, now: u64) -> bool {
         self.going.iter().any(|g| g.session == address && (g.typing || g.goes_in(now)))
@@ -303,6 +376,19 @@ impl Inner {
     pub(super) fn on_its_way(&self, address: &str) -> Option<Reply> {
         let typed = || self.going.iter().find(|g| g.session == address && g.typing && !g.beside).map(|g| &g.reply);
         self.replies.get(address).or_else(typed).cloned()
+    }
+
+    /// The question `over` is over by itself (as it stood until then): what the user answered since, which stood on its
+    /// card only. (Dismissed, or answered since and that is in: that is their newer word. One that is on its way still
+    /// has the place of it, `words_back`.)
+    pub(super) fn left_on(&mut self, over: &QuestionSet) -> Option<Left> {
+        let g = self.going.iter_mut().find(|g| g.reply.set == over.id);
+        if over.state.answered_here() || g.as_ref().is_some_and(|g| g.back_ms.is_none() && g.told_ms.is_none()) {
+            return None;
+        }
+        let mut also: Vec<String> = g.map(|g| g.stood_with().into_iter().chain(g.also.take()).collect()).unwrap_or_default();
+        also.extend(self.beside.remove(&over.id).unwrap_or_default());
+        Left::of(over, also, &[])
     }
 
     /// The user answered in the terminal of `address` what `r` is to answer, which is typed this moment. False: it isn't.
@@ -321,7 +407,9 @@ impl Asks {
     ///
     /// Another one isn't typed, whatever becomes of the first (`FirstThere`):
     /// its words wait with that, and stand on the card as soon as it is known.
-    pub(super) fn the_one(&self, set: &QuestionSet, text: &str, waited: bool, take: impl FnOnce(&mut Inner)) -> Result<Option<QuestionSet>> {
+    /// `take` has what stood there by then (`Reply::has_the_place_of`): `set`
+    /// may have been read before that.
+    pub(super) fn the_one(&self, set: &QuestionSet, text: &str, waited: bool, take: impl FnOnce(&mut Inner, &[String])) -> Result<Option<QuestionSet>> {
         let now = crate::history::now_ms();
         let first = {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -334,7 +422,9 @@ impl Asks {
                 if !waited && i.sets.iter().find(|s| s.id == set.id).map_or_else(gone, |s| s.state.answered_here()) {
                     bail!(Late(format!("already answered: {} is answered already", set.id)));
                 }
-                take(&mut i);
+                let stood = i.stands_on(&set.id);
+                i.beside.remove(&set.id);
+                take(&mut i, &stood);
                 return Ok(None);
             };
             g.also = Some(text.to_string()).filter(|t| words(t) != words(&g.reply.text));
@@ -345,7 +435,7 @@ impl Asks {
         if first.also.is_none() {
             return Ok(Some(answered(set, &first.reply.text)));
         }
-        bail!(FirstThere(format!("{FIRST} is still on its way into {}: “{}”{} Your new one is on the card in a moment, to send if it should go in too.", first.who(), first.said(), stop(&first.said()))))
+        bail!(FirstThere(format!("{FIRST} is still on its way into {}: “{}”{} Your new one comes back on the card; if it doesn't, say it again.", first.who(), first.said(), stop(&first.said()))))
     }
 
     /// Whether the user answered `set`, wherever that answer is: no tower
@@ -374,6 +464,7 @@ impl Asks {
             return Ok(None);
         }
         let moot = i.going.remove(at).moot;
+        let mut over = None;
         let late = if waited {
             None
         } else if let Some(s) = i.sets.iter_mut().find(|s| s.id == g.reply.set) {
@@ -384,13 +475,17 @@ impl Asks {
             })
         } else {
             i.past.iter().rev().find(|p| p.id == g.reply.set).and_then(|p| match &p.state.phase {
-                Phase::Closed { why } => Some(anyhow::Error::new(Late(why.late(&g.reply.set, who)))),
+                Phase::Closed { why: why @ CloseWhy::AnsweredHere } => Some(anyhow::Error::new(Late(why.late(&g.reply.set, who)))),
+                Phase::Closed { why } => {
+                    over = Some(NotAsked::Over { id: g.reply.set.clone(), who: who.clone(), why: why.clone() });
+                    None
+                }
                 _ => None,
             })
         };
         // (One waits for a session at a time: the answer that was given last. The other goes back, if it is to another question.)
         let mut other = None;
-        if late.is_none() && !moot {
+        if late.is_none() && over.is_none() && !moot {
             let mut goes = Reply { turn: g.reply.turn.max(turn), ..g.reply.clone() };
             if let Some(o) = i.replies.remove(&g.session) {
                 let (last, first) = if o.at_ms > goes.at_ms { (o, goes) } else { (goes, o) };
@@ -404,6 +499,9 @@ impl Asks {
         self.refresh_waiting();
         if let Some(e) = late {
             return Err(e);
+        }
+        if let Some(no) = over {
+            return Err(self.not_sent(&g.session, &g.reply, &no));
         }
         if moot {
             self.answered_in_its_terminal(&g.session, &g.reply);
@@ -432,11 +530,26 @@ impl Asks {
 
     /// Types `typed` into `address`, unless a restart of it on an update began since that was looked at. (Each says
     /// first what it does and looks for the other then: the restart for an answer on its way, this for a restart.)
-    fn types_in(&self, address: &str, typed: &str) -> Result<()> {
-        if crate::daemon::restart::holds(address) {
-            return Err(AtWork(address.into()).into());
+    /// What it answers is looked at right before the keys (`last_look`): when other words stand there last, it is
+    /// typed with its question's name, as one that waited is. (Noted so before its first key: `g` is looked for by what
+    /// was typed.)
+    fn types_in(&self, g: &mut Going, typed: &str, waited: bool) -> Result<()> {
+        if crate::daemon::restart::holds(&g.session) {
+            return Err(AtWork(g.session.clone()).into());
         }
-        (self.types)(address, typed)
+        let named = g.reply.words();
+        let types = |g: &Going, typed: &str| (self.types)(&g.session, typed, &|row: &Value| self.still_asked(&g.session, &g.reply, waited, typed == named, row));
+        match types(g, typed) {
+            Err(e) if e.is::<Bare>() => {
+                g.typed = questions::clean_text(&named);
+                if let Some(o) = self.inner.lock().unwrap_or_else(|e| e.into_inner()).going.iter_mut().find(|o| o.is(g)) {
+                    o.typed.clone_from(&g.typed);
+                }
+                self.save();
+                types(g, &named)
+            }
+            went => went,
+        }
     }
 
     /// Types the user's answer `r` into its session (`typed`: its words
@@ -451,13 +564,15 @@ impl Asks {
         let (card, text) = (r.card.clone().map(|c| c.into_set()), r.text.clone());
         let mut g = Going::new(address, r, questions::clean_text(&typed), crate::history::now_ms());
         (g.from, g.beside) = ((self.arrivals.places)(address), !waited);
-        let this = Going { typing: true, ..g.clone() };
+        let mut this = Going { typing: true, ..g.clone() };
         let set = card.unwrap_or_else(|| QuestionSet { id: g.reply.set.clone(), ..Default::default() });
         // (One that waited is in one of the two at any moment: what waits, or what goes in.)
-        let noted = move |i: &mut Inner| {
+        let noted = |i: &mut Inner, stood: &[String]| {
             if waited {
                 i.taken.remove(&this.session);
             }
+            this.reply.has_the_place_of(stood);
+            g.reply.card.clone_from(&this.reply.card);
             keep(i, this);
         };
         let one = self.the_one(&set, &text, waited, noted);
@@ -468,9 +583,12 @@ impl Asks {
         if one?.is_some() {
             return Ok(Went::Not);
         }
-        let went = self.types_in(address, &typed);
+        let went = self.types_in(&mut g, &typed, waited);
         self.is_typed(&g);
         let Err(e) = went else { return Ok(Went::In(Some(g))) };
+        if let Some(no) = e.downcast_ref::<NotAsked>() {
+            return self.not_asked(&g, no, waited);
+        }
         if not_a_key(&e)
             && let Some(went) = self.back_to_wait(&g, waited, turn)?
         {
@@ -484,14 +602,20 @@ impl Asks {
         }
         // (One that waited: nobody sits there to read what went wrong. And one that was given again
         // meanwhile, in the same words or in others: whoever did so reads no error.)
-        let lost = not_taken || waited || self.going(&g.reply.set).is_some_and(|k| k.again);
-        if !lost || g.reply.card.is_none() {
-            self.take_going(&g);
+        // (Seen and taken away in one step: one given in between was promised its place on the card.)
+        let lost = |again: bool| not_taken || waited || again;
+        if self.takes_going_if(&g, |k| !lost(k.again) || g.reply.card.is_none()) {
+            // (Its question is over by now: whoever gave this one reads the error, and what stood on the card goes back.)
+            if let Some(card) = g.card().filter(|c| self.get(&c.id).is_none())
+                && let Some(left) = Left::of(card, vec![], &[&g.reply.text])
+            {
+                self.newer_back(&left, "its question is over");
+            }
             return Err(e);
         }
         eprintln!("[questions] {address}: the answer to {} isn't in: {e:#}", g.reply.set);
         if self.not_there(&g) {
-            self.look_for(&g.reply.set, None);
+            self.look_for(&g, None);
         }
         // (The user has heard by now, unless it is there: whoever reads this says it no more, `heard`.)
         if waited { Ok(Went::Not) } else { Err(if not_taken { e } else { anyhow::anyhow!("{e:#} {TOLD}") }) }
@@ -523,15 +647,53 @@ impl Asks {
         if !free {
             return Ok(Went::Not);
         }
-        let Err(e) = self.types_in(address, typed) else { return Ok(Went::In(None)) };
+        let Err(e) = self.types_in(&mut g, typed, waited) else { return Ok(Went::In(None)) };
         if not_a_key(&e)
             && let Some(went) = self.back_to_wait(&g, waited, None)?
         {
             eprintln!("[questions] {address}: the tower's own answer to {} isn't typed yet: {e:#}", g.reply.set);
             return Ok(went);
         }
-        self.take_going(&g);
-        Err(e)
+        let moot = self.take_going(&g).is_some_and(|kept| kept.moot);
+        // (Its question is over, or another one stands there: nothing for the user. One that can't be read is theirs.)
+        match e.downcast_ref::<NotAsked>() {
+            // (What the user typed in its terminal answers the same as this one, which waited: noted, and not said.)
+            Some(_) if moot && waited => {
+                self.answered_in_its_terminal(address, &g.reply);
+                Ok(Went::Not)
+            }
+            Some(no) if !waited && !matches!(no, NotAsked::Unread { .. }) => Err(Late(no.to_string()).into()),
+            _ => Err(e),
+        }
+    }
+
+    /// Not a key of the user's answer `g` went, as its question isn't the last one any more, or nobody can tell (`no`,
+    /// `last_look`): they have their words back, in a note, or on the card when that is still to be answered. Nobody
+    /// reads that it is answered.
+    fn not_asked(&self, g: &Going, no: &NotAsked, waited: bool) -> Result<Went> {
+        let kept = self.takes_going(g);
+        match &kept {
+            // (What they typed in its terminal answers the same as the one that waited: that is noted, and not said.)
+            Some(kept) if kept.moot && waited => self.answered_in_its_terminal(&g.session, &g.reply),
+            Some(kept) if matches!(no, NotAsked::Unread { .. }) => {
+                let what = "wasn't typed: what it said last can't be read, so nobody can tell whether it still asks this";
+                let why = format!("{} wasn't typed, as what the session said last can't be read: \"{}\"", g.whose(), g.said());
+                self.card_back(kept, kept.also.as_deref(), crate::history::now_ms(), &why, what, Reopened::Lost);
+            }
+            Some(kept) => self.words_back(kept, no.what(), &no.why()),
+            None => {}
+        }
+        self.save();
+        if waited { Ok(Went::Not) } else { Err(anyhow::anyhow!("{no} {TOLD}")) }
+    }
+
+    /// The answer `r` can't be sent, for `no`: what whoever gave it reads. The user has their words back in a note.
+    pub(super) fn not_sent(&self, address: &str, r: &Reply, no: &NotAsked) -> anyhow::Error {
+        if r.own {
+            return Late(no.to_string()).into();
+        }
+        self.words_back(&Going::new(address, r.clone(), String::new(), crate::history::now_ms()), no.what(), &no.why());
+        anyhow::anyhow!("{no} {TOLD}")
     }
 
     /// The typing of `g` is over, whatever came of it.
@@ -544,8 +706,8 @@ impl Asks {
     /// The answer `g` was typed, and its card says so: is it there already? Else it is looked for.
     pub(super) fn look_first(&self, g: &Going) {
         match self.is_there(g) {
-            Err(NoWord) => self.look_for(&g.reply.set, None),
-            Ok(Some(false)) => self.look_for(&g.reply.set, Some(false)),
+            Err(NoWord) => self.look_for(g, None),
+            Ok(Some(false)) => self.look_for(g, Some(false)),
             Ok(said) => {
                 self.is_in(g, In::of(said), None);
             }
@@ -558,8 +720,9 @@ impl Asks {
         // (As its card has it, with its answers.)
         let card = self.get(&set.id);
         let reply = Reply::to(card.as_ref().unwrap_or(set), text, None, &SessionStatus::Blocked, true, since_ms);
-        self.keep_going(Going::new(&set.session, reply, String::new(), since_ms));
-        self.look_for(&set.id, None);
+        let g = Going::new(&set.session, reply, String::new(), since_ms);
+        self.keep_going(g.clone());
+        self.look_for(&g, None);
     }
 
     fn keep_going(&self, g: Going) {
@@ -602,6 +765,24 @@ impl Asks {
         gone
     }
 
+    /// `g` is looked for no longer, if it is still so (`when`) in that step: whether it was.
+    fn takes_going_if(&self, g: &Going, when: impl Fn(&Going) -> bool) -> bool {
+        let gone = {
+            let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            match i.going.iter().position(|o| o.is(g) && o.told_ms.is_none()) {
+                Some(at) if when(&i.going[at]) => {
+                    i.going.remove(at);
+                    true
+                }
+                Some(_) => return false,
+                // (Not kept any more: what `lost` says of one nobody gave again.)
+                None => return when(g),
+            }
+        };
+        self.save();
+        gone
+    }
+
     /// `take_going`, still in the file: a stop before the user has heard of it looks for it again.
     fn takes_going(&self, g: &Going) -> Option<Going> {
         let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -629,9 +810,19 @@ impl Asks {
         Some(was)
     }
 
-    /// Nothing of `g` is kept: its card is over, or its next answer is typed.
+    /// `g` is looked for no longer: its card is over, or its next answer comes now. That one has what they answered
+    /// beside `g` (`Inner::stands_on`).
     fn drop_going(&self, g: &Going) {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).going.retain(|o| !o.is(g));
+        {
+            let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(at) = i.going.iter().position(|o| o.is(g)) {
+                let gone = i.going.remove(at);
+                let open: Vec<String> = i.sets.iter().map(|s| s.id.clone()).collect();
+                i.beside.retain(|id, _| open.contains(id));
+                let with_it = gone.stood_with().into_iter().chain(gone.also).collect();
+                i.beside.insert(gone.reply.set, with_it);
+            }
+        }
         self.save();
     }
 
@@ -677,20 +868,32 @@ impl Asks {
         };
         let more = |s: &mut QuestionSet| {
             s.answered_once = true;
-            offer_again(s, new, "What you answered since.");
+            offer_again(s, new, SINCE);
         };
-        let open = self.inner.lock().unwrap_or_else(|e| e.into_inner()).open_again(id, g.reply.card.clone(), true, Some(now), &more);
+        let _one = self.arrivals.settles.lock().unwrap_or_else(|e| e.into_inner());
+        let open = {
+            let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            // (Not kept any more: they gave the first once more by now, and with that it is over.)
+            if !i.going.iter().any(|k| k.is(g)) {
+                return;
+            }
+            i.open_again(id, g.reply.card.clone(), true, Some(now), &more)
+        };
         self.shown_again(id, open.as_ref(), &why, Some(now), Reopened::Another);
         self.note_going(g, "delivered", &format!("The answer to {who} is in; its card stays open, as the user has another answer: \"{said}\""));
     }
 
     /// A line in the record about the answer `g`. Nothing is said.
     fn note_going(&self, g: &Going, status: &str, text: &str) {
-        eprintln!("[questions] {} ({}): {text}", g.reply.set, g.session);
+        self.note_words(&g.reply.set, &g.session, &g.reply.name, status, text);
+    }
+
+    fn note_words(&self, set: &str, session: &str, name: &str, status: &str, text: &str) {
+        eprintln!("[questions] {set} ({session}): {text}");
         (self.record)(crate::history::Entry {
             kind: "queue".into(),
-            session: Some(g.session.clone()),
-            name: Some(g.reply.name.clone()).filter(|n| !n.is_empty()),
+            session: Some(session.into()),
+            name: Some(name.to_string()).filter(|n| !n.is_empty()),
             status: Some(status.into()),
             text: text.into(),
             record: true,
@@ -698,18 +901,20 @@ impl Asks {
         });
     }
 
-    /// Looks for the answer to `set` until it is there, for as long as one
-    /// may take; what then becomes of it (the head of this file). `last`: what
-    /// a look before these said.
-    pub(super) fn look_for(&self, set: &str, last: Option<bool>) {
-        self.looks_for(set, last, false);
+    /// Looks for the answer `g` until it is there, for as long as one may
+    /// take; what then becomes of it (the head of this file). `last`: what a
+    /// look before these said. For `g` alone: the next answer to its question
+    /// has a look of its own, once it is typed.
+    pub(super) fn look_for(&self, g: &Going, last: Option<bool>) {
+        self.looks_for(g, last, false);
     }
 
     /// `look_for`. `stopped`: the last run typed it, and stopped before it knew.
-    fn looks_for(&self, set: &str, last: Option<bool>, stopped: bool) {
-        let (me, set) = (self.clone(), set.to_string());
+    fn looks_for(&self, g: &Going, last: Option<bool>, stopped: bool) {
+        let (me, one) = (self.clone(), g.clone());
         std::thread::spawn(move || {
-            let Some(g) = me.going(&set) else { return };
+            let set = one.reply.set.clone();
+            let Some(g) = me.going(&set).filter(|now| now.is(&one)) else { return };
             if g.dialog() {
                 return me.look_at_dialog(&g);
             }
@@ -798,7 +1003,8 @@ impl Asks {
             // (Answered again meanwhile, or over: nothing to bring back.)
             let Some(kept) = i.going.iter_mut().find(|k| k.is(g)) else { return false };
             kept.back_ms = Some(now);
-            kept.also.take()
+            // (It stays noted: only the card has it now, `left_on`.)
+            kept.also.clone()
         };
         let (why, what) = if sure {
             ("didn't reach the session", "didn't reach it")
@@ -830,7 +1036,17 @@ impl Asks {
         }
         self.other_not_in(&g.reply.set, &format!("that one didn't reach {} either", g.who()));
         let since = g.also.as_ref().map(|new| format!("\n\nAnd since then: \"{}\"", new.trim())).unwrap_or_default();
-        self.tell(&g.session, &format!("Your reply to {} didn't go in: {why}.\n\nYou wrote: \"{}\"{since}", g.who(), g.reply.text.trim()));
+        let before = g.reply.stood_before(g.also.as_deref());
+        self.tell(&g.session, &format!("Your reply to {} didn't go in: {why}.\n\nYou wrote: \"{}\"{since}{before}", g.who(), g.reply.text.trim()));
+    }
+
+    /// The card that had the user's newer answer (`Inner::left_on`) went with its question (`why`): they have it back.
+    pub(super) fn newer_back(&self, left: &Left, why: &str) {
+        let who = if left.name.is_empty() { &left.session } else { &left.name };
+        let words = left.words.iter().map(|w| format!("\"{}\"", w.trim())).collect::<Vec<_>>().join("\n\nAnd: ");
+        let short = crate::gist::cut_at_word(words.trim_matches('"'), 160);
+        self.note_words(&left.set, &left.session, &left.name, "not-sent", &format!("The newer answer to {who} stood on its card, and that question is over ({why}): \"{short}\""));
+        self.tell(&left.session, &format!("Your new answer to {who} didn't go in: {why}.\n\nYou wrote: {words}"));
     }
 
     /// The card of the answer `g` is open again and says `why`; the user is
@@ -843,8 +1059,8 @@ impl Asks {
         }
         let more = |s: &mut QuestionSet| {
             s.answered_once = true;
-            offer_again(s, &g.reply.text, "What you had answered.");
-            offer_again(s, also.unwrap_or(""), "What you answered since.");
+            offer_again(s, &g.reply.text, HAD);
+            offer_again(s, also.unwrap_or(""), SINCE);
         };
         let set = self.inner.lock().unwrap_or_else(|e| e.into_inner()).open_again(id, g.reply.card.clone(), true, Some(now), &more);
         self.shown_again(id, set.as_ref(), why, Some(now), how);
@@ -937,10 +1153,13 @@ impl Asks {
     }
 
     /// `g` came while its card was open again: the card is over, answered with
-    /// it. False: that was seen before.
+    /// it. A newer answer of theirs that stands on the card keeps it open.
+    /// False: that was seen before.
     fn came_late(&self, g: &Going, how: In) -> bool {
-        if self.is_in(g, how, None) == Now::Done {
-            return false;
+        match self.is_in(g, how, None) {
+            Now::Done => return false,
+            Now::Open => return true,
+            Now::In => {}
         }
         self.over_with(g);
         self.note_going(g, "delivered", &format!("The answer to {} reached it late; its card is closed: \"{}\"", g.who(), g.said()));
@@ -949,6 +1168,7 @@ impl Asks {
 
     /// The card of `g` is over, answered with it.
     fn over_with(&self, g: &Going) {
+        let _one = self.arrivals.settles.lock().unwrap_or_else(|e| e.into_inner());
         let id = &g.reply.set;
         if let Some(d) = self.decisions.get()
             && let Some(card) = d.answered_by(id)
@@ -973,7 +1193,7 @@ impl Asks {
         let Some(g) = self.going(&set.id) else { return Ok(None) };
         let text = questions::compose_reply(set, answers)?;
         if g.back_ms.is_none() {
-            return self.the_one(set, &text, true, |_| {});
+            return self.the_one(set, &text, true, |_, _| {});
         }
         let there = if g.told_ms.is_some() { Some(In::There) } else { self.there_late(&g) };
         let Some(how) = there.filter(|_| self.asks_still(&g)) else {
@@ -981,6 +1201,15 @@ impl Asks {
             return Ok(None);
         };
         if words(&text) == words(&g.reply.text) {
+            // (The same once more is their newest word: another one that stood on the card is over with it,
+            // and so is one the card is just being opened for, `first_is_there`.)
+            self.inner.lock().unwrap_or_else(|e| e.into_inner()).going.retain_mut(|k| {
+                let same = k.is(&g);
+                if same {
+                    k.also = None;
+                }
+                !same || k.told_ms.is_none()
+            });
             if !self.came_late(&g, how) {
                 self.over_with(&g);
             }
@@ -1119,9 +1348,14 @@ impl Asks {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).going = stay.clone();
         self.save();
         for g in stay {
-            self.looks_for(&g.reply.set, None, true);
+            self.looks_for(&g, None, true);
         }
     }
+}
+
+/// Whether two answers say the same.
+pub(super) fn same_answer(a: &str, b: &str) -> bool {
+    words(a) == words(b)
 }
 
 /// `g` is kept until it is known what became of it, in place of the card's one before.
@@ -1144,9 +1378,29 @@ fn stop(said: &str) -> &'static str {
     if said.ends_with(['.', '!', '?']) { "" } else { "." }
 }
 
+/// Under an answer on a card: it was sent and isn't in, which was told.
+const HAD: &str = "What you had answered.";
+/// The user gave it since, and nobody sent it: it is on the card only.
+const SINCE: &str = "What you answered since.";
+
+/// The answers of the user's that stand on the card `set` only, but those in `but`.
+fn since_on(set: &QuestionSet, but: &[&str]) -> Vec<String> {
+    let options = set.recommendations.iter().flatten().flat_map(|t| &t.options).filter(|o| o.why == SINCE);
+    options.filter_map(|o| o.choice["other"].as_str()).filter(|w| !but.iter().any(|b| same_answer(w, b))).map(String::from).collect()
+}
+
+/// Each of `words` once, without those that say the same as one in `but`.
+fn each_once(words: impl Iterator<Item = String>, but: &[&str]) -> Vec<String> {
+    words.fold(vec![], |mut all, w| {
+        if !but.iter().any(|b| same_answer(&w, b)) && !all.iter().any(|a| same_answer(a, &w)) {
+            all.push(w);
+        }
+        all
+    })
+}
+
 /// What the user answered (`why`) stays on the card, one tap away, unless it
 /// is one of its answers already. (A dialog has its own answers.)
-#[allow(clippy::needless_update)] // (`Rec` may have more to say by then.)
 fn offer_again(set: &mut QuestionSet, words: &str, why: &str) {
     let words = words.trim();
     if set.kind != "text" || set.tabs.len() != 1 || words.is_empty() {
@@ -1157,15 +1411,37 @@ fn offer_again(set: &mut QuestionSet, words: &str, why: &str) {
         recs.push(questions::TabRecs::default());
     }
     let is = |r: &questions::Rec| r.label.trim() == words || r.choice["other"].as_str().is_some_and(|o| o.trim() == words);
-    if let Some(t) = recs.iter_mut().find(|t| t.tab == 0).filter(|t| !t.options.iter().any(is)) {
-        t.options.push(questions::Rec { label: crate::gist::cut_at_word(words, 80), why: why.into(), choice: json!({ "other": words }), ..Default::default() });
+    let Some(t) = recs.iter_mut().find(|t| t.tab == 0) else { return };
+    if let Some(there) = t.options.iter_mut().find(|r| is(r)) {
+        // (Sent by now, and that it isn't in is told.)
+        if there.why == SINCE {
+            there.why = why.into();
+        }
+    } else {
+        t.options.push(offered(words, why));
+    }
+}
+
+#[allow(clippy::needless_update)] // (`Rec` may have more to say by then.)
+fn offered(words: &str, why: &str) -> questions::Rec {
+    questions::Rec { label: crate::gist::cut_at_word(words, 80), why: why.into(), choice: json!({ "other": words }), ..Default::default() }
+}
+
+/// `words` as an answer given since, also where `set` offers them itself. (Only on the card that an answer keeps.)
+fn stands_since(set: &mut QuestionSet, words: &str) {
+    let recs = set.recommendations.get_or_insert_default();
+    if !recs.iter().any(|t| t.tab == 0) {
+        recs.push(questions::TabRecs::default());
+    }
+    if let Some(t) = recs.iter_mut().find(|t| t.tab == 0) {
+        t.options.push(offered(words.trim(), SINCE));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::command_tests::until;
-    use super::super::tests::deciding;
+    use super::super::tests::{deciding, tmp, types_with};
     use super::*;
     use crate::decisions::State;
 
@@ -1174,6 +1450,7 @@ mod tests {
     type There = Arc<Mutex<Vec<Option<bool>>>>;
 
     const ASKS: &str = "The boat list has two columns. Shall I sort it by name?";
+    const NEXT: &str = "The oars are counted. Shall I delete the old list?";
     const YES: &str = "Yes, by name, and the small boats first.";
     const LOST: &str = "Your answer didn't reach the session: \"Yes, by name, and the small boats first.\"";
 
@@ -1196,7 +1473,7 @@ mod tests {
         let (mut a, d, user) = deciding(|| crate::tell::Level::Decisions);
         let (typed, requests, lines) = (Said::default(), Said::default(), Arc::new(Mutex::new(vec![])));
         let (t, r, l, says) = (typed.clone(), requests.clone(), lines.clone(), there.clone());
-        a.types = Arc::new(move |_: &str, text: &str| {
+        a.types = types_with(move |_: &str, text: &str| {
             t.lock().unwrap().push(text.to_string());
             Ok(())
         });
@@ -1405,7 +1682,7 @@ mod tests {
             let up = slow(&mut s);
             if refused {
                 let types = s.a.types.clone();
-                s.a.types = Arc::new(move |to: &str, text: &str| types(to, text).and_then(|()| bail!("its session is working now")));
+                s.a.types = types_with(move |to: &str, text: &str| types(to, text, &|_: &Value| Ok(())).and_then(|()| bail!("its session is working now")));
             }
             let (q, card) = s.asked(&format!("tw-land150{refused}"));
             std::thread::scope(|t| {
@@ -1432,7 +1709,7 @@ mod tests {
             let (q, _) = s.asked(&format!("tw-land151{other}"));
             s.answer(&q, YES).unwrap();
             if other {
-                waits_on(s.a.the_one(&q, NO, false, |_| panic!("one goes in already")).unwrap_err());
+                waits_on(s.a.the_one(&q, NO, false, |_, _| panic!("one goes in already")).unwrap_err());
             }
             let next = shed(&says(&[Some(false)]));
             restarted(&s, &next, Terminal::Gone);
@@ -1526,7 +1803,7 @@ mod tests {
                 Own::NotTyped => {
                     let t = |state: &str, turn: u64| json!({ "terminal_id": "x", "state": "live", "status": { "state": state }, "turn": turn, "created_ms": 1 });
                     s.a.reply_to(&again, &own(YES), false, Some(t("working", 6))).unwrap();
-                    s.a.types = Arc::new(|_: &str, _: &str| bail!("no terminal"));
+                    s.a.types = types_with(|_: &str, _: &str| bail!("no terminal"));
                     s.a.seen(&q.session, &t("idle", 7), &SessionStatus::Idle);
                     s
                 }
@@ -2151,7 +2428,7 @@ mod tests {
         for (session, finds) in [("tw-land64", is("idle")), ("tw-land63", hc::Lookup::Gone), ("tw-land68", hc::Lookup::Unreachable("too slow".into()))] {
             let mut s = shed(&says(&[Some(false)]));
             let ended = matches!(finds, hc::Lookup::Gone);
-            s.a.types = Arc::new(|_: &str, _: &str| bail!("its terminal didn't take the keys"));
+            s.a.types = types_with(|_: &str, _: &str| bail!("its terminal didn't take the keys"));
             s.a.finds = Arc::new(move |_: &str| finds.clone());
             s.a.arrivals.insist = Duration::from_millis(200);
             let (q, card) = s.asked(session);
@@ -2172,7 +2449,7 @@ mod tests {
     #[test]
     fn a_towers_own_answer_that_isnt_taken_is_no_lost_one_of_the_users() {
         let mut s = shed(&says(&[Some(false)]));
-        s.a.types = Arc::new(|_: &str, _: &str| bail!("its terminal didn't take the keys"));
+        s.a.types = types_with(|_: &str, _: &str| bail!("its terminal didn't take the keys"));
         s.a.waits.words_ms = 60;
         let (q, card) = s.asked("tw-land120");
         let at_work = json!({ "terminal_id": "x", "state": "live", "status": { "state": "working" }, "turn": 4, "created_ms": 1 });
@@ -2202,7 +2479,7 @@ mod tests {
         let at_work = json!({ "terminal_id": "x", "state": "live", "status": { "state": "working" }, "turn": 4, "created_ms": 1 });
         for (n, (then, refused)) in [(Then::TypedThere, true), (Then::TypedThere, false), (Then::AsksElse, true), (Then::AsksElse, false), (Then::Behind, true), (Then::Behind, false), (Then::SeenTo, true), (Then::Open, true)].into_iter().enumerate() {
             let mut s = shed(&says(&[Some(false)]));
-            s.a.types = Arc::new(move |_: &str, _: &str| if refused { bail!("the session works by now") } else { Err(anyhow::Error::new(NotStarted)) });
+            s.a.types = types_with(move |_: &str, _: &str| if refused { bail!("the session works by now") } else { Err(anyhow::Error::new(NotStarted)) });
             let a = s.a.clone();
             s.a.arrivals.by_hand = Arc::new(move |_: &str, _: &str, _: &[Place]| match then {
                 Then::TypedThere => Some(Hand::Theirs),
@@ -2291,7 +2568,7 @@ mod tests {
     fn slow(s: &mut Shed) -> Arc<std::sync::atomic::AtomicBool> {
         let up = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (typed, flag) = (s.typed.clone(), up.clone());
-        s.a.types = Arc::new(move |_: &str, text: &str| {
+        s.a.types = types_with(move |_: &str, text: &str| {
             typed.lock().unwrap().push(text.to_string());
             until(|| flag.load(Ordering::SeqCst));
             Ok(())
@@ -2301,7 +2578,7 @@ mod tests {
 
     fn waits_on(e: anyhow::Error) {
         assert!(e.downcast_ref::<FirstThere>().is_some(), "{e:#}");
-        assert_eq!(e.to_string(), format!("Not sent: your first answer is still on its way into boats: “{YES}” Your new one is on the card in a moment, to send if it should go in too."));
+        assert_eq!(e.to_string(), format!("Not sent: your first answer is still on its way into boats: “{YES}” Your new one comes back on the card; if it doesn't, say it again."));
     }
 
     /// The user answers again while their first answer is still being typed: nothing more is
@@ -2465,7 +2742,7 @@ mod tests {
                 // Seen as it is typed: nothing waits for the turn to end, and yet something is on its way.
                 let (seen, me) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(None::<Asks>)));
                 let (n, m, a, said) = (seen.clone(), me.clone(), at.clone(), there.clone());
-                s.a.types = Arc::new(move |_: &str, _: &str| {
+                s.a.types = types_with(move |_: &str, _: &str| {
                     let asks = m.lock().unwrap().clone().unwrap();
                     n.lock().unwrap().push((asks.answer_waits(&a), asks.answer_on_its_way(&a)));
                     // (From here on its transcript is read: not there yet.)
@@ -2570,7 +2847,7 @@ mod tests {
             let there = says(&[Some(false)]);
             let mut s = shed(&there);
             s.a.arrivals.late = Duration::from_secs(20);
-            s.a.types = Arc::new(move |_: &str, _: &str| Err(not_taken()));
+            s.a.types = types_with(move |_: &str, _: &str| Err(not_taken()));
             let session = format!("tw-land77{waited}");
             let (q, card) = s.asked(&session);
             let from = crate::history::now_ms();
@@ -2592,7 +2869,7 @@ mod tests {
         // they have their words back (whoever pressed reads an error, and its card goes with the next look).
         for (n, hand) in [Hand::Behind, Hand::Theirs].into_iter().enumerate() {
             let mut s = shed(&says(&[Some(false)]));
-            s.a.types = Arc::new(move |_: &str, _: &str| Err(not_taken()));
+            s.a.types = types_with(move |_: &str, _: &str| Err(not_taken()));
             s.a.arrivals.by_hand = Arc::new(move |_: &str, _: &str, _: &[Place]| Some(hand));
             let (q, card) = s.asked(&format!("tw-land78{n}"));
             assert_eq!(s.answer(&q, YES).is_ok(), hand == Hand::Behind);
@@ -2611,7 +2888,7 @@ mod tests {
             let mut s = shed(&says(&[Some(false)]));
             let up = slow(&mut s);
             let types = s.a.types.clone();
-            s.a.types = Arc::new(move |to: &str, text: &str| types(to, text).and_then(|()| bail!("its session is working now")));
+            s.a.types = types_with(move |to: &str, text: &str| types(to, text, &|_: &Value| Ok(())).and_then(|()| bail!("its session is working now")));
             let (q, card) = s.asked(&format!("tw-land79{n}"));
             std::thread::scope(|t| {
                 let first = t.spawn(|| s.answer(&q, YES));
@@ -2640,7 +2917,7 @@ mod tests {
         for (n, (waited, there)) in [(false, Ok(Some(true))), (true, Ok(Some(true))), (false, Err(NoWord)), (false, Ok(None))].into_iter().enumerate() {
             let mut s = shed(&says(&[Some(true)]));
             let types = s.a.types.clone();
-            s.a.types = Arc::new(move |to: &str, text: &str| types(to, text).and_then(|()| bail!("hc send: no answer in time")));
+            s.a.types = types_with(move |to: &str, text: &str| types(to, text, &|_: &Value| Ok(())).and_then(|()| bail!("hc send: no answer in time")));
             s.a.arrivals.there = Arc::new(move |_: &str, _: &str, _: &[Place]| there);
             let session = format!("tw-land174{n}");
             let (q, card) = s.asked(&session);
@@ -2984,11 +3261,11 @@ mod tests {
             let answered = s.typed.clone();
             s.a.finds = Arc::new(move |a: &str| if answered.lock().unwrap().is_empty() { is("idle") } else { look(a) });
             let (types, file) = (s.a.types.clone(), p.clone());
-            s.a.types = Arc::new(move |to: &str, text: &str| {
+            s.a.types = types_with(move |to: &str, text: &str| {
                 if there {
                     came_in(&file, text);
                 }
-                types(to, text)
+                types(to, text, &|_: &Value| Ok(()))
             });
             let (q, card) = s.asked(&format!("tw-land170{n}"));
             let told = s.told();
@@ -3041,7 +3318,7 @@ mod tests {
             let (q, card) = s.asked(&format!("tw-land171{n}"));
             s.answer(&q, YES).unwrap();
             if other {
-                waits_on(s.a.the_one(&q, NO, false, |_| panic!("one goes in already")).unwrap_err());
+                waits_on(s.a.the_one(&q, NO, false, |_, _| panic!("one goes in already")).unwrap_err());
             }
             if back {
                 until(|| s.back(&q, &card));
@@ -3262,13 +3539,14 @@ mod tests {
                 vec![nothing_came()]
             });
             let (a, k, f) = (s.a.clone(), kept.clone(), file.clone());
-            s.a.types = Arc::new(move |_: &str, _: &str| {
+            s.a.types = types_with(move |_: &str, _: &str| {
                 stop(&a, &k, &f);
                 Ok(())
             });
-            let (mut q, _) = s.asked(&session);
+            let (q, _) = s.asked(&session);
             if own {
-                q.id = format!("{}-own", q.id);
+                // (Its card is over by then, and only the answer has the question.)
+                s.a.inner.lock().unwrap().sets.clear();
                 let r = Reply { created_ms: Some(1), turn: Some(4), ..Reply::to(&q, YES, None, &SessionStatus::Working, false, crate::history::now_ms()) };
                 s.a.inner.lock().unwrap().replies.insert(session.clone(), r);
             } else {
@@ -3359,7 +3637,7 @@ mod tests {
     fn words_read_first_and_not_taken_are_told_once() {
         for (n, words) in [YES.to_string(), format!("yes, why not? {} and the oars last", "Paint the pier, then count the boats. ".repeat(8))].into_iter().enumerate() {
             let mut s = shed(&says(&[Some(false)]));
-            s.a.types = Arc::new(|_: &str, _: &str| Err(anyhow::Error::new(NotStarted)));
+            s.a.types = types_with(|_: &str, _: &str| Err(anyhow::Error::new(NotStarted)));
             let session = format!("tw-land18{n}");
             let (q, card) = s.asked(&session);
             let body = json!({ "other": words, "by": "mac" });
@@ -3405,7 +3683,7 @@ mod tests {
             let (q, card) = s.asked(&format!("tw-land19{twice}"));
             let me: Arc<Mutex<Option<Asks>>> = Arc::default();
             let (m, set, w, typed) = (me.clone(), q.id.clone(), words.clone(), Arc::new(Mutex::new(0)));
-            s.a.types = Arc::new(move |_: &str, _: &str| {
+            s.a.types = types_with(move |_: &str, _: &str| {
                 *typed.lock().unwrap() += 1;
                 if twice && *typed.lock().unwrap() == 1 {
                     let a = m.lock().unwrap().clone().unwrap();
@@ -3438,5 +3716,878 @@ mod tests {
             let now: Vec<String> = s.user.lock().unwrap()[told..].to_vec();
             assert!(now.len() == 1 && now[0].contains("and the oars last") && s.back(&q, &card), "twice {twice}: {now:?}");
         }
+    }
+
+    /// A newer answer that stands on its card only, as the first one is there or was lost: the session asks
+    /// something else, or ends, or the PR it asked about is merged, and the card goes. The user has that answer back,
+    /// once. Not when they answered that card since, or dismissed it.
+    #[test]
+    fn a_newer_answer_that_only_its_card_had_comes_back_with_it() {
+        for (n, (first, then)) in [Some(true), Some(false)].into_iter().flat_map(|f| ["asks", "ends", "settled", "answered", "dismissed"].map(|t| (f, t))).enumerate() {
+            let mut s = shed(&says(&[first]));
+            s.a.arrivals.read = Duration::ZERO;
+            let up = slow(&mut s);
+            let session = format!("tw-land190{n}");
+            let (q, card) = s.asked(&session);
+            std::thread::scope(|t| {
+                let one = t.spawn(|| s.answer(&q, YES));
+                until(|| s.typed.lock().unwrap().len() == 1);
+                waits_on(s.a.answer(&q.id, &own(NO), true).unwrap_err());
+                up.store(true, Ordering::SeqCst);
+                one.join().unwrap().unwrap();
+            });
+            until(|| s.back(&q, &card) && s.d.get(&card).unwrap().options.iter().any(|o| o.label == NO) && s.told() == usize::from(first == Some(false)));
+            let told = s.told();
+            let gone = json!({ "turn": 9, "created_ms": 1 });
+            match then {
+                "answered" => drop(s.answer(&q, "By length, then.").unwrap()),
+                "dismissed" => drop(s.a.dismiss(&q.id).unwrap()),
+                _ => {}
+            }
+            if then == "ends" {
+                s.a.seen(&session, &gone, &SessionStatus::Gone);
+            } else if then == "settled" {
+                s.a.settle(&session, &q.id, "PR #12 was merged on GitHub");
+            } else {
+                let mut other = questions::text_set(&session, "boats", "The oars are counted. Shall I list them as well?", "");
+                (other.at_ms, other.created_ms) = (crate::history::now_ms(), Some(1));
+                s.a.asked_after(other, true);
+            }
+            until(|| s.over(&q, &card));
+            nap(120);
+            let line = format!("Your new answer to boats didn't go in: {}.\n\nYou wrote: \"{NO}\"", match then {
+                "ends" => "it has ended",
+                "settled" => "its question is over (PR #12 was merged on GitHub)",
+                _ => "it asks something else by now",
+            });
+            let notes = s.user.lock().unwrap().iter().filter(|l| l.ends_with(&line)).count();
+            assert_eq!(notes, usize::from(["asks", "ends", "settled"].contains(&then)), "{first:?} {then}: {:?}", &s.user.lock().unwrap()[told..]);
+            s.a.seen(&session, &gone, &SessionStatus::Gone);
+            assert_eq!(s.user.lock().unwrap().iter().filter(|l| l.ends_with(&line)).count(), notes, "{first:?} {then}: once");
+        }
+    }
+
+    /// They answered the card since, on which a newer answer of theirs stands, and that one isn't in either: not taken, or
+    /// refused before a key, or the question is over by then. The session goes on by itself: they have the one that stood on
+    /// the card back as well, once.
+    #[test]
+    fn a_newer_answer_comes_back_when_the_one_after_it_isnt_in_either() {
+        const THIRD: &str = "Leave it as it is.";
+        let ways = ["not taken", "refused", "over meanwhile", "refused, over meanwhile", "waits, over by then", "is in", "the same, not taken", "the same, over meanwhile", "not taken, a third"];
+        for (n, (way, then)) in ways.into_iter().flat_map(|w| ["asks", "ends", "settled"].map(|t| (w, t))).enumerate() {
+            let what = format!("{way}, {then}");
+            let last = if way.starts_with("the same") { NO } else { "By length, then." };
+            let mut s = shed(&says(&[Some(false)]));
+            s.a.arrivals.read = Duration::ZERO;
+            let up = slow(&mut s);
+            let session = format!("tw-land195{n}");
+            let (q, card) = s.asked(&session);
+            std::thread::scope(|t| {
+                let one = t.spawn(|| s.answer(&q, YES));
+                until(|| s.typed.lock().unwrap().len() == 1);
+                waits_on(s.a.answer(&q.id, &own(NO), true).unwrap_err());
+                up.store(true, Ordering::SeqCst);
+                one.join().unwrap().unwrap();
+            });
+            until(|| s.back(&q, &card) && s.d.get(&card).unwrap().options.iter().any(|o| o.label == NO) && s.told() == 1);
+            let gone = json!({ "turn": 9, "created_ms": 1 });
+            let goes_on = {
+                let (a, session, q, gone) = (s.a.clone(), session.clone(), q.clone(), gone.clone());
+                move || match then {
+                    "ends" => a.seen(&session, &gone, &SessionStatus::Gone),
+                    "settled" => a.settle(&session, &q.id, "PR #12 was merged on GitHub"),
+                    _ => {
+                        let mut other = questions::text_set(&session, "boats", NEXT, "");
+                        (other.at_ms, other.created_ms) = (crate::history::now_ms(), Some(1));
+                        a.asked_after(other, true);
+                    }
+                }
+            };
+            let (first, a, id) = (goes_on.clone(), s.a.clone(), q.id.clone());
+            s.a.types = types_with(move |_: &str, _: &str| {
+                if way.ends_with("over meanwhile") {
+                    first();
+                }
+                if way.ends_with("a third") {
+                    assert!(a.answer(&id, &own(THIRD), true).unwrap_err().is::<FirstThere>());
+                }
+                if way.starts_with("refused") { bail!("Herdr stopped answering") }
+                if way == "is in" { Ok(()) } else { Err(anyhow::Error::new(NotStarted)) }
+            });
+            if way == "is in" {
+                s.a.arrivals.there = Arc::new(|_: &str, _: &str, _: &[Place]| Ok(Some(true)));
+            }
+            if way.starts_with("waits") {
+                let at_work = json!({ "terminal_id": "x", "state": "live", "status": { "state": "working" }, "turn": 5, "created_ms": 1 });
+                assert_eq!(s.answer_in(&q, last, at_work).unwrap().state.phase, Phase::Queued, "{what}");
+            } else {
+                let _ = s.answer(&q, last);
+            }
+            nap(60);
+            goes_on();
+            nap(120);
+            s.a.seen(&session, &gone, &SessionStatus::Gone);
+            nap(60);
+            let told = s.user.lock().unwrap().clone();
+            let times = |words: &str| told.iter().map(|l| l.matches(words).count()).sum::<usize>();
+            assert_eq!((times(NO), times(THIRD)), (usize::from(way != "is in"), usize::from(way.ends_with("a third"))), "{what}: {told:#?}");
+        }
+    }
+
+    /// An answer was lost, and the look for it begins only as the next one is typed: that look is for the first one. The
+    /// next one is there, a third stood beside it, and the card is open for that.
+    #[test]
+    fn a_look_for_one_answer_never_takes_the_next_one() {
+        let mut s = shed(&says(&[Some(true)]));
+        s.a.arrivals.read = Duration::ZERO;
+        let (q, card) = s.asked("tw-land198");
+        let now = crate::history::now_ms();
+        let first = Going { back_ms: Some(now), ..Going::new(&q.session, Reply::to(&s.a.get(&q.id).unwrap(), YES, None, &SessionStatus::Idle, true, now), YES.into(), now - 1_000) };
+        let (a, id) = (s.a.clone(), q.id.clone());
+        s.a.types = types_with(move |_: &str, _: &str| {
+            assert!(a.answer(&id, &own(NO), true).unwrap_err().is::<FirstThere>());
+            a.look_for(&first, None);
+            nap(60);
+            Ok(())
+        });
+        s.answer(&q, "By length, then.").unwrap();
+        until(|| s.back(&q, &card));
+        nap(60);
+        assert!(s.back(&q, &card) && s.d.get(&card).unwrap().options.iter().any(|o| o.label == NO), "{:?}", s.d.get(&card));
+    }
+
+    /// A newer answer in the words that the card offers already is their word all the same, and comes back.
+    #[test]
+    fn a_newer_answer_in_the_cards_own_words_comes_back_too() {
+        let s = shed(&says(&[Some(false)]));
+        let (q, _) = s.asked("tw-land197");
+        let offered = "Go ahead with what you proposed.";
+        s.a.inner.lock().unwrap().sets.iter_mut().for_each(|x| offer_again(x, offered, "it is the usual way"));
+        let now = crate::history::now_ms();
+        let g = Going::new(&q.session, Reply::to(&s.a.get(&q.id).unwrap(), YES, None, &SessionStatus::Idle, true, now), YES.into(), now);
+        let g = Going { also: Some(offered.into()), back_ms: Some(now), ..g };
+        keep(&mut s.a.inner.lock().unwrap(), g.clone());
+        s.a.card_back(&g, Some(offered), now, "didn't reach the session", "didn't reach it", Reopened::Lost);
+        s.a.settle(&q.session, &q.id, "PR #12 was merged on GitHub");
+        let told = s.user.lock().unwrap().clone();
+        assert_eq!(told.iter().filter(|l| l.ends_with(&format!("You wrote: \"{offered}\""))).count(), 1, "{told:#?}");
+    }
+
+    /// They answer from a card as it was a moment before the newer answer stood on it, or before it was even open again, or
+    /// from one that offers those words by itself: the newer one goes with that answer all the same, and comes back once
+    /// when it isn't in and the question is over. With one more answer in between, both do.
+    #[test]
+    fn what_stood_beside_an_answer_goes_with_the_next_one() {
+        const OFFERED: &str = "Go ahead with what you proposed.";
+        // ("straight": given before the first one was, so that nobody looks for that one before this goes in.)
+        let ways = [
+            "waits",
+            "not taken",
+            "not taken, straight",
+            "over meanwhile",
+            "refused, over meanwhile",
+            "at work by then",
+            "not taken twice",
+            "not taken twice, straight",
+            "over at the next start",
+            "never given",
+        ];
+        for (n, (way, card)) in ways.into_iter().flat_map(|w| ["read before", "not open yet", "offers it", "has it alone"].map(|c| (w, c))).enumerate() {
+            let what = format!("{way}, {card}");
+            let newer = if card == "offers it" { OFFERED } else { NO };
+            let mut s = shed(&says(&[Some(false)]));
+            (s.a.arrivals.read, s.a.arrivals.within) = (Duration::ZERO, Duration::from_millis(20));
+            let session = format!("tw-land199{n}");
+            let (q, _) = s.asked(&session);
+            if card == "offers it" {
+                s.a.inner.lock().unwrap().sets.iter_mut().for_each(|x| offer_again(x, OFFERED, "it is the usual way"));
+            }
+            let read = s.a.get(&q.id).unwrap();
+            let now = crate::history::now_ms();
+            let g = Going::new(&session, Reply::to(&read, YES, None, &SessionStatus::Idle, true, now), YES.into(), now);
+            let g = Going { also: Some(newer.into()), back_ms: Some(now), ..g };
+            keep(&mut s.a.inner.lock().unwrap(), g.clone());
+            if card != "not open yet" {
+                s.a.card_back(&g, Some(newer), now, "didn't reach the session", "didn't reach it", Reopened::Lost);
+            }
+            if card == "has it alone" {
+                s.a.inner.lock().unwrap().going.clear();
+            }
+            let goes_on = {
+                let (a, session) = (s.a.clone(), session.clone());
+                move || {
+                    let mut other = questions::text_set(&session, "boats", NEXT, "");
+                    (other.at_ms, other.created_ms) = (crate::history::now_ms(), Some(1));
+                    a.asked_after(other, true);
+                }
+            };
+            let over = goes_on.clone();
+            s.a.types = types_with(move |_: &str, _: &str| {
+                if way.ends_with("over meanwhile") {
+                    over();
+                }
+                match way {
+                    "at work by then" => Err(AtWork("boats".into()).into()),
+                    "refused, over meanwhile" => bail!("Herdr stopped answering"),
+                    _ => Err(anyhow::Error::new(NotStarted)),
+                }
+            });
+            let answer = |words: &str| {
+                if !way.ends_with("straight") {
+                    assert!(s.a.first_answer_first(&read, &own(words)).unwrap().is_none(), "{what}");
+                }
+                if way == "never given" {
+                    return;
+                }
+                let state = if way == "waits" { "working" } else { "idle" };
+                let _ = s.a.reply_to(&read, &own(words), true, Some(json!({ "terminal_id": "x", "state": "live", "status": { "state": state }, "turn": 5, "created_ms": 1 })));
+            };
+            answer("By length, then.");
+            if way.contains("twice") {
+                until(|| s.a.get(&q.id).is_some_and(|s| s.state.phase == Phase::Open));
+                answer("Leave it as it is.");
+            }
+            nap(60);
+            let next = shed(&says(&[Some(false)]));
+            if way.ends_with("start") {
+                restarted(&s, &next, Terminal::Gone);
+            } else {
+                goes_on();
+                nap(60);
+                s.a.seen(&session, &json!({ "turn": 9, "created_ms": 1 }), &SessionStatus::Gone);
+            }
+            nap(120);
+            let told = [s.user.lock().unwrap().clone(), next.user.lock().unwrap().clone()].concat();
+            let times = |words: &str| told.iter().map(|l| l.matches(words).count()).sum::<usize>();
+            assert_eq!(times(newer), 1, "{what}: {told:#?}");
+            // (One that is refused with an error is still in the field it was typed in.)
+            assert!(way == "never given" || way.starts_with("refused") || times("By length, then.") > 0, "{what}: {told:#?}");
+            assert!(!way.contains("twice") || times("Leave it as it is.") > 0, "{what}: {told:#?}");
+        }
+    }
+
+    /// What an answer has the place of is said with it, or once its card came back; not once it is in. At a start it is
+    /// said once as well when they gave those very words again since.
+    #[test]
+    fn what_an_answer_had_the_place_of_is_said_once() {
+        let s = shed(&says(&[Some(false)]));
+        let (q, _) = s.asked("tw-land200");
+        let now = crate::history::now_ms();
+        let mut r = Reply::to(&s.a.get(&q.id).unwrap(), YES, None, &SessionStatus::Idle, true, now);
+        r.has_the_place_of(&[NO.into(), YES.into(), NO.into()]);
+        let g = Going::new(&q.session, r, YES.into(), now);
+        let back = Going { back_ms: Some(now), ..g.clone() };
+        assert_eq!((g.stood_with().len(), back.stood_with()), (0, vec![NO.to_string()]));
+        assert_eq!(Going { told_ms: Some(now), ..back.clone() }.stood_with().len(), 0);
+        keep(&mut s.a.inner.lock().unwrap(), Going { also: Some(NO.into()), ..back });
+        let next = shed(&says(&[Some(false)]));
+        restarted(&s, &next, Terminal::Gone);
+        nap(120);
+        let told = next.user.lock().unwrap().clone();
+        assert_eq!(told.iter().map(|l| l.matches(NO).count()).sum::<usize>(), 1, "{told:#?}");
+    }
+
+    /// The same over a restart, when the session is gone by then: what stood on the card comes back, once, whether the
+    /// answer before it is still noted or not. With an answer on its way that isn't there either, one note has both.
+    #[test]
+    fn a_start_gives_back_what_stood_on_a_card_whose_session_is_gone() {
+        for (n, how) in ["noted", "no more", "answered, on its way"].into_iter().enumerate() {
+            let mut s = shed(&says(&[Some(false)]));
+            (s.a.arrivals.within, s.a.waits.card_ms) = (Duration::from_secs(30), 30_000);
+            let (q, _) = s.asked(&format!("tw-land196{n}"));
+            let now = crate::history::now_ms();
+            let g = Going::new(&q.session, Reply::to(&s.a.get(&q.id).unwrap(), YES, None, &SessionStatus::Idle, true, now), YES.into(), now);
+            let g = Going { also: Some(NO.into()), back_ms: Some(now), ..g };
+            keep(&mut s.a.inner.lock().unwrap(), g.clone());
+            s.a.card_back(&g, Some(NO), now, "didn't reach the session", "didn't reach it", Reopened::Lost);
+            if how == "no more" {
+                s.a.drop_going(&g);
+            } else if how.starts_with("answered") {
+                s.answer(&q, "By length, then.").unwrap();
+            }
+            let next = shed(&says(&[Some(false)]));
+            restarted(&s, &next, Terminal::Gone);
+            nap(150);
+            let told = next.user.lock().unwrap().clone();
+            let line = if how.starts_with("answered") {
+                format!("Your reply to boats didn't go in: it has ended.\n\nYou wrote: \"By length, then.\"\n\nOn its card before that: \"{NO}\"")
+            } else {
+                format!("Your new answer to boats didn't go in: it has ended.\n\nYou wrote: \"{NO}\"")
+            };
+            assert!(told.len() == 1 && told[0].ends_with(&line), "{how}: {told:#?}");
+        }
+    }
+
+    /// The first answer was lost, and comes late while a newer one stands on its card (the tower sees it there, or
+    /// its session says that it works on those words): that stays open for the newer one. The first one given once
+    /// more is their newest word: the card is over.
+    /// The first answer is seen there, and before its card is open for the newer one the user gives the first once
+    /// more: that is their newest word. The card is over, and stays so.
+    #[test]
+    fn the_first_answer_given_again_as_it_is_found_is_the_last_word() {
+        let there = says(&[Some(false)]);
+        let mut s = shed(&there);
+        (s.a.arrivals.late, s.a.arrivals.read) = (Duration::from_secs(20), Duration::ZERO);
+        let up = slow(&mut s);
+        type Then = Box<dyn FnOnce() + Send>;
+        let (then, asked): (Arc<Mutex<Option<Then>>>, _) = (Arc::default(), s.a.requested.clone());
+        let t = then.clone();
+        // (Between the two steps of the look that finds it.)
+        s.a.requested = Arc::new(move |to: &str, words: &str, at: u64| {
+            asked(to, words, at);
+            let then = t.lock().unwrap().take();
+            then.into_iter().for_each(|f| f());
+        });
+        let (q, card) = s.asked("tw-land210");
+        std::thread::scope(|t| {
+            let one = t.spawn(|| s.answer(&q, YES));
+            until(|| s.typed.lock().unwrap().len() == 1);
+            waits_on(s.a.answer(&q.id, &own(NO), true).unwrap_err());
+            up.store(true, Ordering::SeqCst);
+            one.join().unwrap().unwrap();
+        });
+        until(|| s.back(&q, &card));
+        let (a, id, said) = (s.a.clone(), q.id.clone(), Arc::new(Mutex::new(None)));
+        let to = said.clone();
+        *then.lock().unwrap() = Some(Box::new(move || *to.lock().unwrap() = Some(a.answer(&id, &own(YES), true).is_ok())));
+        *there.lock().unwrap() = vec![Some(true)];
+        until(|| said.lock().unwrap().is_some());
+        nap(100);
+        assert_eq!((*said.lock().unwrap(), s.over(&q, &card), s.typed.lock().unwrap().clone()), (Some(true), true, vec![YES.to_string()]));
+    }
+
+    #[test]
+    fn a_late_first_answer_leaves_the_card_open_for_the_newer_one() {
+        for how in ["seen", "said", "again"] {
+            let there = says(&[Some(false)]);
+            let mut s = shed(&there);
+            (s.a.arrivals.late, s.a.arrivals.read) = (Duration::from_secs(20), Duration::ZERO);
+            let up = slow(&mut s);
+            let session = format!("tw-land200{how}");
+            let (q, card) = s.asked(&session);
+            std::thread::scope(|t| {
+                let one = t.spawn(|| s.answer(&q, YES));
+                until(|| s.typed.lock().unwrap().len() == 1);
+                waits_on(s.a.answer(&q.id, &own(NO), true).unwrap_err());
+                up.store(true, Ordering::SeqCst);
+                one.join().unwrap().unwrap();
+            });
+            until(|| s.back(&q, &card) && s.told() == 1);
+            if how != "seen" {
+                // (Whoever looks for it sees nothing: it is heard of otherwise.)
+                nap(50);
+            }
+            match how {
+                "seen" => *there.lock().unwrap() = vec![Some(true)],
+                "said" => assert!(s.a.said_there(&crate::daemon::typed::Whose::Tower("reply".into()), &session, YES, Some(6), crate::history::now_ms())),
+                _ => {
+                    *there.lock().unwrap() = vec![Some(true)];
+                    s.answer(&q, YES).unwrap();
+                    until(|| s.over(&q, &card));
+                    nap(100);
+                    assert_eq!((s.typed.lock().unwrap().clone(), s.told()), (vec![YES.to_string()], 1), "nothing is typed twice, nor given back");
+                    continue;
+                }
+            }
+            until(|| s.requests.lock().unwrap().len() == 1 && s.a.waits_for_another(&q.id));
+            nap(100);
+            assert!(s.back(&q, &card) && s.d.get(&card).unwrap().options.iter().any(|o| o.label == NO), "{how}");
+            s.answer(&q, NO).unwrap();
+            assert_eq!(s.typed.lock().unwrap().clone(), [YES, NO], "{how}");
+        }
+    }
+
+    /// Two answers in the same moment, from two places, and the session is at work: one waits for it. The other
+    /// was told that it waits as well, and comes back to them.
+    #[test]
+    fn two_answers_that_wait_at_once_lose_neither() {
+        for (n, (second, back)) in [(NO, 1), ("yes, by name,  and the small boats first.", 0)].into_iter().enumerate() {
+            let s = shed(&says(&[Some(true)]));
+            let session = format!("tw-land210{n}");
+            let (q, _) = s.asked(&session);
+            let at_work = json!({ "terminal_id": "x", "state": "live", "status": { "state": "working" }, "turn": 4, "created_ms": 1 });
+            // (The first one waits already, and its card doesn't say so yet.)
+            let first = Reply::to(&s.a.get(&q.id).unwrap(), YES, Some(&at_work), &SessionStatus::Working, true, crate::history::now_ms());
+            s.a.inner.lock().unwrap().replies.insert(session.clone(), first);
+            assert_eq!(s.answer_in(&q, second, at_work).unwrap().state.phase, Phase::Queued);
+            assert_eq!(s.told(), back);
+            if back == 1 {
+                assert!(s.user.lock().unwrap()[0].ends_with(&format!("Your reply to boats didn't go in: another answer to the same question took its place.\n\nYou wrote: \"{YES}\"")), "{:?}", s.user.lock().unwrap());
+            }
+            assert_eq!(s.a.waiting_answers().len(), 1);
+        }
+    }
+
+    /// `session` asks `NEXT` at the end of another turn; `card`: its card is up already.
+    fn asks_next(a: &Asks, session: &str, card: bool, last: &Mutex<String>) {
+        *last.lock().unwrap() = NEXT.into();
+        if card {
+            let mut o = questions::text_set(session, "boats", NEXT, "");
+            (o.at_ms, o.created_ms) = (crate::history::now_ms(), Some(1));
+            a.asked_after(o, true);
+        }
+    }
+
+    /// A session whose last message is `last`, whatever the cards say.
+    fn said_by(s: &mut Shed, first: &str) -> Arc<Mutex<String>> {
+        let last = Arc::new(Mutex::new(first.to_string()));
+        let l = last.clone();
+        s.a.arrivals.said = Arc::new(move |_: &Look| match l.lock().unwrap().as_str() {
+            "" => Latest::Unread,
+            "…" => Latest::NotYet,
+            said => Latest::Said(said.into()),
+        });
+        last
+    }
+
+    /// The session asks its next question while the answer to this one is on its way, whether that has a card already
+    /// or not: not a key goes in. The user has their words back and reads why, never that it is answered; the next
+    /// question stays theirs. The same for a tower's own answer, which is nothing for the user.
+    #[test]
+    fn an_answer_never_goes_in_under_the_next_question() {
+        let places = ["as its terminal is looked at", "as its transcript's end is noted", "as its terminal is waited for", "at work by then"];
+        for (n, place) in places.into_iter().enumerate() {
+            for (card, theirs) in [(true, true), (false, true), (true, false), (false, false)] {
+                // (One that is to wait is held against the cards; what its session says then is looked at when it goes in.)
+                if n == 3 && !card {
+                    continue;
+                }
+                let what = format!("{place}, its card up: {card}, the user's: {theirs}");
+                let mut s = shed(&says(&[Some(true)]));
+                let last = said_by(&mut s, ASKS);
+                let session = format!("tw-next{n}{card}{theirs}");
+                let slot: Arc<Mutex<Option<Asks>>> = Arc::default();
+                let next = {
+                    let (slot, session) = (slot.clone(), session.clone());
+                    move || {
+                        if let Some(a) = slot.lock().unwrap().take() {
+                            asks_next(&a, &session, card, &last);
+                        }
+                    }
+                };
+                match n {
+                    0 | 3 => {
+                        s.a.finds = Arc::new(move |_: &str| {
+                            next();
+                            is(if n == 0 { "idle" } else { "working" })
+                        })
+                    }
+                    1 => {
+                        s.a.arrivals.places = Arc::new(move |_: &str| {
+                            next();
+                            vec![nothing_came()]
+                        })
+                    }
+                    _ => {
+                        let typed = s.typed.clone();
+                        s.a.types = Arc::new(move |_: &str, text: &str, still: Still| {
+                            next();
+                            still(&Value::Null)?;
+                            typed.lock().unwrap().push(text.into());
+                            Ok(())
+                        })
+                    }
+                }
+                let (q, _) = s.asked(&session);
+                let told = s.told();
+                *slot.lock().unwrap() = Some(s.a.clone());
+                let set = s.a.get(&q.id).unwrap();
+                let e = if theirs { s.a.answer(&q.id, &own(YES), true) } else { s.a.reply(&set, &own(YES), false) };
+                let e = e.map(|set| set.state.phase).expect_err(&what);
+                assert!(slot.lock().unwrap().is_none(), "{what}: this test shows nothing");
+                assert!(s.typed.lock().unwrap().is_empty(), "{what}: {:?}", s.typed.lock().unwrap());
+                let read = format!("{e:#}");
+                assert!(read.starts_with("Nothing was typed: ") && read.contains("boats asks something else by now") && !read.contains("answered"), "{what}: {read}");
+                assert_eq!((heard(&read), e.is::<Late>()), (theirs, !theirs), "{what}: {read}");
+                let now: Vec<String> = s.user.lock().unwrap()[told..].iter().filter(|t| t.contains(YES)).cloned().collect();
+                assert_eq!(now.len(), usize::from(theirs), "{what}: {now:?}");
+                assert!(now.iter().all(|t| t.contains("Your reply to boats didn't go in: it asks something else by now.")), "{what}: {now:?}");
+                // Nothing of it is left to go in later, and the next question is as it was.
+                nap(60);
+                assert_eq!((s.looked_for(), s.a.waiting_answers().len(), s.requests.lock().unwrap().len()), (0, 0, 0), "{what}");
+                if card {
+                    let open: Vec<_> = s.a.list().iter().map(|x| (x.detail.clone(), x.state.phase.clone())).collect();
+                    assert_eq!(open, [(NEXT.to_string(), Phase::Open)], "{what}");
+                }
+            }
+        }
+    }
+
+    /// An answer that waited for its session's turn to end: goes in when that turn asked nothing, and not under
+    /// another question, whoever's it is; whoever gave it has the words back. While what the turn said isn't known,
+    /// it waits on; when nobody can tell, its card is open again with the words.
+    #[test]
+    fn an_answer_that_waited_is_held_against_what_the_turn_said() {
+        let at_work = json!({ "terminal_id": "x", "state": "live", "status": { "state": "working" }, "turn": 4, "created_ms": 1 });
+        let rests = || json!({ "turn": 5, "created_ms": 1, "status_ms": crate::history::now_ms() });
+        for (n, (said, card)) in [("The oars are counted.", false), (NEXT, false), (NEXT, true), ("", false), ("…", false), (ASKS, false)].into_iter().enumerate() {
+            for theirs in [true, false] {
+                let what = format!("\"{said}\", its card up: {card}, the user's: {theirs}");
+                let mut s = shed(&says(&[Some(true)]));
+                let last = said_by(&mut s, ASKS);
+                let towers: Said = Arc::default();
+                let t = towers.clone();
+                s.a.brain = Arc::new(move |line: &str| t.lock().unwrap().push(line.into()));
+                let session = format!("tw-wnext{n}{theirs}");
+                let (q, card_id) = s.asked(&session);
+                assert_eq!(s.a.reply_to(&s.a.get(&q.id).unwrap(), &own(YES), theirs, Some(at_work.clone())).unwrap().state.phase, Phase::Queued, "{what}");
+                (*last.lock().unwrap()) = said.into();
+                if card {
+                    asks_next(&s.a, &session, true, &last);
+                }
+                let (told, heard) = (s.told(), towers.lock().unwrap().len());
+                s.a.seen(&session, &rests(), &SessionStatus::Idle);
+                nap(60);
+                let typed = s.typed.lock().unwrap().clone();
+                let to_user: Vec<String> = s.user.lock().unwrap()[told..].iter().filter(|t| t.contains(YES)).cloned().collect();
+                let to_tower: Vec<String> = towers.lock().unwrap()[heard..].iter().filter(|t| t.contains(YES)).cloned().collect();
+                let waits = s.a.waiting_answers().len();
+                match said {
+                    NEXT => {
+                        assert_eq!((typed.len(), waits, to_user.len(), to_tower.len()), (0, 0, usize::from(theirs), usize::from(!theirs)), "{what}: {to_user:?} {to_tower:?}");
+                        assert!(to_user.iter().chain(&to_tower).all(|t| t.contains("it asks something else by now")), "{what}: {to_user:?} {to_tower:?}");
+                        assert!(!s.back(&q, &card_id), "{what}");
+                    }
+                    "" => {
+                        assert_eq!((typed.len(), waits), (0, 0), "{what}");
+                        assert!(s.back(&q, &card_id), "{what}: its card isn't open again");
+                        assert_eq!((to_user.len(), to_tower.len()), (usize::from(theirs), usize::from(!theirs)), "{what}: {to_user:?} {to_tower:?}");
+                    }
+                    "…" => {
+                        assert_eq!((typed.len(), waits, to_user.len() + to_tower.len()), (0, 1, 0), "{what}");
+                        *last.lock().unwrap() = "The oars are counted.".into();
+                        s.a.seen(&session, &rests(), &SessionStatus::Idle);
+                        nap(60);
+                        assert_eq!((s.typed.lock().unwrap().len(), s.a.waiting_answers().len()), (1, 0), "{what}");
+                    }
+                    _ => assert_eq!((typed, waits, to_user.len() + to_tower.len()), (vec![format!("About \"{}\": {YES}", q.title)], 0, 0), "{what}"),
+                }
+            }
+        }
+    }
+
+    /// Its session said something else since, and no rule of words sees a question in that. The answer goes in at once,
+    /// and says what it answers: a yes alone would be one to what stands there last. Whatever it says, whoever gave it;
+    /// a command stays one, and one under its own question goes in as it is. It is looked for as it was typed, and is
+    /// in the file so before its first key.
+    #[test]
+    fn an_answer_names_its_question_when_other_words_stand_last() {
+        let row = "The table has a row for each boat, with its length and its colour. ".repeat(14);
+        let far_up = format!("The oars are counted. Shall I delete the old list?\n\n{row}");
+        // (None of these is a question by the rules. Should one be some day, its answer is refused, and another belongs here.)
+        let others = [
+            "The oars are counted.",
+            "The oars are counted. Say yes, and I delete the old list.",
+            "The oars are counted. With a yes from here the old list goes.",
+            "The oars are counted. Type yes to delete the old list.",
+            "Die Ruder sind gezählt. Bei Ja lösche ich die alte Liste.",
+            far_up.as_str(),
+        ];
+        let named = |words: &str| format!("About \"Shall I sort it by name?\": {words}");
+        let by_length = json!({ "options": [], "other": "By length, the small ones first." });
+        let answers = [json!({ "options": [], "other": "Yes" }), by_length, json!({ "options": [], "other": "/compact" })];
+        for (n, last) in others.into_iter().chain([ASKS]).enumerate() {
+            for (k, choice) in answers.iter().enumerate() {
+                for theirs in [true, false] {
+                    let words = choice["other"].as_str().unwrap();
+                    let what = format!("{words:?} after {:?}, the user's: {theirs}", last.chars().take(80).collect::<String>());
+                    let mut s = shed(&says(&[Some(true)]));
+                    let _last = said_by(&mut s, last);
+                    let looked: Said = Arc::default();
+                    let l = looked.clone();
+                    s.a.arrivals.there = Arc::new(move |_: &str, typed: &str, _: &[Place]| {
+                        l.lock().unwrap().push(typed.to_string());
+                        Ok(Some(true))
+                    });
+                    let dir = tmp("names-it");
+                    let file = dir.0.join("questions.json");
+                    s.a.store = Some(Arc::new((file.clone(), Mutex::new(()))));
+                    let (kept, typed) = (Said::default(), s.typed.clone());
+                    let in_file = kept.clone();
+                    s.a.types = Arc::new(move |_: &str, text: &str, still: Still| {
+                        still(&Value::Null)?;
+                        in_file.lock().unwrap().extend(Saved::load(&file).going.iter().map(|g| g.typed.clone()));
+                        typed.lock().unwrap().push(text.into());
+                        Ok(())
+                    });
+                    let (q, _) = s.asked(&format!("tw-names{n}{k}{theirs}"));
+                    let told = s.told();
+                    let answer = [Answer { tab: 0, choice: choice.clone(), attachments: vec![] }];
+                    let done = if theirs { s.a.answer(&q.id, &answer, true) } else { s.a.reply(&s.a.get(&q.id).unwrap(), &answer, false) };
+                    assert_eq!(done.map(|d| (d.state.phase, d.answered_with)).map_err(|e| format!("{e:#}")), Ok((Phase::Answered, words.to_string())), "{what}");
+                    let goes = if last == ASKS || words.starts_with('/') { words.to_string() } else { named(words) };
+                    assert_eq!((s.typed.lock().unwrap().clone(), kept.lock().unwrap().clone()), (vec![goes.clone()], vec![goes.clone()]), "{what}");
+                    until(|| s.looked_for() == 0);
+                    assert!(looked.lock().unwrap().iter().all(|t| *t == goes) && looked.lock().unwrap().is_empty() != theirs, "{what}: {:?}", looked.lock().unwrap());
+                    assert_eq!(s.told(), told, "{what}");
+                }
+            }
+        }
+    }
+
+    /// The question still stands there: its answer goes in at once, on one look. (On two when background work reported
+    /// back since: it says what it answers then.) When nobody can tell what stands there, nothing is typed: the card is
+    /// open with the words, and says so once. While the turn's end isn't known yet, the answer waits for that by itself.
+    #[test]
+    fn an_answer_goes_in_at_once_while_its_question_stands_there() {
+        for (n, said) in [ASKS, "The oars are counted.", "", "…"].into_iter().enumerate() {
+            let mut s = shed(&says(&[Some(true)]));
+            let _last = said_by(&mut s, said);
+            let looks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (l, look) = (looks.clone(), s.a.arrivals.said.clone());
+            s.a.arrivals.said = Arc::new(move |x: &Look| {
+                l.fetch_add(1, Ordering::SeqCst);
+                look(x)
+            });
+            let (q, card) = s.asked(&format!("tw-stands{n}"));
+            let told = s.told();
+            let r = s.a.answer(&q.id, &own(YES), true).map(|set| set.state.phase).map_err(|e| format!("{e:#}"));
+            assert_eq!(looks.load(Ordering::SeqCst), if said == "The oars are counted." { 2 } else { 1 }, "{said}");
+            if said.is_empty() {
+                // (A tower's own then: its question is the user's from now on.)
+                let (q, card) = s.asked("tw-stands-own");
+                let e = s.a.reply(&s.a.get(&q.id).unwrap(), &own(YES), false).unwrap_err();
+                assert!(!e.is::<Late>() && format!("{e:#}").contains("can't be read"), "{e:#}");
+                assert_eq!(s.d.get(&card).unwrap().state, crate::decisions::State::Open);
+            }
+            let typed = s.typed.lock().unwrap().len();
+            match said {
+                "" => {
+                    let e = r.unwrap_err();
+                    assert!(typed == 0 && heard(&e) && e.contains("what boats said last can't be read") && !e.contains("answered"), "{e}");
+                    until(|| s.back(&q, &card) && s.told() == told + 1);
+                    let now = s.d.get(&card).unwrap();
+                    assert!(now.options.iter().any(|o| o.label == YES) && now.again.as_ref().unwrap().why.contains("can't be read"), "{:?} {:?}", now.options, now.again);
+                }
+                "…" => assert_eq!((r, typed, s.a.waiting_answers().len(), s.told()), (Ok(Phase::Queued), 0, 1, told)),
+                _ => assert_eq!((r, typed, s.told()), (Ok(Phase::Answered), 1, told), "{said}"),
+            }
+        }
+    }
+
+    /// Nobody can tell what stands there, and the user answered once more on the card meanwhile: it is open with both.
+    #[test]
+    fn both_answers_are_on_the_card_when_nobody_can_tell_what_stands_there() {
+        let s = shed(&says(&[Some(true)]));
+        let (q, card) = s.asked("tw-both");
+        let now = crate::history::now_ms();
+        let reply = Reply::to(&s.a.get(&q.id).unwrap(), YES, None, &SessionStatus::Idle, true, now);
+        let g = Going { also: Some("Oil them as well.".into()), typing: true, ..Going::new("tw-both", reply, YES.into(), now) };
+        keep(&mut s.a.inner.lock().unwrap(), g.clone());
+        let told = s.told();
+        assert!(s.a.not_asked(&g, &NotAsked::Unread { who: "boats".into() }, false).is_err());
+        let now = s.d.get(&card).unwrap();
+        assert!(s.back(&q, &card) && [YES, "Oil them as well."].iter().all(|w| now.options.iter().any(|o| o.label == *w)), "{:?}", now.options);
+        assert_eq!(s.told(), told + 1);
+    }
+
+    /// What the user typed is somewhere, whatever happens at once: in its session, on an open card, waiting, or told
+    /// back to them; or whoever sent it reads that it isn't in. Many orders: answers from two places, the session at work
+    /// and at rest, a typing that isn't taken or fails, looks that say nothing, a take-back, another question, the end.
+    #[test]
+    fn every_word_of_the_users_is_somewhere() {
+        let seeds = std::env::var("HERDER_TOWER_STORM").ok().and_then(|s| s.parse().ok()).unwrap_or(48u64);
+        let from = std::env::var("HERDER_TOWER_STORM_FROM").ok().and_then(|s| s.parse().ok()).unwrap_or(1u64);
+        let all: Vec<u64> = (from..from + seeds).collect();
+        let lost: Mutex<Vec<String>> = Mutex::new(vec![]);
+        std::thread::scope(|t| {
+            for part in all.chunks(all.len().div_ceil(12)) {
+                let lost = &lost;
+                t.spawn(move || part.iter().for_each(|n| lost.lock().unwrap().extend(storm(*n))));
+            }
+        });
+        let lost = lost.into_inner().unwrap();
+        assert!(lost.is_empty(), "{} of {seeds}:\n{}", lost.len(), lost.join("\n"));
+    }
+
+    /// Orders in which a second answer stands on the card, the one after it isn't in either, and the question is over (the
+    /// first three); in which the next answer is given as the look for the first begins (two); and in which a third one is
+    /// given from the card as it was before the second stood on it (four). (Each kind has a test that forces it, too.)
+    #[test]
+    fn these_orders_lose_no_word() {
+        let lost: Vec<String> = std::thread::scope(|t| {
+            let runs: Vec<_> = [410, 683, 1078, 2855, 4125, 9199, 10147, 10427, 10822].map(|seed| t.spawn(move || (0..3).flat_map(|_| storm(seed)).collect::<Vec<_>>())).into();
+            runs.into_iter().flat_map(|r| r.join().unwrap()).collect()
+        });
+        assert!(lost.is_empty(), "{}", lost.join("\n"));
+    }
+
+    /// A small random order, the same for the same seed.
+    struct Dice(Mutex<u64>);
+
+    impl Dice {
+        fn below(&self, n: u64) -> u64 {
+            let mut x = self.0.lock().unwrap();
+            *x ^= *x << 13;
+            *x ^= *x >> 7;
+            *x ^= *x << 17;
+            (*x >> 11) % n
+        }
+    }
+
+    thread_local! {
+        /// Whether the last look of this thread found other words than the question, that ask nothing.
+        static OTHER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// One order of things; what was lost in it.
+    fn storm(seed: u64) -> Vec<String> {
+        let dice = |n: u64| Dice(Mutex::new((seed * 1_000 + n).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1));
+        let mut s = shed(&says(&[Some(false)]));
+        let session = format!("tw-storm{seed}");
+        let (working, over) = (Arc::new(std::sync::atomic::AtomicBool::new(seed % 2 == 0)), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let arrived: Said = Arc::default();
+        let log: Said = Arc::default();
+        // Whether it asks something else by now; and what was typed although it did so before the last look at it, or
+        // typed bare after other words.
+        let (asks_else, under_another) = (Arc::new(std::sync::atomic::AtomicBool::new(false)), Said::default());
+        let note = |l: &Said, what: String| l.lock().unwrap().push(what);
+        (s.a.arrivals.within, s.a.arrivals.late, s.a.arrivals.insist, s.a.waits.card_ms) = (Duration::from_millis(30), Duration::from_millis(60), Duration::from_millis(20), 8);
+        {
+            let (d, a, t, w, l) = (dice(1), arrived.clone(), s.typed.clone(), working.clone(), log.clone());
+            let (asks, bad) = (asks_else.clone(), under_another.clone());
+            s.a.types = Arc::new(move |_: &str, text: &str, still: Still| {
+                nap(d.below(6));
+                let before = asks.load(Ordering::SeqCst);
+                if let Err(e) = still(&Value::Null) {
+                    note(&l, format!("not typed, {e:#}: {text}"));
+                    return Err(e);
+                }
+                if before || OTHER.get() && !text.starts_with("About \"") {
+                    bad.lock().unwrap().push(text.to_string());
+                }
+                if w.load(Ordering::SeqCst) && d.below(3) > 0 {
+                    note(&l, format!("not typed, at work: {text}"));
+                    return Err(AtWork("x".into()).into());
+                }
+                t.lock().unwrap().push(text.to_string());
+                let what = d.below(10);
+                note(&l, format!("typed ({what}): {text}"));
+                match what {
+                    0 | 1 => Ok(()),
+                    2 => Err(anyhow::Error::new(NotStarted).context("the session took neither")),
+                    3 => bail!("Herdr stopped answering"),
+                    n => {
+                        a.lock().unwrap().push(text.to_string());
+                        w.store(true, Ordering::SeqCst);
+                        if n == 4 { bail!("Herdr stopped answering after it") } else { Ok(()) }
+                    }
+                }
+            });
+            let (d, a) = (dice(2), arrived.clone());
+            s.a.arrivals.there = Arc::new(move |_: &str, text: &str, _: &[Place]| {
+                nap(d.below(3));
+                if d.below(12) == 0 { Err(NoWord) } else { Ok(Some(a.lock().unwrap().iter().any(|x| x == text))) }
+            });
+            let (d, asks) = (dice(3), asks_else.clone());
+            s.a.arrivals.said = Arc::new(move |_: &Look| {
+                let n = d.below(8);
+                OTHER.set(n >= 4);
+                match n {
+                    0 => Latest::NotYet,
+                    _ if asks.load(Ordering::SeqCst) => Latest::Said(NEXT.into()),
+                    n => Latest::Said(if n < 4 { ASKS } else { "The oars are counted." }.into()),
+                }
+            });
+            let (w, o) = (working.clone(), over.clone());
+            s.a.finds = Arc::new(move |_: &str| match () {
+                _ if o.load(Ordering::SeqCst) => hc::Lookup::Gone,
+                _ => hc::Lookup::Found(json!({ "terminal_id": "x", "state": "live", "status": { "state": if w.load(Ordering::SeqCst) { "working" } else { "idle" } }, "turn": 5, "created_ms": 1 })),
+            });
+        }
+        let (q, card) = s.asked(&session);
+        // Each answer, when it was given, and what its sender read (None: it is taken).
+        let sent: Mutex<Vec<(u64, String, Option<String>)>> = Mutex::new(vec![]);
+        let order = std::sync::atomic::AtomicU64::new(0);
+        let back: Said = Arc::default();
+        std::thread::scope(|t| {
+            for place in 0..2u64 {
+                let (s, q, sent, order, log, d) = (&s, &q, &sent, &order, &log, dice(10 + place));
+                t.spawn(move || {
+                    for n in 0..1 + d.below(2) {
+                        nap(d.below(12));
+                        let words = format!("Answer {place}{n} of the harbour");
+                        let at = order.fetch_add(1, Ordering::SeqCst);
+                        let r = s.a.answer(&q.id, &own(&words), true);
+                        let said = r.as_ref().err().map(|e| format!("{e:#}"));
+                        note(log, format!("answered: {words}: {said:?}"));
+                        sent.lock().unwrap().push((at, words, said));
+                    }
+                });
+            }
+            let (s, session, w, o, asks, log, d) = (&s, &session, &working, &over, &asks_else, &log, dice(20));
+            t.spawn(move || {
+                for turn in 5..5 + 3 + d.below(3) {
+                    nap(d.below(10));
+                    let is = |state: &str| json!({ "turn": turn, "created_ms": 1, "status_ms": crate::history::now_ms(), "status": { "state": state } });
+                    if d.below(2) == 0 {
+                        w.store(true, Ordering::SeqCst);
+                        note(log, format!("works, turn {turn}"));
+                        s.a.seen(session, &is("working"), &SessionStatus::Working);
+                        nap(d.below(6));
+                    }
+                    w.store(false, Ordering::SeqCst);
+                    note(log, format!("rests, turn {turn}"));
+                    s.a.seen(session, &is("idle"), &SessionStatus::Idle);
+                }
+                match d.below(6) {
+                    0 => {
+                        note(log, "asks something else".into());
+                        asks.store(true, Ordering::SeqCst);
+                        nap(d.below(6));
+                        let mut other = questions::text_set(session, "boats", NEXT, "");
+                        (other.at_ms, other.created_ms) = (crate::history::now_ms(), Some(1));
+                        s.a.asked_after(other, true);
+                    }
+                    1 => {
+                        note(log, "ends".into());
+                        o.store(true, Ordering::SeqCst);
+                        s.a.seen(session, &json!({ "turn": 9, "created_ms": 1 }), &SessionStatus::Gone);
+                    }
+                    _ => {}
+                }
+            });
+            if seed % 5 == 0 {
+                let (s, q, back, log, d) = (s, &q, &back, log, dice(30));
+                t.spawn(move || {
+                    nap(d.below(20));
+                    if let Ok(p) = s.a.take_back(&q.id, &Word::Tap) {
+                        note(log, format!("taken back: {}", p.text));
+                        back.lock().unwrap().push(p.text);
+                    }
+                });
+            }
+        });
+        // At rest: what still waits goes in, what is looked for is known.
+        for turn in 20..24 {
+            nap(40);
+            working.store(false, Ordering::SeqCst);
+            if !over.load(Ordering::SeqCst) {
+                s.a.seen(&session, &json!({ "turn": turn, "created_ms": 1, "status_ms": crate::history::now_ms(), "status": { "state": "idle" } }), &SessionStatus::Idle);
+            }
+        }
+        nap(150);
+        let on_cards = {
+            let i = s.a.inner.lock().unwrap();
+            format!("{:?} {:?} {:?}", i.sets.iter().filter(|x| x.state.phase == Phase::Open).map(|x| &x.recommendations).collect::<Vec<_>>(), i.replies.values().map(|r| &r.text).collect::<Vec<_>>(), i.going.iter().filter(|g| g.goes_in(crate::history::now_ms())).map(|g| g.said_on()).collect::<Vec<_>>())
+        };
+        let (arrived, told, back) = (arrived.lock().unwrap().join(" | "), s.user.lock().unwrap().join(" | "), back.lock().unwrap().join(" | "));
+        let mut lost = vec![];
+        for words in under_another.lock().unwrap().iter() {
+            lost.push(format!("seed {seed}: \"{words}\" went in under another question, or bare after other words.\n  {}", log.lock().unwrap().join("\n  ")));
+        }
+        let sent = sent.into_inner().unwrap();
+        // (One that was refused is still in the field it was typed in, unless its sender read that it is on its card.)
+        let taken = |said: &Option<String>| said.as_deref().is_none_or(|e| e.contains("comes back on the card") || e.contains(TOLD));
+        for (at, words, said) in &sent {
+            // (Of those that were to stand on the card the newest one counts, and one that came after it and arrived: that is
+            // their word by then. One that came after it and isn't in either has the place of nothing.)
+            let on_the_card = |said: &Option<String>| said.as_deref().is_some_and(|e| e.contains("comes back on the card"));
+            let newer = said.is_some() && sent.iter().any(|(later, w, said)| later > at && (on_the_card(said) || arrived.contains(w.as_str())));
+            if taken(said) && !newer && ![&arrived, &told, &back, &on_cards].iter().any(|all| all.contains(words.as_str())) {
+                lost.push(format!("seed {seed}: \"{words}\" ({said:?}) is nowhere.\n  {}\n  on cards: {on_cards}\n  told: {told}\n  its card: {:?}", log.lock().unwrap().join("\n  "), s.d.get(&card).map(|d| (d.state, d.answer))));
+            }
+        }
+        lost
     }
 }
