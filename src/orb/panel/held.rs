@@ -39,6 +39,7 @@ use super::prchip::{Line, MergeAct, asked_of};
 use super::questions::{Key, unread};
 use super::still::Still;
 use super::still::No;
+use super::words::for_good;
 use super::{CYAN, Panel, ROSE};
 use crate::orb::look::{self, rgb};
 use crate::orb::model::{Decision, Kind, Opt};
@@ -239,7 +240,7 @@ type Offer = (String, String);
 /// The answers on question `t` of `set`, in their order: the tower's, with what each sends, and the dialog's own, with what it says of each.
 /// (None on one to be answered in its session: only the way there.)
 fn offers(set: &QuestionSet, t: usize) -> (Vec<Offer>, Vec<Offer>) {
-    if crate::questions::only_there(set) {
+    if super::questions::only_in_session(set).is_some() {
         return (vec![], vec![]);
     }
     let recs = set.recommendations.iter().flatten().filter(|r| r.tab == t).flat_map(|r| &r.options);
@@ -268,7 +269,7 @@ impl Held {
     /// `d` as it came up, and what of it is new.
     fn decision(&self, d: &mut Decision) -> News {
         let first = &self.d;
-        let stake = stake_word(d);
+        let (stake, gone) = (stake_word(d), for_good(d));
         let mut news = keep(&first.summary, &mut d.summary, News::Changed);
         if !matches!(d.kind, Kind::Blocked | Kind::Merge) {
             if first.kind != d.kind {
@@ -282,7 +283,9 @@ impl Held {
             if raw(first).1 == raw(d).1 {
                 d.detail = first.detail.clone();
             }
+            // (With what goes by those words: what was asked first, and what an answer does for good.)
             (d.kind, d.title, d.title_full) = (first.kind, first.title.clone(), first.title_full.clone());
+            (d.asked, d.also, d.does, d.cut) = (first.asked.clone(), first.also.clone(), first.does.clone(), first.cut);
         }
         // Its own answers. (A dialog's are in its set, a merge's are its PRs: what the tower writes to those is on no card.)
         if self.set.is_none() && !matches!(d.kind, Kind::Blocked | Kind::Merge) {
@@ -307,7 +310,7 @@ impl Held {
             news = news.max(News::More);
         }
         // What it would destroy is told by those words: never hidden.
-        if stake_word(d) != stake { News::Changed } else { news }
+        if stake_word(d) != stake || (gone && !for_good(d)) { News::Changed } else { news }
     }
 
     /// `d`'s own answers where they stood when it came up, and what of them is new.
@@ -720,7 +723,7 @@ impl Panel {
 
     /// The gate (`other_by_now`) for words typed on card or question set `id`, and for going to another question of it: which card that is.
     pub(super) fn stale_at(&mut self, id: &str, cx: &mut Context<Self>) -> Option<String> {
-        let card = self.held.as_ref().filter(|h| h.d.id == id || h.set_id.as_deref() == Some(id)).map(|h| h.d.id.clone());
+        let card = self.held_at(id).map(|d| d.id.clone());
         match &self.held {
             Some(_) => card.filter(|_| self.other_by_now(cx)),
             // Refused just now, and what it is now isn't drawn yet: one press of Enter comes twice in a question set.
@@ -790,6 +793,27 @@ impl Panel {
     /// had when it came up: a line more or less doesn't move them.
     pub(super) fn room(&self, slot: &'static str, gap: f32, parts: Vec<AnyElement>, cx: &mut Context<Self>) -> AnyElement {
         self.space_for(slot, true, v_flex().w_full().gap(px(gap)).children(parts), cx)
+    }
+
+    /// How high the part `slot` was when the open card came up.
+    pub(super) fn room_high(&self, slot: &'static str) -> Option<f32> {
+        self.held.as_ref()?.rooms.borrow().get(slot).map(|(_, high)| *high)
+    }
+
+    /// Laid over the part `slot`: keeps that, and tells what has no room there since.
+    pub(super) fn room_measure(&self, slot: &'static str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let h = self.held.as_ref()?;
+        Some(measures(slot, h.rooms.clone(), Some(h.over.clone()), h.cut, cx.weak_entity()))
+    }
+
+    /// The card that is open, as it is drawn.
+    pub(super) fn held_open(&self) -> Option<&Decision> {
+        self.held.as_ref().map(|h| &h.d)
+    }
+
+    /// The same, when `id` is its own or its question set's, as the tower calls that now: read again, it has another.
+    pub(super) fn held_at(&self, id: &str) -> Option<&Decision> {
+        self.held.as_ref().filter(|h| h.d.id == id || h.set_id.as_deref() == Some(id)).map(|h| &h.d)
     }
 
     /// `tells`: what has no room there is news.

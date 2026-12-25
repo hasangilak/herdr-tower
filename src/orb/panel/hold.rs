@@ -15,6 +15,7 @@ use gpui_kit::component::{Sizable as _, v_flex};
 
 use super::home::Once as _;
 use super::keys::Reach as _;
+use super::still::Takes;
 use super::home::{LINE, SOFT, acts_row, card_box, card_title, mbtn, meta_row};
 use super::{AMBER, Panel, glass};
 use crate::history;
@@ -29,6 +30,11 @@ pub(super) struct HoldUi {
 }
 
 impl HoldUi {
+    /// A card's Hold is open.
+    pub(super) fn field_open(&self) -> bool {
+        self.field.is_some()
+    }
+
     /// Held here a moment ago: out of the queue already.
     pub(super) fn holding(&self, id: &str) -> bool {
         self.pending.iter().any(|(i, held)| i == id && *held)
@@ -133,6 +139,11 @@ impl Panel {
         eprintln!("[orb] HERDER_TOWER_ORB_KEYS: hold-{id}: its Hold field is open");
     }
 
+    #[cfg(test)]
+    pub(super) fn hold_field(&self, id: &str) -> Option<gpui::Entity<TextareaState>> {
+        self.hold.field.as_ref().filter(|(i, _)| i == id).map(|(_, f)| f.clone())
+    }
+
     /// `HERDER_TOWER_ORB_KEYS`: what the Hold field holds (None: closed), and whether it is on hold (here, or by the daemon's word).
     pub(crate) fn hold_report(&self, id: &str, cx: &App) -> (Option<String>, bool) {
         let field = self.hold.field.as_ref().filter(|(i, _)| i == id).map(|(_, f)| f.read(cx).value().to_string());
@@ -193,11 +204,14 @@ impl Panel {
         let g = glass();
         let field = self.hold.field.as_ref().filter(|(i, _)| *i == d.id).map(|(_, f)| f.clone())?;
         let (id, id2) = (d.id.clone(), d.id.clone());
+        let shows = (!look::before()).then(|| self.comes_into_view(format!("hold-{id}"), cx));
         Some(
             v_flex()
+                .relative()
                 .w_full()
                 .gap(px(8.0))
                 .p(px(12.0))
+                .children(shows)
                 .rounded(px(14.0))
                 .bg(rgba(SOFT))
                 .child(div().text_size(px(12.0)).text_color(g.muted).child("On hold: it stays listed, isn't counted or said, and comes back when it changes or what it waits for is done."))
@@ -212,7 +226,7 @@ impl Panel {
                 )
                 .child(
                     acts_row()
-                        .child(self.sends_words(mbtn(format!("hold-go-{id}"), "Hold", true, None), format!("hold-go-{id}"), cx, move |this, cx| this.hold_entered(&id, cx)))
+                        .child(self.stands_for(Takes::Reason, mbtn(format!("hold-go-{id}"), "Hold", true, None), format!("hold-go-{id}"), None, "", cx, move |this, cx| this.hold_entered(&id, cx)))
                         .child(mbtn(format!("hold-cancel-{id2}"), "Cancel", false, None).on_click(cx.listener(|this, _, _, cx| {
                             this.hold.field = None;
                             cx.notify();

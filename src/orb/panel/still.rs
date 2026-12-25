@@ -26,6 +26,7 @@ use super::held::AWAY;
 use super::home::settled;
 use super::{AMBER, Panel, glass};
 use crate::orb::look::{self, rgb};
+use crate::orb::model::Kind;
 
 /// How long an answer has to stand still before a press on it counts.
 pub(super) const STOOD_MS: u64 = 700;
@@ -61,6 +62,8 @@ pub(super) enum No {
     Hidden,
     /// There is no answer any more where one stood a moment ago.
     Gone,
+    /// It can't be taken back, and what it answers wasn't on screen to its end (`words`).
+    Unread,
 }
 
 impl No {
@@ -70,6 +73,7 @@ impl No {
             No::Moved => "Not sent: it moved just before. Press again.",
             No::Changed => "Not sent: the card had just changed. Look, then press again.",
             No::Hidden => "Not sent: this answer is out of view. Scroll to it first.",
+            No::Unread => "Not sent: read it to the end first.",
             No::Gone => "Not sent: this answer had just gone from here. Look, then press again.",
         }
     }
@@ -85,12 +89,24 @@ pub(super) enum Takes {
     /// The first click of a series only, whatever became of it (a merge):
     /// the second half of a double click never merges.
     First,
+    /// As `First`, for a merge's step that merges nothing yet: it asks once more, goes back, or stops.
+    Asks,
     /// As `Once`, for a button beside the card: what the card asks is none of its business.
     Beside,
+    /// As `Once`, for one that answers nothing: it puts the card away, or shows more of it.
+    Away,
     /// It sends what the user typed on this card: they were at it all along,
     /// so it need not have stood for long. It still is the button that the
     /// press began on.
     Typed,
+    /// As `Typed`, for why a card is put on hold: that answers nothing.
+    Reason,
+}
+
+impl Takes {
+    fn typed(self) -> bool {
+        matches!(self, Takes::Typed | Takes::Reason)
+    }
 }
 
 /// A button is measured inside its border, and may have moved by `OFF` since: a press on its edge is one on it.
@@ -105,6 +121,8 @@ struct Mark {
     shown: bool,
     what: String,
     key: Option<usize>,
+    /// It gives the card's answer (`Panel::gives_answer`).
+    answers: bool,
     /// Since when it stands there and says this, and what was before that.
     since: Instant,
     was: No,
@@ -187,10 +205,10 @@ impl Places {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn drawn(&mut self, id: SharedString, key: Option<usize>, what: String, bounds: Bounds<Pixels>, offset: f32, shown: bool, now: Instant) {
+    fn drawn(&mut self, id: SharedString, key: Option<usize>, answers: bool, what: String, bounds: Bounds<Pixels>, offset: f32, shown: bool, now: Instant) {
         let turned = self.turned;
         let since_when = self.marks.get(&id).map(|m| m.since);
-        let mark = |since, was, scrolled| Mark { bounds, offset, shown, what: what.clone(), key, since, was, scrolled, frame: self.frame };
+        let mark = |since, was, scrolled| Mark { bounds, offset, shown, what: what.clone(), key, answers, since, was, scrolled, frame: self.frame };
         let next = match self.marks.get(&id) {
             None => mark(now, No::New, None),
             Some(had) if had.what != what => mark(now, No::Changed, None),
@@ -244,11 +262,11 @@ impl Places {
         let again = self.refused.take().is_some_and(|had| had == *id);
         self.stood = None;
         let down = self.down.marks.remove(id);
-        if count > 1 && takes != Takes::Each && (!again || takes == Takes::First) {
+        if count > 1 && takes != Takes::Each && (!again || matches!(takes, Takes::First | Takes::Asks)) {
             return Err(None);
         }
         let no = match (down, self.there(id)) {
-            (Some((had, stood)), Some(is)) if had.what == is.what && had.since == is.since => (!stood && takes != Takes::Typed).then_some(had.was),
+            (Some((had, stood)), Some(is)) if had.what == is.what && had.since == is.since => (!stood && !takes.typed()).then_some(had.was),
             (_, Some(is)) => Some(is.was),
             _ => Some(No::Changed),
         };
@@ -257,7 +275,7 @@ impl Places {
             let now = Instant::now();
             self.went = Some(now);
             // (Typed words are never too soon: the tower is told nothing of how long their button was there.)
-            let since = self.there(id).map(|m| m.since).filter(|_| !matches!(takes, Takes::Typed | Takes::Beside));
+            let since = self.there(id).map(|m| m.since).filter(|_| !takes.typed() && takes != Takes::Beside);
             self.stood = since.zip(self.down.when).map(|(since, down)| (now, down.saturating_duration_since(since).as_millis() as u64));
         }
         no.map_or(Ok(()), |no| Err(Some(no)))
@@ -269,12 +287,12 @@ impl Places {
         (self.stood, self.refused) = (None, None);
         let no = match self.there(id) {
             None => Some(No::Changed),
-            Some(m) if takes != Takes::Typed && !m.stood(now) => Some(m.was),
-            Some(m) => (takes != Takes::Typed && !m.shown).then_some(No::Hidden),
+            Some(m) if !takes.typed() && !m.stood(now) => Some(m.was),
+            Some(m) => (!takes.typed() && !m.shown).then_some(No::Hidden),
         };
         if no.is_none() {
             self.went = Some(now);
-            if !matches!(takes, Takes::Typed | Takes::Beside) {
+            if !takes.typed() && takes != Takes::Beside {
                 self.key_goes(id, now);
             }
         }
@@ -371,6 +389,13 @@ impl Still {
         p.touch(Instant::now());
     }
 
+    /// The list went on by a key, between two drawings: the next one takes it as the wheel's.
+    pub(super) fn turned_by_key(&self) {
+        let mut p = self.0.borrow_mut();
+        p.wheel = true;
+        p.touch(Instant::now());
+    }
+
     /// The user moves the view themselves just now.
     pub(super) fn acts(&self) -> bool {
         self.0.borrow().acted.is_some_and(|at| at.elapsed() < ACTS)
@@ -397,15 +422,15 @@ impl Still {
         p.left.clear();
     }
 
-    /// Laid over the button `id`, which says `what` and answers to number `key`.
-    fn mark(&self, id: SharedString, key: Option<usize>, what: String) -> AnyElement {
+    /// Laid over the button `id`, which says `what` and answers to number `key`. `answers`: it gives the card's answer.
+    fn mark(&self, id: SharedString, key: Option<usize>, answers: bool, what: String) -> AnyElement {
         let places = self.0.clone();
         canvas(
             |_, window, _| f32::from(window.element_offset().y),
             move |bounds, offset, window, _| {
                 let seen = bounds.intersect(&window.content_mask().bounds);
                 let shown = seen.size.width > px(0.0) && seen.size.height * 2.0 >= bounds.size.height;
-                places.borrow_mut().drawn(id, key, what, bounds, offset, shown, Instant::now());
+                places.borrow_mut().drawn(id, key, answers, what, bounds, offset, shown, Instant::now());
             },
         )
         .absolute()
@@ -577,12 +602,22 @@ impl Panel {
         // It says its words under what the card asks: under another question the same "Yes" is another answer.
         let face = self.shown_face.as_ref().filter(|_| takes != Takes::Beside).map_or("", |(face, _)| face.as_str());
         let what = format!("{}\u{1d}{face}", what.into());
-        let waits = !matches!(takes, Takes::Typed | Takes::Beside) && self.still.young(&id);
-        el.relative().when(waits, |el| el.opacity(WAITS)).child(self.still.mark(id.clone(), key, what)).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+        let waits = !takes.typed() && takes != Takes::Beside && self.still.young(&id) || !takes.typed() && self.gives_answer(takes) && self.unread().is_some();
+        el.relative().when(waits, |el| el.opacity(WAITS)).child(self.still.mark(id.clone(), key, self.gives_answer(takes), what)).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
             if this.counts(&id, ev, takes, cx) {
                 then(this, cx)
             }
         }))
+    }
+
+    /// A press of that kind gives the open card's answer: where it can't be taken back, its question is read first.
+    fn gives_answer(&self, takes: Takes) -> bool {
+        match takes {
+            Takes::Once | Takes::First => true,
+            // (What is typed on a merge card is a change for its session.)
+            Takes::Typed => self.held_open().is_some_and(|d| d.kind != Kind::Merge),
+            Takes::Each | Takes::Asks | Takes::Beside | Takes::Away | Takes::Reason => false,
+        }
     }
 
     /// Whether click `ev` on the open card's button `id` counts; says so when it doesn't.
@@ -591,8 +626,9 @@ impl Panel {
             ClickEvent::Keyboard(_) => self.still.0.borrow_mut().typed_on(id, takes, Instant::now()),
             _ => self.still.0.borrow_mut().comes_up(id, ev.click_count(), takes),
         };
-        let counts = counts.and_then(|()| if self.fresh() && !matches!(takes, Takes::Typed | Takes::Beside) { Err(Some(No::Changed)) } else { Ok(()) });
+        let counts = counts.and_then(|()| if self.fresh() && !takes.typed() && takes != Takes::Beside { Err(Some(No::Changed)) } else { Ok(()) });
         let counts = counts.and_then(|()| if takes != Takes::Beside && self.other_by_now(cx) { Err(Some(No::Changed)) } else { Ok(()) });
+        let counts = counts.and_then(|()| self.unread().filter(|_| self.gives_answer(takes)).map_or(Ok(()), |no| Err(Some(no))));
         // (Beside the card nothing of the card changed: the button itself came up there.)
         let counts = counts.map_err(|no| {
             no.map(|no| match (takes, no) {
@@ -630,6 +666,8 @@ impl Panel {
             other => other,
         };
         let counts = counts.and_then(|()| if self.fresh() || self.other_by_now(cx) { Err(No::Changed) } else { Ok(()) });
+        let answers = self.still.0.borrow().there(&id).is_some_and(|m| m.answers);
+        let counts = counts.and_then(|()| self.unread().filter(|_| answers).map_or(Ok(()), Err));
         let counts = counts.map_err(|no| self.says_all(no, cx));
         match counts {
             Err(no) => self.not_sent(&id, no, cx),
@@ -666,9 +704,11 @@ impl Panel {
     /// A press on `id` sent nothing: said there, for a moment.
     pub(super) fn not_sent(&mut self, id: &SharedString, no: No, cx: &mut Context<Self>) {
         self.still.0.borrow_mut().refused = Some(id.clone());
-        if no == No::Changed {
+        match no {
             // "Look": at what it is now.
-            self.show_news(cx);
+            No::Changed => self.show_news(cx),
+            No::Unread => self.read_on(cx),
+            _ => {}
         }
         self.says_no(Place::Button(id.clone(), self.shown_open.clone()), no, cx);
     }
@@ -719,7 +759,7 @@ mod tests {
             self.p.begin(self.start + Duration::from_millis(ms));
             for (i, (id, what, y)) in buttons.iter().enumerate() {
                 let b = Bounds::new(point(px(10.0), px(*y)), size(px(300.0), px(38.0)));
-                self.p.drawn(id.to_string().into(), Some(i), what.to_string(), b, offset, *y < 600.0, self.start + Duration::from_millis(ms));
+                self.p.drawn(id.to_string().into(), Some(i), true, what.to_string(), b, offset, *y < 600.0, self.start + Duration::from_millis(ms));
             }
         }
 

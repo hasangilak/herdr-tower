@@ -137,18 +137,24 @@ impl Win<'_> {
         self.cx.update(|window, cx| drop(window.draw(cx)));
     }
 
-    /// Number key 1, with nothing in the message field: with words in it a
-    /// number is typed, not an answer.
+    /// Number key 1.
     pub(super) fn key_1(&mut self) {
         self.number(1);
     }
 
     /// Number key `n`, with nothing typed in the field at the bottom.
     pub(super) fn number(&mut self, n: usize) {
+        self.key(&n.to_string());
+    }
+
+    /// A key, with nothing typed in the field at the bottom: another test's window may
+    /// have left its draft there (one run, one data folder), and with words in
+    /// it a number is typed, not an answer.
+    pub(super) fn key(&mut self, key: &str) {
         let text = self.panel.read_with(self.cx, |p, _| p.text.clone());
         self.cx.update(|window, cx| text.update(cx, |t, cx| t.set_value("", window, cx)));
         self.draw();
-        self.cx.simulate_keystrokes(&n.to_string());
+        self.cx.simulate_keystrokes(key);
         self.draw();
     }
 
@@ -262,6 +268,19 @@ impl Win<'_> {
         std::fs::write(self.dir.join("state.json"), state.to_string()).unwrap();
         std::fs::write(self.dir.join("prs.json"), json!({ "prs": prs }).to_string()).unwrap();
         self.read_again();
+    }
+
+    /// `cards` are the queue from now on: what `look` finds after the very first drawing of them. (Any other way it is drawn twice.)
+    pub(super) fn first_drawn<R>(&mut self, cards: Vec<Value>, look: impl FnOnce(&Panel) -> R) -> R {
+        write(&self.dir, cards, vec![]);
+        let (panel, t) = (self.panel.clone(), self.panel.read_with(self.cx, |p, _| p.tower.clone()));
+        t.update(self.cx, |t, _| {
+            t.read();
+        });
+        self.cx.update(|window, cx| {
+            drop(window.draw(cx));
+            look(panel.read(cx))
+        })
     }
 
     pub(super) fn read_again(&mut self) {

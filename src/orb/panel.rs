@@ -113,6 +113,7 @@ pub(crate) use talk::words_at;
 mod typed;
 mod viewer;
 mod window;
+mod words;
 mod worst;
 
 use crate::orb::shots::{self, Shot};
@@ -283,6 +284,10 @@ pub struct Panel {
     in_view: card::InView,
     /// Where its buttons stand, and since when: a press counts only on one that stood still.
     still: still::Still,
+    /// The text of the open card, how it lies there and what of it was on screen.
+    words: words::Words,
+    /// How high the window is.
+    window_high: f32,
     /// "As before": the merge question the open card shows (its first
     /// button), and since when: a yes counts only once it was there a while
     /// (`prchip::too_soon`).
@@ -528,6 +533,8 @@ impl Panel {
             day: day::DayUi::default(),
             in_view: Default::default(),
             still: Default::default(),
+            words: Default::default(),
+            window_high: 0.0,
             keyed: None,
             receipt_tick: None,
             undoing: None,
@@ -1071,6 +1078,7 @@ impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         super::drive::frame_begins();
         self.still.begin();
+        self.window_high = f32::from(window.viewport_size().height);
         // Its selectable words are numbered from the top again (`talk::words`).
         talk::words_frame();
         // The message field is the input of the view showing: its own kept text.
@@ -1110,6 +1118,9 @@ impl Render for Panel {
             .capture_any_mouse_down(cx.listener(|this, _, window, cx| this.pin(window, cx)))
             // A bare digit answers the open card, before the message field takes it.
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.number_key(ev, window, cx)))
+            // (The message field would take them.)
+            .capture_action(cx.listener(|this, _: &gpui_kit::base::input::MovePageDown, window, cx| this.page_key(true, window, cx)))
+            .capture_action(cx.listener(|this, _: &gpui_kit::base::input::MovePageUp, window, cx| this.page_key(false, window, cx)))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if this.type_on(ev, window, cx) {
                     cx.stop_propagation();
