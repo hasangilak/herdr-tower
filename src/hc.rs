@@ -776,9 +776,17 @@ pub fn started(printed: &str) -> bool {
 
 /// Text fit to type into a terminal: no control characters (an escape or a
 /// carriage return would drive the program, not say something), but line
-/// breaks and tabs.
+/// breaks and tabs; and no sign that only turns the direction of writing.
 pub fn clean(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control() || *c == '\n' || *c == '\t').collect()
+    text.chars().filter(|c| (!c.is_control() || *c == '\n' || *c == '\t') && !turns(*c)).collect()
+}
+
+/// A sign nobody sees that only turns the direction of writing (a number
+/// copied out of an address book has them): a session's program takes a text
+/// in without them. Not one that parts or joins letters (U+200C, U+200D) or
+/// gives an emoji its colour (U+FE0F): those belong to what the text says.
+fn turns(c: char) -> bool {
+    matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 #[cfg(test)]
@@ -1072,6 +1080,23 @@ mod tests {
     #[test]
     fn typed_text_has_no_control_keys() {
         assert_eq!(clean("yes\u{1b}[A\rmore\n\tok\u{9b}"), "yes[Amore\n\tok");
+    }
+
+    /// The signs that only turn the direction of writing aren't typed, each of them, wherever it stands. Every other
+    /// sign is.
+    #[test]
+    fn typed_text_has_no_sign_that_only_turns_the_direction_of_writing() {
+        let turn = [
+            '\u{061c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ];
+        for c in turn {
+            assert_eq!(clean(&format!("{c}call {c}12 34 56{c}\n{c}about the boat{c}")), "call 12 34 56\nabout the boat", "U+{:04X}", c as u32);
+        }
+        let gone: Vec<char> = ('\u{a0}'..=char::MAX).filter(|c| clean(&c.to_string()).is_empty()).collect();
+        assert_eq!(gone, turn);
+        for (what, stays) in [("letters that are parted", "نیم\u{200c}روز"), ("a joined emoji", "\u{1f469}\u{200d}\u{1f527}"), ("an emoji in colour", "\u{2764}\u{fe0f}")] {
+            assert_eq!(clean(stays), stays, "{what}");
+        }
     }
 
     #[test]

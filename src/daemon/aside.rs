@@ -647,6 +647,11 @@ fn adopt(address: &str) {
 /// Why nothing is asked while an earlier question of the tower's isn't over.
 const NOT_ANSWERED: &str = "the side question before this one isn't answered yet";
 
+/// A question as it is typed: on one line, and as `hc::clean` has it.
+fn as_typed(question: &str) -> String {
+    hc::clean(&question.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
 /// Asks a working Claude Code session `question` with `/btw`, and closes its
 /// panel. Err: why there is no answer now (said with the fallback). One that
 /// comes later goes to `from`, the session that asks, and into the record.
@@ -682,7 +687,7 @@ pub fn ask(address: &str, question: &str, from: Option<&str>) -> Result<String, 
     if there.iter().any(|q| !mine.iter().any(|m| same_question(q, m))) {
         return Err("a side chat of the user's own is open there".into());
     }
-    let question = question.split_whitespace().collect::<Vec<_>>().join(" ");
+    let question = as_typed(question);
     let at_ms = crate::history::now_ms();
     {
         // (On disk before it is typed.)
@@ -1080,6 +1085,11 @@ pub mod tests {
 
     fn end(answer: &str) -> Option<End> {
         Some(End { answer: answer.into(), ..Default::default() })
+    }
+
+    #[test]
+    fn a_question_is_typed_on_one_line_without_keys() {
+        assert_eq!(as_typed(" is the \u{202a}12 34 56\u{202c}\r\n  on the\tdoor\u{1b}[A? "), "is the 12 34 56 on the door[A?");
     }
 
     #[test]
