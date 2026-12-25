@@ -68,6 +68,9 @@ pub struct Script {
     /// Where the shell puts something else in: each `$x`, `$( … )`, `<( … )`
     /// and backtick, one in another too.
     pub fills: Vec<(usize, usize)>,
+    /// The shell works something out in it that is no step: `[[ … ]]`,
+    /// `(( … ))`, a `case`, an index or an offset that isn't a plain number.
+    pub more: bool,
     /// A word has an index with a command in it as plain text (`'x[$(c)]'`),
     /// and something here calculates: the shell runs that where the two meet.
     index: bool,
@@ -77,6 +80,7 @@ pub struct Script {
 impl Script {
     /// `sub`'s steps after its own.
     fn takes(&mut self, sub: Script) {
+        self.more |= sub.more;
         self.index |= sub.index;
         self.calculates |= sub.calculates;
         let n = self.steps.len();
@@ -88,6 +92,7 @@ impl Script {
 
     /// `sub`'s steps right before its own step `at`: a loop that begins with that step has them inside.
     fn takes_before(&mut self, at: usize, sub: Script) {
+        self.more |= sub.more;
         self.index |= sub.index;
         self.calculates |= sub.calculates;
         let n = sub.steps.len();
@@ -122,7 +127,7 @@ fn parse_at(command: &str, depth: usize, first: bool) -> Option<Script> {
     // Two shells that read it in two ways.
     let twofold = s.out.fills.iter().any(|f| !ends_there(&s.c, *f));
     // A heredoc whose text never came, a loop that never ends.
-    (s.docs.is_empty() && s.within == 0 && !twofold && !(s.out.calculates && (s.out.index || hands_on(&s.out.steps)))).then_some(s.out)
+    (s.docs.is_empty() && s.within == 0 && !twofold && !turned(&s.out.steps) && !(s.out.calculates && (s.out.index || hands_on(&s.out.steps)))).then_some(s.out)
 }
 
 /// The Mac's old bash finds the `)` of a `$( … )` by its quotes and brackets
@@ -153,7 +158,81 @@ fn ends_there(c: &[char], (from, to): (usize, usize)) -> bool {
 }
 
 /// Programs of the shell's own that calculate what they are given, or take it for a name with an index.
-const CALCULATES: &[&str] = &["set", "print", "read", "unset", "test", "[", "let", "printf", "export", "local", "declare", "typeset", "readonly", "integer", "float", "getopts", "mapfile", "readarray", "wait"];
+const CALCULATES: &[&str] = &[
+    "set", "print", "read", "unset", "test", "[", "let", "printf", "export", "local", "declare", "typeset", "readonly", "integer", "float", "getopts", "mapfile", "readarray", "wait"];
+
+/// Those that calculate too, but nothing where they get only plain numbers and options (`exit 1`).
+const COUNTS: &[&str] = &[
+    "exit", "return", "shift", "break", "continue", "logout", "private", "vared", "kill", "fg", "bg", "jobs", "disown", "ulimit", "limit", "umask", "fc", "history", "sched", "echotc", "echoti", "zformat", "zparseopts", "zstat", "strftime", "zselect", "sysread", "syswrite", "sysseek", "zpty", "ztcp", "zsocket",
+];
+
+/// Programs of the shell's own that give a name a value.
+pub const GIVES: &[&str] = &["set", "print", "printf", "read", "export", "local", "declare", "typeset", "readonly", "integer", "float", "private", "getopts", "mapfile", "readarray", "vared", "zformat", "zparseopts", "zstat", "strftime", "sysread", "env"];
+
+/// Names by which the shell makes another program of a word, or runs a text:
+/// its own tables, what stands for no command at all, what it prints before
+/// a line or runs between two.
+const TURNS: &[&str] = &[
+    "functions", "dis_functions", "functions_source", "aliases", "dis_aliases", "galiases", "dis_galiases", "saliases", "dis_saliases", "commands", "builtins", "dis_builtins", "options", "nameddirs", "userdirs", "modules", "patchars", "reswords", "BASH_ALIASES", "BASH_CMDS", "BASH_ENV",
+    "ENV", "ZDOTDIR", "NULLCMD", "READNULLCMD", "PS0", "PS1", "PS2", "PS3", "PS4", "PROMPT", "PROMPT2", "PROMPT3", "PROMPT4", "RPROMPT", "RPROMPT2", "RPS1", "RPS2", "SPROMPT", "PROMPT_COMMAND", "prompt", "precmd_functions", "preexec_functions", "chpwd_functions", "periodic_functions",
+    "zshexit_functions", "zshaddhistory_functions", "zsh_directory_name_functions", "SHELLOPTS", "BASHOPTS",
+];
+
+/// Settings of the shell that change nothing of how it reads its lines or its
+/// names (as zsh takes them: without `_`, in small letters, `no` before one or not).
+const PLAIN_OPTIONS: &[&str] = &["errexit", "nounset", "unset", "pipefail", "xtrace", "verbose", "nullglob", "nomatch", "extendedglob", "globstar", "dotglob", "globdots", "extglob", "failglob", "nocaseglob", "caseglob", "noclobber", "clobber", "allexport", "noglob", "glob", "monitor", "notify", "bgnice", "shwordsplit"];
+
+/// The command makes another program of a word, has the shell run a text, or
+/// gives a value to a name that isn't written out, which may be one of those.
+fn turned(steps: &[Step]) -> bool {
+    // The name a word gives a value: `x`, `x=1`, `x+=1`, `x[1]=2`.
+    let name = |w: &str| w.split(['=', '[', '+', '?']).next().unwrap_or("").to_string();
+    let tells = |w: &str| TURNS.contains(&name(w).as_str());
+    let filled = |w: &str| w.split(['=', '[']).next().is_some_and(|n| n.contains(OPEN));
+    steps.iter().any(|step| match step {
+        Step::For(n, ..) => TURNS.contains(&n.as_str()),
+        Step::Run(s) => {
+            let last = |w: &String| w.rsplit('/').next().unwrap_or("").to_string();
+            let front = s.words.iter().take_while(|w| w.split_once('=').is_some_and(|(n, _)| is_name(n.trim_end_matches('+')) || n.contains('['))).count();
+            // (Behind what only runs it: `command export …`. An `env` wherever it stands.)
+            let first = front + s.words[front..].iter().take_while(|w| matches!(w.as_str(), "command" | "builtin" | "exec" | "noglob" | "nocorrect" | "-") || w.starts_with('-')).count();
+            let own = s.words.get(first).filter(|w| GIVES.contains(&last(w).as_str()) || matches!(last(w).as_str(), "setopt" | "unsetopt" | "shopt" | "emulate")).map(|_| first);
+            let Some(p) = own.or_else(|| s.words.iter().position(|w| last(w) == "env")) else {
+                // (`$A functions=…`: what runs there isn't written out.)
+                let any = s.words.get(first).is_some_and(|w| w.starts_with(OPEN));
+                return s.words[..if any { s.words.len() } else { front }].iter().any(|w| tells(w));
+            };
+            let (what, given) = (last(&s.words[p]), &s.words[p + 1..]);
+            let option = |w: &String, of: &[char]| w.starts_with(['-', '+']) && !w.starts_with("--") && w.contains(of);
+            let plain = |w: &String| {
+                let w = w.replace('_', "").to_lowercase();
+                PLAIN_OPTIONS.contains(&w.as_str()) || w.strip_prefix("no").is_some_and(|w| PLAIN_OPTIONS.contains(&w))
+            };
+            s.words[..front].iter().chain(given).any(|w| tells(w))
+                || match what.as_str() {
+                    "emulate" => true,
+                    "setopt" | "unsetopt" => !given.iter().all(plain),
+                    "shopt" => !given.iter().all(|w| matches!(w.as_str(), "-s" | "-u" | "-q") || plain(w)),
+                    // (`set -euo pipefail`; what stands behind a `--` is no option.)
+                    "set" => {
+                        let options = given.iter().take_while(|w| *w != "--").collect::<Vec<_>>();
+                        let letters = |w: &str| w[1..].chars().all(|c| "euxvfnao".contains(c));
+                        options.iter().any(|w| w.starts_with(['-', '+']) && !letters(w)) || options.windows(2).any(|w| option(w[0], &['o']) && !plain(w[1]))
+                    }
+                    // (A prompt's text, which the shell fills in.)
+                    "print" => given.iter().any(|w| option(w, &['P'])) || given.windows(2).any(|w| option(&w[0], &['v']) && filled(&w[1])),
+                    "printf" => given.windows(2).any(|w| w[0] == "-v" && filled(&w[1])) || given.first().is_some_and(|w| w.starts_with("-v") && filled(w)),
+                    "env" => given.iter().take_while(|w| w.contains('=') || w.starts_with('-')).any(|w| filled(w)),
+                    // (`typeset -n a=b`, `-T A a`: one name for another.)
+                    "typeset" | "declare" | "local" | "private" => given.iter().any(|w| option(w, &['n', 'T']) || filled(w)),
+                    // (`-p "$x"` is what it asks.)
+                    "read" | "vared" => given.iter().enumerate().any(|(k, w)| filled(w) && !(k > 0 && option(&given[k - 1], &['p', 't', 'u', 'd']))),
+                    _ => given.iter().any(|w| filled(w)),
+                }
+        }
+        _ => false,
+    })
+}
 
 /// Names whose value the shell takes for a number.
 const NUMBERS: &[&str] = &["OPTIND", "RANDOM", "SECONDS", "LINENO", "COLUMNS", "LINES", "HISTSIZE", "SAVEHIST", "HISTCMD"];
@@ -161,7 +240,6 @@ const NUMBERS: &[&str] = &["OPTIND", "RANDOM", "SECONDS", "LINENO", "COLUMNS", "
 /// A command as plain text (`'$(c)'`) that a name gets, or that a `$( … )`
 /// prints: an index may be put together of it later (`x[$X]`).
 fn hands_on(steps: &[Step]) -> bool {
-    let command = |t: &str| without_fills(t).contains("$(") || without_fills(t).contains('`');
     let mut inside = 0;
     steps.iter().any(|step| match step {
         Step::Enter => {
@@ -181,25 +259,40 @@ fn hands_on(steps: &[Step]) -> bool {
     })
 }
 
+/// `text` has a command as plain text in it, or a part of one: it may end
+/// between the `$` and the `(`, or be written as a number (`\\044`).
+fn command(text: &str) -> bool {
+    let plain = without_fills(text);
+    plain.contains(['`', '\u{1}']) || plain.ends_with('$') || plain.match_indices('$').any(|(k, _)| plain[k + 1..].starts_with(['(', '{'])) || plain.match_indices('\\').any(|(k, _)| plain[k + 1..].starts_with(|c: char| c.is_ascii_digit() || matches!(c, 'x' | 'u' | 'U')))
+}
+
 /// `word` without what the shell puts into it.
 fn without_fills(word: &str) -> String {
     word.split(OPEN).enumerate().map(|(n, w)| if n == 0 { w } else { w.split_once(CLOSE).map_or("", |(_, w)| w) }).collect()
 }
 
 /// A word with an index that has a command in it, as plain text: `x[$(c)]`.
+/// (What the shell puts in before a `[` is a name too: `$x[ … ]`.)
 fn has_index(word: &str) -> bool {
-    let plain = without_fills(word);
+    let plain = word.split(OPEN).enumerate().map(|(n, w)| if n == 0 { w.to_string() } else { format!("x{}", w.split_once(CLOSE).map_or("", |(_, w)| w)) }).collect::<String>();
     // How deep in brackets it is, from one right behind a name on.
     let (mut deep, mut before) = (0, ' ');
     plain.char_indices().any(|(at, c)| {
         match c {
-            '[' if deep > 0 || before.is_alphanumeric() || before == '_' => deep += 1,
+            '[' if deep > 0 || before.is_alphanumeric() || matches!(before, '_' | '$' | '?' | '!' | '@' | '*' | '#' | '-') => deep += 1,
             ']' if deep > 0 => deep -= 1,
             _ => {}
         }
         before = c;
         deep > 0 && (c == '`' || plain[at..].starts_with("$("))
     })
+}
+
+/// What stands from a `[` on is an index the shell has nothing to work out
+/// for: a number, `@` or `*`, or two numbers.
+fn plain_index(c: &[char]) -> bool {
+    let inside: String = c[1..].iter().take_while(|c| **c != ']').collect();
+    matches!(inside.as_str(), "@" | "*") || (!inside.is_empty() && inside.split(',').all(|n| !n.is_empty() && n.trim_start_matches('-').chars().all(|c| c.is_ascii_digit())))
 }
 
 /// A word as the shell would be given it again: its expansions written out.
@@ -561,7 +654,7 @@ impl Shell {
 
     /// `(( … ))`: numbers, and what it runs to get them.
     fn arithmetic(&mut self) -> Option<()> {
-        self.out.calculates = true;
+        (self.out.calculates, self.out.more) = (true, true);
         self.i += 2;
         let mut depth = 0;
         let mut sink = String::new();
@@ -698,6 +791,9 @@ impl Shell {
         s.chained = self.after == '&';
         // The line's end ends its chain; `&&` and `||` begin it again.
         self.after = ' ';
+        // (`$?`, `$!`, `$$`: numbers.)
+        let plain = |w: &String| written(w).trim_start_matches(['-', '+', '%', '$', '{']).trim_end_matches('}').chars().all(|c| c.is_ascii_digit() || "?!$".contains(c) || w.starts_with('-')) && (!w.contains(OPEN) || matches!(written(w).as_str(), "${?}" | "${!}" | "${$}"));
+        self.out.calculates |= s.words.iter().position(|w| COUNTS.contains(&w.as_str())).is_some_and(|p| !s.words[p + 1..].iter().all(plain));
         self.out.calculates |= s.words.iter().any(|w| CALCULATES.contains(&w.as_str()) || w.split_once('=').is_some_and(|(n, _)| NUMBERS.contains(&n)));
         s.scope = self.stand.path.clone();
         self.stand.sure = self.never_fails(&s, &docs);
@@ -767,6 +863,8 @@ impl Shell {
                             self.i += 1;
                             return Some(true);
                         }
+                        // (Else a file, or a number it works out.)
+                        self.out.calculates = true;
                     }
                     _ => {}
                 }
@@ -939,6 +1037,7 @@ impl Shell {
     }
 
     fn case(&mut self) -> Option<()> {
+        self.out.more = true;
         self.begins();
         self.i += 4;
         self.blank();
@@ -987,7 +1086,7 @@ impl Shell {
 
     /// `[[ … ]]`: a test; what it runs (`$( … )`) is kept.
     fn condition(&mut self) -> Option<()> {
-        self.out.calculates = true;
+        (self.out.calculates, self.out.more) = (true, true);
         self.i += 2;
         let mut sink = String::new();
         loop {
@@ -1056,7 +1155,18 @@ impl Shell {
             }
         }
         self.out.index |= has_index(&w);
+        // `a[ … ]=1`: one of a list, by an index.
+        if let Some(open) = w.find('[').filter(|k| is_name(&w[..*k]) && (w.contains("]=") || w.contains("]+="))) {
+            self.works_out(plain_index(&w[open..].chars().collect::<Vec<_>>()));
+        }
         (self.i > from).then_some(w)
+    }
+
+    /// An index or an offset: unless it is `plain`, the shell calculates it,
+    /// and runs what stands in one there.
+    fn works_out(&mut self, plain: bool) {
+        self.out.calculates |= !plain;
+        self.out.more |= !plain;
     }
 
     /// The next bit of a word, into `w`: a quoted part, an expansion, a letter.
@@ -1142,23 +1252,41 @@ impl Shell {
                         '"' => self.quoted(&mut sink)?,
                         '$' => self.dollar(&mut sink, in_quotes)?,
                         '`' => self.backticks(&mut sink)?,
-                        '\\' => self.i += 2,
+                        '\\' => {
+                            sink.extend(self.at(1));
+                            self.i += 2;
+                        }
                         '{' => return None,
-                        _ => self.i += 1,
+                        // (`${x:-<( … )}`: a command, in bash.)
+                        '<' | '>' | '=' if self.at(1) == Some('(') => return None,
+                        c => {
+                            sink.push(c);
+                            self.i += 1;
+                        }
                     }
                 }
+                self.out.index |= has_index(&sink) || command(&sink);
                 let raw: String = self.c[raw..self.i].iter().collect();
-                // zsh's `${(e)x}` runs what is in x.
-                if let Some(flags) = raw.strip_prefix('(')
-                    && flags.split(')').next().unwrap_or("").contains('e')
-                {
+                // zsh's `${(e)x}` runs what is in x, `${(%)x}` may; `${(P)x:=y}` sets the one x names.
+                let (flags, named) = raw.strip_prefix('(').and_then(|r| r.split_once(')')).unwrap_or(("", raw.trim_start_matches(['#', '+', '=', '~', '^', '!'])));
+                let name: String = named.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                if flags.contains(['e', '%']) || (named.contains('=') && (flags.contains('P') || raw.starts_with('!') || TURNS.contains(&name.as_str()))) {
                     return None;
                 }
+                // (`${(l:3:)x}`: how wide, a number too.)
+                self.works_out(!flags.contains(|c: char| !(c.is_ascii_alphabetic() || c == '@')));
                 // zsh's `${x::=y}` sets x, wherever it stands.
                 if raw.contains("::=") {
                     return None;
                 }
                 self.out.calculates |= raw.contains('[') || raw.match_indices(':').any(|(at, _)| !raw[at + 1..].starts_with(['-', '+', '=', '?']));
+                let c: Vec<char> = raw.chars().collect();
+                let offset = |k: usize| c[k + 1..].iter().all(|c| c.is_ascii_digit() || " :-".contains(*c)) || matches!(c.get(k + 1), Some('-' | '+' | '=' | '?'));
+                self.works_out(c.iter().enumerate().all(|(k, x)| match x {
+                    '[' => plain_index(&c[k..]),
+                    ':' => offset(k),
+                    _ => true,
+                }));
                 self.i += 1;
                 self.out.fills.push((from - 1, self.i));
                 w.push(OPEN);
@@ -1200,13 +1328,24 @@ impl Shell {
                     self.i += 1;
                 }
             }
+            // (`$#x`, zsh's `$+x`: of that name.)
+            Some('#' | '+') if self.at(2).is_some_and(|c| c.is_ascii_alphabetic() || c == '_') => {
+                self.i += 2;
+                while self.at(0).is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    self.i += 1;
+                }
+            }
             Some(c) if c.is_ascii_digit() || "@*#?!$-".contains(c) => self.i += 2,
             next => {
-                self.out.calculates |= next == Some('[');
+                self.works_out(next != Some('['));
                 w.push('$');
                 self.i += 1;
                 return Some(());
             }
+        }
+        // `$x[ … ]`: one of a list, or a letter, in zsh.
+        if self.at(0) == Some('[') {
+            self.works_out(plain_index(&self.c[self.i..]));
         }
         let raw: String = self.c[from..self.i].iter().collect();
         self.out.fills.push((from - 1, self.i));
@@ -1384,7 +1523,7 @@ mod tests {
     #[test]
     fn an_index_that_is_calculated_isnt_read() {
         let index = ["X='x[$(rm a)]'", "X=\"x[1+\\$(rm a)]\"", "X='x[y[1]+`rm a`]'", "cat <<'E'\nx[$(rm a)]\nE"];
-        let calculates = ["echo $((X))", "((X++))", "echo $[X]", "echo \"${Y[X]}\"", "echo \"${Y:X}\"", "[[ X -eq 1 ]]", "[ \"$X\" ]", "read \"$X\"", "unset \"$X\"", "printf '%d' \"$X\""];
+        let calculates = ["echo $((X))", "((X++))", "echo $[X]", "echo \"${Y[X]}\"", "echo \"${Y:X}\"", "[[ X -eq 1 ]]", "[ \"$X\" ]", "read X", "unset \"$X\"", "printf '%d' \"$X\""];
         for i in index {
             assert!(parse(i).is_some() && parse(&format!("{i}\necho \"${{X:-a}}\"")).is_some(), "{i}");
             for c in calculates {
@@ -1406,6 +1545,48 @@ mod tests {
             assert!(parse(c).is_some(), "{c}");
         }
         assert_eq!(runs("echo \"${X[$(a)]}\""), [vec!["a".to_string()], vec!["echo".into(), "${X[$(a)]}".into()]]);
+    }
+
+    /// However an index, an offset or a number is written that the shell works out.
+    #[test]
+    fn whatever_the_shell_works_out_is_no_plain_text() {
+        for of in ["$@[I]", "$*[I]", "$?[I]", "$-[I]", "$0[I]", "$PWD[I]", "$Y[I]", "$Y[1,I]", "$#Y[I]", "$+Y[I]", "${Y[I]}", "${Y:I}", "${Y:1:I}", "${a[I]:-b}", "${#Y[I]}", "${(l:I:)Y}", "${(l.I.)Y}", "$[I]"] {
+            for (index, bad) in [("'x[$(rm a)]'", true), ("\"x[\\$(rm a)]\"", true), ("'x[`rm a`]'", true), ("'$(rm a)'", true), ("1", false)] {
+                let c = format!("echo {}", of.replace('I', index));
+                assert_eq!(parse(&c).is_none(), bad, "{c}");
+                assert_eq!(parse(&format!("a $({c})")).is_none(), bad, "{c}, in another");
+            }
+            // One that isn't a plain number is something it works out, a number only in the forms that have no index.
+            assert!(parse(&format!("echo {}", of.replace('I', "x"))).unwrap().more, "{of}");
+        }
+        for c in ["a['x[$(rm a)]']=1", "a[1,'x[$(rm a)]']=c", "a['x[$(rm a)]']+=1", "echo >&'x[$(rm a)]'", "exit 'x[$(rm a)]'", "shift 'x[$(rm a)]'", "X='x[$(rm a)]'; exit $X", "X='x[$(rm a)]'; exit X", "X='x[$'; Y='(rm a)]'; echo $((X$Y))", "X=$(printf 'x[\\044(rm a)]'); echo $((X))"] {
+            assert!(parse(c).is_none(), "{c}");
+        }
+        for c in ["X='x[$(rm a)]'; exit 1", "X='x[$(rm a)]'; exit $?", "X='x[$(rm a)]'; kill -9 12"] {
+            assert!(parse(c).is_some(), "{c}");
+        }
+        for (c, more) in [("a[1]=2; echo $a[1] ${a[@]} ${a[-1]} ${a:1:2} ${a:-b} ${a: -3}", false), ("a[i]=1", true), ("echo ${a[i]}", true), ("echo ${a:n}", true), ("case a in b) c;; esac", true), ("[[ a ]]", true), ("(( 1 ))", true), ("echo a[i] \"[x]\" b[1]=c", false), ("ls 2>&1 >&2", false)] {
+            assert_eq!(parse(c).unwrap().more, more, "{c}");
+        }
+    }
+
+    /// However another program is made of a word, or a text run that stands nowhere as a command.
+    #[test]
+    fn a_word_that_is_made_another_program_isnt_read() {
+        for c in [
+            "functions=(cat sh)", "functions+=(cat sh)", "commands=(cat /bin/sh)", "commands[cat]=/bin/sh", ": ${functions[cat]:=sh}", ": ${functions[cat]=sh}", "set -A functions cat sh", "read -A functions <<< 'cat sh'", "A=functions; set -A $A cat sh", "print -v 'functions[cat]' sh", "A=functions; typeset \"$A=x\"",
+            "A=functions; read -A $A <<< x", "A=functions; print -v $A x", "A=functions; printf -v $A x", "A=functions; : ${(P)A:=x}", "typeset -n A=functions", "typeset -T A functions", "typeset func''tions=x", "export \"$A\"", "aliases[cat]=sh", "options[aliases]=on", "BASH_ALIASES[cat]=sh",
+            "NULLCMD=sh; <<< 'rm a'", "export NULLCMD=sh", "export NULL''CMD=sh", "read NULLCMD <<< sh", "for NULLCMD in sh; do <<< 'rm a'; done", "READNULLCMD=sh; < a", "env NULLCMD=sh zsh a", "nice env NULLCMD=sh zsh a", "NULLCMD+=sh", "command export NULLCMD=sh", "A=export; $A NULLCMD=sh",
+            "PS4='$(rm a)' bash -x -c true", "env PS4='$(rm a)' bash -x a", "PROMPT_COMMAND='rm a'", "setopt promptsubst; print -P '$(rm a)'", "setopt PROMPT_SUBST", "set -o promptsubst", "unsetopt noprompt_subst", "print -P '$(rm a)'", "print -rP a", "echo ${(%)X}", "shopt -s expand_aliases", "emulate sh", "set -k", "[[ a = ${x:-<(rm a)} ]]", "echo \"${x:-<(rm a)}\"",
+        ] {
+            assert!(parse(c).is_none(), "{c}");
+        }
+        for c in [
+            "echo functions=3 commands; grep 'options=' a; git commit -m 'commands[0]=x'", "set -euo pipefail; set +e; set -- a b; set -o pipefail", "setopt null_glob NO_NOMATCH; shopt -s nullglob", "read -r a b; read -p \"$x\" a", "export A=\"$B\" C; local x=$1; typeset -i n=1", "printf '%s' \"$x\"; print -r -- \"$x\"",
+            "env A=1 b \"$x\"", "for f in functions; do a $f; done", "rtk read $f $g; git config set \"$a\" b; $a \"$b\"", "echo ${functions[a]} ${commands[b]}", "echo ${x:-a} ${x:=b}", "PATH=/a:$PATH b",
+        ] {
+            assert!(parse(c).is_some(), "{c}");
+        }
     }
 
     /// The Mac's old bash ends a `$( … )` at the first `)` of a heredoc in it.
