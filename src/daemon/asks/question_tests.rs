@@ -2,7 +2,7 @@
 //! screen, one card for one dialog, answered where they can be.
 
 use super::command_tests::until;
-use super::tests::{deciding, perm};
+use super::tests::{decided_auto, deciding, perm};
 use super::*;
 use crate::questions::dialog_tests::{ALL, Dialog, all, asked, screen};
 
@@ -253,4 +253,40 @@ fn a_question_only_to_be_answered_there_is_the_users() {
     assert_eq!(questions::reason_now(&matched, "it costs money"), "it costs money");
     let cut = QuestionSet { cut: true, ..perm("approve Bash: x") };
     assert_eq!((questions::reason_now(&cut, "it needs your call"), questions::out_of_reach(&perm("approve Bash: x"))), (questions::UNREAD.to_string(), None));
+}
+
+/// Something else of its session is open while a question stands (a helper's command), or nobody can tell: not a key
+/// goes in, and the card says why. Once that is over the same answer goes in. The tower's own answer becomes the user's.
+#[test]
+fn no_key_goes_to_a_question_with_something_open_beside_it() {
+    for own in [false, true] {
+        for open in [Some(true), None] {
+            let (mut a, d, shows, ..) = asking("");
+            let term = Arc::new(Mutex::new(Dialog::new(&asked("three"))));
+            shows.lock().unwrap().0 = term.lock().unwrap().show();
+            let (t, now) = (term.clone(), Arc::new(Mutex::new(open)));
+            a.keys = Arc::new(move |_: &str| Box::new(Terminal(t.clone())));
+            let is = now.clone();
+            a.open_beside = Arc::new(move |_: &str| *is.lock().unwrap());
+            let set = a.refresh("t21").unwrap();
+            if own {
+                let recs = Value::Array((0..3).map(|t| json!({ "tab": t, "options": [{ "label": "The first", "why": "", "choice": 0 }] })).collect());
+                decided_auto(&a, &set.id, questions::parse_recs(&recs, &set).unwrap());
+                a.auto_answer(&set.id);
+                until(|| a.get(&set.id).is_some_and(|s| s.state.decision == Decision::Escalated && s.state.phase == Phase::Open));
+                assert!(term.lock().unwrap().log.is_empty() && !d.for_question(&set.id).is_empty(), "{open:?}");
+                continue;
+            }
+            a.escalate(&set.id, "the user decides");
+            let e = a.answer(&set.id, &all(), true).unwrap_err().to_string();
+            let card = d.for_question(&set.id)[0].clone();
+            let why = d.get(&card).unwrap().again.unwrap().why;
+            let word = if open.is_some() { "a helper or another command of that session is open too" } else { "whether that session waits for something else too can't be read" };
+            assert!(e.contains(word) && why.contains(word), "{e} / {why}");
+            assert!(term.lock().unwrap().log.is_empty() && a.get(&set.id).is_some(), "{open:?}");
+            *now.lock().unwrap() = Some(false);
+            a.answer(&set.id, &all(), true).unwrap();
+            assert_eq!(term.lock().unwrap().sent.clone().unwrap(), ALL);
+        }
+    }
 }

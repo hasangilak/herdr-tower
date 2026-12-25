@@ -35,6 +35,11 @@ pub struct Call {
 /// The Bash calls of a transcript's last step that have no result yet (an
 /// agent can make several at once).
 pub fn pending(jsonl: &str) -> Vec<Call> {
+    open_in(jsonl).into_iter().flatten().filter(|c| !c.command.is_empty()).collect()
+}
+
+/// Every call of a transcript's last step that has no result yet, whatever its tool (none but for Bash: only that it is).
+fn open_in(jsonl: &str) -> Vec<Option<Call>> {
     let mut step = String::new();
     let mut open: Vec<(String, Option<Call>)> = vec![];
     for line in jsonl.lines() {
@@ -65,7 +70,18 @@ pub fn pending(jsonl: &str) -> Vec<Call> {
             }
         }
     }
-    open.into_iter().filter_map(|(_, c)| c).filter(|c| !c.command.is_empty()).collect()
+    open.into_iter().map(|(_, c)| c).collect()
+}
+
+/// Whether the session whose transcript is at `path` has something else open while its question stands: another call of
+/// the same message, or one of a helper agent's. Its prompt would come up in the moment the question is over, and
+/// nothing on the screen says so before; one that only runs looks the same. None: nobody can tell (its question isn't
+/// in there).
+pub fn open_beside_question(path: &Path) -> Option<bool> {
+    let asked = crate::questions::transcript_questions(&last_of(path, 2 * HELPER_TAIL)?)?;
+    // (It has written nothing since it asked, and a helper that waits doesn't either: however long ago that was.)
+    let since = std::fs::metadata(path).and_then(|m| m.modified()).ok()?.elapsed().unwrap_or_default();
+    Some(asked.beside || helpers(path, HELPER_AGE + since).iter().any(|p| tail(p).is_none_or(|t| !open_in(&t).is_empty())))
 }
 
 /// The call the prompt `detail` shows, of the session whose transcript is at
@@ -561,6 +577,44 @@ mod tests {
         assert_eq!((refused(&own, "rm -rf out", at), refused(&own, "rm -rf old", at), refused(&own, "rm -rf new", at)), (Some(true), Some(true), None));
         assert_eq!(stopped_on_refusal(&own).unwrap().command, "rm -rf out");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What waits beside a question: a call of its own message, or a helper's, whatever its tool and however long both
+    /// have stood there.
+    #[test]
+    fn what_is_open_beside_a_question_is_known() {
+        let call = |message: &str, id: &str, tool: &str, input: Value| line(message, "/w", &serde_json::json!({ "type": "tool_use", "id": id, "name": tool, "input": input }).to_string());
+        let asks = call("m1", "q", "AskUserQuestion", serde_json::json!({ "questions": [{ "header": "Paint", "question": "Which colour?", "options": [{ "label": "Green" }, { "label": "Blue" }] }] }));
+        let (edits, over) = (call("m1", "e", "Edit", serde_json::json!({ "file_path": "/w/a.txt" })), became("e", 5, Some("done")));
+        let helpers_call = call("h1", "b", "WebFetch", serde_json::json!({ "url": "https://example.com" }));
+        let helpers_over = became("b", 5, Some("done"));
+        let hours_ago = |h: u64| SystemTime::now() - Duration::from_secs(h * 3600);
+        for (n, (what, own, helper, helper_wrote, open)) in [
+            ("alone", vec![&asks], vec![], 0, Some(false)),
+            ("a call of the same message", vec![&asks, &edits], vec![], 0, Some(true)),
+            ("that one is over", vec![&edits, &asks, &over], vec![], 0, Some(false)),
+            ("a helper's call", vec![&asks], vec![&helpers_call], 7, Some(true)),
+            ("a helper's that is over", vec![&asks], vec![&helpers_call, &helpers_over], 7, Some(false)),
+            ("one nobody wrote to for long before the question", vec![&asks], vec![&helpers_call], 12, Some(false)),
+            ("no question", vec![&edits], vec![], 0, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = std::env::temp_dir().join(format!("tower-beside-{}-{n}", std::process::id()));
+            let (path, sub) = (dir.join("s1.jsonl"), dir.join("s1/subagents/workflows/w1/agent-1.jsonl"));
+            std::fs::create_dir_all(sub.parent().unwrap()).unwrap();
+            let write = |p: &Path, lines: &[&String], ago: u64| {
+                std::fs::write(p, lines.iter().map(|l| l.as_str()).collect::<Vec<_>>().join("\n")).unwrap();
+                std::fs::File::options().write(true).open(p).unwrap().set_modified(hours_ago(ago)).unwrap();
+            };
+            // (The question has stood there for six hours.)
+            write(&path, &own, 6);
+            write(&sub, &helper, helper_wrote);
+            assert_eq!(open_beside_question(&path), open, "{what}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        assert_eq!(open_beside_question(Path::new("/nowhere/s1.jsonl")), None);
     }
 
     /// Questions in a dialog: answered, sent away, or still there.

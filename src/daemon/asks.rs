@@ -935,6 +935,8 @@ pub struct Asks {
     screen: Screen,
     /// A session's dialog, looked at once; tests give their own.
     looks: Looks,
+    /// Whether something else of a session is open while its question stands (`calls::open_beside_question`).
+    open_beside: Arc<dyn Fn(&str) -> Option<bool> + Send + Sync>,
     /// A reply's way into its session; tests give their own.
     finds: Finds,
     types: Types,
@@ -1079,6 +1081,7 @@ impl Asks {
             decisions: Arc::default(),
             screen: Arc::new(|address: &str| hc::screen(address).ok().filter(|o| o.code == 0).map(|o| o.stdout)),
             looks: Arc::new(look),
+            open_beside: Arc::new(|address: &str| if cfg!(test) { Some(false) } else { open_beside(address) }),
             finds: Arc::new(hc::lookup),
             types: Arc::new(type_into),
             keys: Arc::new(|address: &str| Box::new(questions::Hc { address: address.into() })),
@@ -4022,6 +4025,10 @@ impl Asks {
             // in), nothing more goes in: not a key, not a word.
             let id = now.id.clone();
             let open = || (!tracked || self.get(&id).is_some()) && self.stands_still(&now, &looked);
+            // A key for its question could land in what comes up behind that: then none goes in.
+            if now.kind == "claude-ask" && let Some(why) = kept_from((self.open_beside)(&address)) {
+                return Err(questions::Stopped { step: "the question".into(), message: why.into() });
+            }
             let mut term = Guarded { term: (self.keys)(&address), open: &open, went_on: &|| self.next_shows(&now), same_one: &|| self.is_still(&now) };
             questions::drive(&mut term, &now, &answers, submit)
         });
@@ -4623,6 +4630,20 @@ pub(super) fn is_set_id(s: &str) -> bool {
 fn dialog_on(text: &str, failover: bool) -> Option<questions::Screen> {
     let screen = questions::parse_screen(text)?;
     (screen.kind != "menu" || !failover || !super::failover::limit_on_screen(text)).then_some(screen)
+}
+
+/// Whether something else of the session at `address` is open while its question stands. None: nobody can tell.
+pub fn open_beside(address: &str) -> Option<bool> {
+    crate::calls::open_beside_question(&withdrawn::transcript(address, &Value::Null)?)
+}
+
+/// Why no key goes to a question, by `open_beside`. None: they may.
+pub fn kept_from(open: Option<bool>) -> Option<&'static str> {
+    match open {
+        Some(false) => None,
+        Some(true) => Some("a helper or another command of that session is open too, and the answer could land in its prompt: answer in the session, or try again in a moment"),
+        None => Some("whether that session waits for something else too can't be read: answer in the session"),
+    }
 }
 
 /// What a session's terminal shows, looked at once.
@@ -10809,7 +10830,7 @@ pub(super) mod tests {
     }
 
     /// Decided for the tower to answer. (`recommend` starts that in a thread of its own.)
-    fn decided_auto(a: &Asks, id: &str, recs: Vec<questions::TabRecs>) -> QuestionSet {
+    pub(super) fn decided_auto(a: &Asks, id: &str, recs: Vec<questions::TabRecs>) -> QuestionSet {
         let mut i = a.inner.lock().unwrap();
         let s = i.sets.iter_mut().find(|s| s.id == id).unwrap();
         s.recommendations = Some(recs);
