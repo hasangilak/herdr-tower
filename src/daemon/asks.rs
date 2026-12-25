@@ -10961,7 +10961,9 @@ pub(super) mod tests {
             let lost = a.upsert(QuestionSet { command: String::new(), ..two.clone() });
             assert_eq!((&lost.id, &lost.command), (&now.id, &two.command), "{what}");
             escalate_perm(&a, &now);
-            assert!(d.for_question(&now.id)[0] != card && !d.get(&card).unwrap().unanswered(), "{what}: a card of its own");
+            assert!(d.for_question(&now.id)[0] != card && d.get(&card).unwrap().closed_ms.is_some(), "{what}: a card of its own, and the first one's is over");
+            // (That it was answered in its terminal is noted off this thread, a moment later.)
+            until("the first one is noted as answered", || !d.get(&card).unwrap().unanswered());
             // And a yes to this one is typed, also where only its session is named. (No terminal here: its card says so.)
             for target in ["t37", now.id.as_str()] {
                 let e = a.answer(target, &ans0(), true).unwrap_err().to_string();
