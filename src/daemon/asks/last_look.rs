@@ -18,7 +18,9 @@
 //! session at work.
 //!
 //! A turn that asks nothing (background work that came back) leaves the
-//! question the last one: its answer goes in.
+//! question open: its answer goes in, and names it (`Bare`). No rule of words
+//! can tell for sure that a message asks nothing, and a "Yes" alone is read
+//! as the answer to what was said last.
 
 use super::*;
 
@@ -100,6 +102,18 @@ impl std::fmt::Display for NotYet {
 }
 
 impl std::error::Error for NotYet {}
+
+/// Not a key of it went: other words than its question were said last, and it doesn't name what it answers.
+#[derive(Debug)]
+pub(super) struct Bare(String);
+
+impl std::fmt::Display for Bare {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} said something else since it asked this", self.0)
+    }
+}
+
+impl std::error::Error for Bare {}
 
 /// What a session said last.
 #[derive(Debug, Clone, PartialEq)]
@@ -238,8 +252,10 @@ fn who_of(address: &str, r: &Reply) -> String {
 impl Asks {
     /// The question `r` answers is the last one its session asked, open and
     /// the same, by its id and its words. An error when it isn't, or nobody
-    /// can tell: then nothing may be typed. `row`: its terminal now.
-    pub(super) fn still_asked(&self, address: &str, r: &Reply, waited: bool, row: &Value) -> Result<()> {
+    /// can tell: then nothing may be typed. `row`: its terminal now. `named`:
+    /// what is typed says what it answers; it has to when the session's last
+    /// words are any but the question's (`Bare`).
+    pub(super) fn still_asked(&self, address: &str, r: &Reply, waited: bool, named: bool, row: &Value) -> Result<()> {
         let who = who_of(address, r);
         let Some(asked) = self.open_on_its_card(address, r, waited)? else { return Err(NotAsked::Unread { who }.into()) };
         let end = self.last_end(address, &asked, row);
@@ -249,7 +265,12 @@ impl Asks {
             Latest::Said(words) => (same_words(&asked, &words), words),
             Latest::Shown(words) => (shows_the_same(&asked, &words), words),
         };
-        if same || !asks(&words) { Ok(()) } else { Err(NotAsked::Else { who }.into()) }
+        match same {
+            true => Ok(()),
+            false if asks(&words) => Err(NotAsked::Else { who }.into()),
+            false if named => Ok(()),
+            false => Err(Bare(who).into()),
+        }
     }
 
     /// The last turn's end of `address` that was read. The file of an older tower has none, only the turn it looked at
@@ -383,10 +404,13 @@ mod tests {
         let r = Reply::to(&a.get(&q.id).unwrap(), "Yes.", None, &SessionStatus::Idle, true, 1);
         let card = |a: &Asks, r: &Reply, waited: bool| a.open_on_its_card("tw-open1", r, waited);
         assert_eq!(card(&a, &r, false).unwrap().unwrap().id, q.id);
-        // By what its session said last, as far as its screen shows it.
-        for (shown, goes) in [("he boat list has two columns. Shall I sort it by name?", true), (NEXT, false), ("The oars are counted.", true)] {
+        // By what its session said last, as far as its screen shows it. (Other words that ask nothing by any rule: it goes
+        // in when it names its question.)
+        for (shown, goes) in [("he boat list has two columns. Shall I sort it by name?", [true, true]), (NEXT, [false, false]), ("The oars are counted.", [false, true])] {
             a.arrivals.said = Arc::new(move |_: &Look| Latest::Shown(shown.into()));
-            assert_eq!(a.still_asked("tw-open1", &r, false, &Value::Null).is_ok(), goes, "{shown}");
+            let look = |named: bool| a.still_asked("tw-open1", &r, false, named, &Value::Null);
+            assert_eq!([look(false).is_ok(), look(true).is_ok()], goes, "{shown}");
+            assert_eq!(look(false).is_err_and(|e| e.is::<Bare>()), goes == [false, true], "{shown}");
         }
         // Over, and why. (An answer that waited closed it itself, and its card may have been put away since.)
         let over = |why: CloseWhy| {
@@ -409,7 +433,7 @@ mod tests {
         a.inner.lock().unwrap().past.clear();
         assert_eq!(card(&a, &r, true).unwrap().unwrap().id, q.id);
         let bare = Reply { card: None, ..r.clone() };
-        let no = a.still_asked("tw-open1", &bare, true, &Value::Null).unwrap_err();
+        let no = a.still_asked("tw-open1", &bare, true, true, &Value::Null).unwrap_err();
         assert_eq!(no.downcast_ref::<NotAsked>(), Some(&NotAsked::Unread { who: "boats".into() }));
         a.asked_after(questions::text_set("tw-open1", "boats", NEXT, ""), true);
         assert_eq!(card(&a, &r, true), Err(NotAsked::Else { who: "boats".into() }));
@@ -428,7 +452,7 @@ mod tests {
         a.turn_said("tw-codex1", &row(3, now), Some(&read(short)));
         let q = a.asked_after(questions::text_set("tw-codex1", "fence", &read(short), ""), true);
         let r = Reply::to(&a.get(&q.id).unwrap(), "Yes.", None, &SessionStatus::Idle, true, now);
-        let goes = |row: &Value| a.still_asked("tw-codex1", &r, false, row);
+        let goes = |row: &Value| a.still_asked("tw-codex1", &r, false, false, row);
         assert!(goes(&row(3, now)).is_ok());
         // Its next turn ended: not known at first, then it asks something else.
         assert!(goes(&row(4, now)).unwrap_err().is::<NotYet>());

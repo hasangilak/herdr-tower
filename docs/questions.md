@@ -226,8 +226,9 @@ taken back is undecided again, and the user's after the usual wait.
 
 A reply that waited says what it answers when it goes in: `About "Want me to
 open the PR, or wait?": Yes, open it.` The turn it waited for was about
-something else. (An answer that is a command, `/compact`, goes in as it is;
-one that begins with a path, `/var/data`, is no command.)
+something else. With several questions on one card, each stands there under the
+number its answer has. (An answer that is a command, `/compact`, goes in as it
+is; one that begins with a path, `/var/data`, is no command.)
 
 An answer goes in only under its own question. Right before the keys, in the
 step that sees whether the session is at rest, the tower looks whether that
@@ -251,8 +252,11 @@ for an answer pressed now, for one that waited, and for the tower's own.
   question open, and no turn ended since.)
 - Its turn ended a moment ago, and what it said isn't known yet: the answer
   waits, a few seconds mostly, and goes in by itself.
-- A turn that asked nothing since (background work that reported back) leaves
-  the question the last one: the answer goes in.
+- Other words than the question stand last, and no rule sees a question in them
+  (background work that reported back, a reply to another session): the answer
+  goes in at once and says what it answers, as one that waited does, the user's
+  and the tower's own. No rule of words can tell for sure that a message asks
+  nothing, and a "Yes" alone is read as the answer to what was said last.
 
 Its answer is **one reply** typed into the session as the user would (no
 sender note): the chosen recommendation's text or the user's own words

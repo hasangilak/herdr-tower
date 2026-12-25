@@ -43,7 +43,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::last_look::{Latest, Look, NotYet, latest};
+use super::last_look::{Bare, Latest, Look, NotYet, latest};
 use super::*;
 use crate::daemon::arrived::{self, Hand, NoWord, Place};
 use crate::daemon::typed::words;
@@ -530,12 +530,26 @@ impl Asks {
 
     /// Types `typed` into `address`, unless a restart of it on an update began since that was looked at. (Each says
     /// first what it does and looks for the other then: the restart for an answer on its way, this for a restart.)
-    /// What `r` answers is looked at right before the keys (`last_look`).
-    fn types_in(&self, address: &str, r: &Reply, typed: &str, waited: bool) -> Result<()> {
-        if crate::daemon::restart::holds(address) {
-            return Err(AtWork(address.into()).into());
+    /// What it answers is looked at right before the keys (`last_look`): when other words stand there last, it is
+    /// typed with its question's name, as one that waited is. (Noted so before its first key: `g` is looked for by what
+    /// was typed.)
+    fn types_in(&self, g: &mut Going, typed: &str, waited: bool) -> Result<()> {
+        if crate::daemon::restart::holds(&g.session) {
+            return Err(AtWork(g.session.clone()).into());
         }
-        (self.types)(address, typed, &|row: &Value| self.still_asked(address, r, waited, row))
+        let named = g.reply.words();
+        let types = |g: &Going, typed: &str| (self.types)(&g.session, typed, &|row: &Value| self.still_asked(&g.session, &g.reply, waited, typed == named, row));
+        match types(g, typed) {
+            Err(e) if e.is::<Bare>() => {
+                g.typed = questions::clean_text(&named);
+                if let Some(o) = self.inner.lock().unwrap_or_else(|e| e.into_inner()).going.iter_mut().find(|o| o.is(g)) {
+                    o.typed.clone_from(&g.typed);
+                }
+                self.save();
+                types(g, &named)
+            }
+            went => went,
+        }
     }
 
     /// Types the user's answer `r` into its session (`typed`: its words
@@ -569,7 +583,7 @@ impl Asks {
         if one?.is_some() {
             return Ok(Went::Not);
         }
-        let went = self.types_in(address, &g.reply, &typed, waited);
+        let went = self.types_in(&mut g, &typed, waited);
         self.is_typed(&g);
         let Err(e) = went else { return Ok(Went::In(Some(g))) };
         if let Some(no) = e.downcast_ref::<NotAsked>() {
@@ -633,7 +647,7 @@ impl Asks {
         if !free {
             return Ok(Went::Not);
         }
-        let Err(e) = self.types_in(address, &g.reply, typed, waited) else { return Ok(Went::In(None)) };
+        let Err(e) = self.types_in(&mut g, typed, waited) else { return Ok(Went::In(None)) };
         if not_a_key(&e)
             && let Some(went) = self.back_to_wait(&g, waited, None)?
         {
@@ -1427,7 +1441,7 @@ fn stands_since(set: &mut QuestionSet, words: &str) {
 #[cfg(test)]
 mod tests {
     use super::super::command_tests::until;
-    use super::super::tests::{deciding, types_with};
+    use super::super::tests::{deciding, tmp, types_with};
     use super::*;
     use crate::decisions::State;
 
@@ -4252,9 +4266,68 @@ mod tests {
         }
     }
 
-    /// The question still stands there: its answer goes in at once, on one look, also when background work reported
-    /// back since. When nobody can tell what stands there, nothing is typed: the card is open with the words, and
-    /// says so once. While the turn's end isn't known yet, the answer waits for that by itself.
+    /// Its session said something else since, and no rule of words sees a question in that. The answer goes in at once,
+    /// and says what it answers: a yes alone would be one to what stands there last. Whatever it says, whoever gave it;
+    /// a command stays one, and one under its own question goes in as it is. It is looked for as it was typed, and is
+    /// in the file so before its first key.
+    #[test]
+    fn an_answer_names_its_question_when_other_words_stand_last() {
+        let row = "The table has a row for each boat, with its length and its colour. ".repeat(14);
+        let far_up = format!("The oars are counted. Shall I delete the old list?\n\n{row}");
+        // (None of these is a question by the rules. Should one be some day, its answer is refused, and another belongs here.)
+        let others = [
+            "The oars are counted.",
+            "The oars are counted. Say yes, and I delete the old list.",
+            "The oars are counted. With a yes from here the old list goes.",
+            "The oars are counted. Type yes to delete the old list.",
+            "Die Ruder sind gezählt. Bei Ja lösche ich die alte Liste.",
+            far_up.as_str(),
+        ];
+        let named = |words: &str| format!("About \"Shall I sort it by name?\": {words}");
+        let by_length = json!({ "options": [], "other": "By length, the small ones first." });
+        let answers = [json!({ "options": [], "other": "Yes" }), by_length, json!({ "options": [], "other": "/compact" })];
+        for (n, last) in others.into_iter().chain([ASKS]).enumerate() {
+            for (k, choice) in answers.iter().enumerate() {
+                for theirs in [true, false] {
+                    let words = choice["other"].as_str().unwrap();
+                    let what = format!("{words:?} after {:?}, the user's: {theirs}", last.chars().take(80).collect::<String>());
+                    let mut s = shed(&says(&[Some(true)]));
+                    let _last = said_by(&mut s, last);
+                    let looked: Said = Arc::default();
+                    let l = looked.clone();
+                    s.a.arrivals.there = Arc::new(move |_: &str, typed: &str, _: &[Place]| {
+                        l.lock().unwrap().push(typed.to_string());
+                        Ok(Some(true))
+                    });
+                    let dir = tmp("names-it");
+                    let file = dir.0.join("questions.json");
+                    s.a.store = Some(Arc::new((file.clone(), Mutex::new(()))));
+                    let (kept, typed) = (Said::default(), s.typed.clone());
+                    let in_file = kept.clone();
+                    s.a.types = Arc::new(move |_: &str, text: &str, still: Still| {
+                        still(&Value::Null)?;
+                        in_file.lock().unwrap().extend(Saved::load(&file).going.iter().map(|g| g.typed.clone()));
+                        typed.lock().unwrap().push(text.into());
+                        Ok(())
+                    });
+                    let (q, _) = s.asked(&format!("tw-names{n}{k}{theirs}"));
+                    let told = s.told();
+                    let answer = [Answer { tab: 0, choice: choice.clone(), attachments: vec![] }];
+                    let done = if theirs { s.a.answer(&q.id, &answer, true) } else { s.a.reply(&s.a.get(&q.id).unwrap(), &answer, false) };
+                    assert_eq!(done.map(|d| (d.state.phase, d.answered_with)).map_err(|e| format!("{e:#}")), Ok((Phase::Answered, words.to_string())), "{what}");
+                    let goes = if last == ASKS || words.starts_with('/') { words.to_string() } else { named(words) };
+                    assert_eq!((s.typed.lock().unwrap().clone(), kept.lock().unwrap().clone()), (vec![goes.clone()], vec![goes.clone()]), "{what}");
+                    until(|| s.looked_for() == 0);
+                    assert!(looked.lock().unwrap().iter().all(|t| *t == goes) && looked.lock().unwrap().is_empty() != theirs, "{what}: {:?}", looked.lock().unwrap());
+                    assert_eq!(s.told(), told, "{what}");
+                }
+            }
+        }
+    }
+
+    /// The question still stands there: its answer goes in at once, on one look. (On two when background work reported
+    /// back since: it says what it answers then.) When nobody can tell what stands there, nothing is typed: the card is
+    /// open with the words, and says so once. While the turn's end isn't known yet, the answer waits for that by itself.
     #[test]
     fn an_answer_goes_in_at_once_while_its_question_stands_there() {
         for (n, said) in [ASKS, "The oars are counted.", "", "…"].into_iter().enumerate() {
@@ -4269,7 +4342,7 @@ mod tests {
             let (q, card) = s.asked(&format!("tw-stands{n}"));
             let told = s.told();
             let r = s.a.answer(&q.id, &own(YES), true).map(|set| set.state.phase).map_err(|e| format!("{e:#}"));
-            assert_eq!(looks.load(Ordering::SeqCst), 1, "{said}");
+            assert_eq!(looks.load(Ordering::SeqCst), if said == "The oars are counted." { 2 } else { 1 }, "{said}");
             if said.is_empty() {
                 // (A tower's own then: its question is the user's from now on.)
                 let (q, card) = s.asked("tw-stands-own");
@@ -4352,6 +4425,11 @@ mod tests {
         }
     }
 
+    thread_local! {
+        /// Whether the last look of this thread found other words than the question, that ask nothing.
+        static OTHER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     /// One order of things; what was lost in it.
     fn storm(seed: u64) -> Vec<String> {
         let dice = |n: u64| Dice(Mutex::new((seed * 1_000 + n).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1));
@@ -4360,7 +4438,8 @@ mod tests {
         let (working, over) = (Arc::new(std::sync::atomic::AtomicBool::new(seed % 2 == 0)), Arc::new(std::sync::atomic::AtomicBool::new(false)));
         let arrived: Said = Arc::default();
         let log: Said = Arc::default();
-        // Whether it asks something else by now; and what was typed although it did so before the last look at it.
+        // Whether it asks something else by now; and what was typed although it did so before the last look at it, or
+        // typed bare after other words.
         let (asks_else, under_another) = (Arc::new(std::sync::atomic::AtomicBool::new(false)), Said::default());
         let note = |l: &Said, what: String| l.lock().unwrap().push(what);
         (s.a.arrivals.within, s.a.arrivals.late, s.a.arrivals.insist, s.a.waits.card_ms) = (Duration::from_millis(30), Duration::from_millis(60), Duration::from_millis(20), 8);
@@ -4374,7 +4453,7 @@ mod tests {
                     note(&l, format!("not typed, {e:#}: {text}"));
                     return Err(e);
                 }
-                if before {
+                if before || OTHER.get() && !text.starts_with("About \"") {
                     bad.lock().unwrap().push(text.to_string());
                 }
                 if w.load(Ordering::SeqCst) && d.below(3) > 0 {
@@ -4401,10 +4480,14 @@ mod tests {
                 if d.below(12) == 0 { Err(NoWord) } else { Ok(Some(a.lock().unwrap().iter().any(|x| x == text))) }
             });
             let (d, asks) = (dice(3), asks_else.clone());
-            s.a.arrivals.said = Arc::new(move |_: &Look| match d.below(8) {
-                0 => Latest::NotYet,
-                _ if asks.load(Ordering::SeqCst) => Latest::Said(NEXT.into()),
-                n => Latest::Said(if n < 4 { ASKS } else { "The oars are counted." }.into()),
+            s.a.arrivals.said = Arc::new(move |_: &Look| {
+                let n = d.below(8);
+                OTHER.set(n >= 4);
+                match n {
+                    0 => Latest::NotYet,
+                    _ if asks.load(Ordering::SeqCst) => Latest::Said(NEXT.into()),
+                    n => Latest::Said(if n < 4 { ASKS } else { "The oars are counted." }.into()),
+                }
             });
             let (w, o) = (working.clone(), over.clone());
             s.a.finds = Arc::new(move |_: &str| match () {
@@ -4491,7 +4574,7 @@ mod tests {
         let (arrived, told, back) = (arrived.lock().unwrap().join(" | "), s.user.lock().unwrap().join(" | "), back.lock().unwrap().join(" | "));
         let mut lost = vec![];
         for words in under_another.lock().unwrap().iter() {
-            lost.push(format!("seed {seed}: \"{words}\" went in under another question.\n  {}", log.lock().unwrap().join("\n  ")));
+            lost.push(format!("seed {seed}: \"{words}\" went in under another question, or bare after other words.\n  {}", log.lock().unwrap().join("\n  ")));
         }
         let sent = sent.into_inner().unwrap();
         // (One that was refused is still in the field it was typed in, unless its sender read that it is on its card.)

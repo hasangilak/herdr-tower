@@ -320,17 +320,27 @@ impl Reply {
         }
     }
 
-    /// What is typed. It waited through a turn of its own, which may have
-    /// ended with another question, so it says what it answers, as an answer
-    /// that goes through the queue does. (A command stays one.)
+    /// What is typed when other words than its question may stand last in the
+    /// session: it waited through a turn, or something else was said since
+    /// (`last_look::Bare`). It says what it answers, as an answer that goes
+    /// through the queue does. (A command stays one.)
     fn words(&self) -> String {
-        let asked = self.asked.split_whitespace().collect::<Vec<_>>().join(" ");
+        let line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        // (Several questions: each under the number its answer has.)
+        let tabs = self.card.iter().flat_map(|c| &c.set.tabs).map(|t| line(&t.question)).collect::<Vec<_>>();
+        let asked = match tabs.len() {
+            0 | 1 => vec![line(&self.asked)],
+            _ => tabs.iter().enumerate().map(|(n, q)| format!("{}. {q}", n + 1)).collect(),
+        };
+        // (It may say them already: `labelled`.)
+        let (text, one) = (line(&self.text), asked.len() == 1);
+        let says_it = asked.iter().all(|q| if one { text.starts_with(q) } else { text.contains(q) });
         // (`/compact`, `/plugin:do-it now`; not a path: `/var/data`.)
-        // (It may start with the question already: `labelled`.)
-        if asked.is_empty() || super::arrived::a_command(&self.text) || self.text.starts_with(&asked) {
+        if says_it || super::arrived::a_command(&self.text) {
             return self.text.clone();
         }
-        format!("About \"{}\": {}", clip(&asked, 200), self.text)
+        let asked = asked.iter().map(|q| crate::gist::cut_at_word(q, 200)).collect::<Vec<_>>().join(" ");
+        format!("About \"{asked}\": {}", self.text)
     }
 
     /// Whether this look can't say if it is too old: it says nothing of
@@ -8740,6 +8750,19 @@ pub(super) mod tests {
         assert_eq!(r("Shall I\n compact  first?", "yes"), "About \"Shall I compact first?\": yes");
         assert_eq!(r("Shall I compact first?", "/compact"), "/compact", "a command stays one");
         assert_eq!(r("", "yes"), "yes", "one an older tower kept doesn't say");
+        // A long one is cut at a word.
+        let long = format!("Shall I move {}to the shed?", "the small boats and the oars ".repeat(9));
+        let said = r(&long, "yes");
+        let name = said.strip_prefix("About \"").and_then(|s| s.strip_suffix("…\": yes")).unwrap();
+        assert!(name.chars().count() < 200 && long.starts_with(&format!("{name} ")), "{said}");
+        // Several, each under the number its answer has; not when each stands in front of its answer already.
+        let mut set = questions::text_set("t5", "yard", "Shall I take the gate down, with its hinges?", "");
+        set.tabs = ["Take the old gate down?", "Its hinges  as well?"].map(|q| questions::Tab { question: q.into(), ..Default::default() }).to_vec();
+        let both = |text: &str| Reply { asked: set.tabs[0].question.clone(), ..Reply::to(&set, text, None, &SessionStatus::Idle, true, 1) }.words();
+        assert_eq!(both("1. Yes\n2. Not yet"), "About \"1. Take the old gate down? 2. Its hinges as well?\": 1. Yes\n2. Not yet");
+        assert_eq!(both("2. Not yet"), "About \"1. Take the old gate down? 2. Its hinges as well?\": 2. Not yet");
+        let each = "1. Take the old gate down? Yes\n2. Its hinges as well? No";
+        assert_eq!(both(each), each);
     }
 
     /// A look that doesn't say since when the session is idle can't say that
