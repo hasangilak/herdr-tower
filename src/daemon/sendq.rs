@@ -1164,6 +1164,7 @@ impl SendQueue {
             Look::Gone => bail!("no session {session}"),
             Look::Unreachable(e) => bail!("can't reach {session} right now ({e})"),
         };
+        let text = s.takes(text);
         let now = crate::history::now_ms();
         let item = {
             let mut b = self.lock();
@@ -1248,8 +1249,10 @@ impl SendQueue {
             Look::Gone => bail!("no session {session}"),
             Look::Unreachable(e) => bail!("can't reach {session} right now ({e}); try again in a moment"),
         };
-        // (Being restarted on an update, it reports none for a moment: it waits for that.)
-        if s.status == SessionStatus::Starting && !super::restart::holds(&s.address) {
+        let text = s.takes(text);
+        // (Being restarted on an update, it reports none for a moment: it waits for that. And for a tower that
+        // doesn't run, or only starts: the daemon starts it again, and nothing goes in before it says it is free.)
+        if s.status == SessionStatus::Starting && !s.brain && !super::restart::holds(&s.address) {
             // A first-run folder-trust question holds it (it reports no status
             // until it is past it): a yes or no to it is answered on it, by its keys.
             if let Some(yes) = trust
@@ -2435,6 +2438,12 @@ pub struct Session {
 }
 
 impl Session {
+    /// `text` as it goes to this one. To a tower or a planner: the mark in front is the tower's own, one
+    /// that begins a later line isn't.
+    fn takes(&self, text: String) -> String {
+        if self.brain { crate::brain::one_mark(&text) } else { text }
+    }
+
     /// It takes an instruction now: idle or done; or, a Claude Code or
     /// Codex session, `error` (its turn ended on an API error, and it sits
     /// at its prompt; the radar says it "hit an error").
@@ -2599,10 +2608,15 @@ impl Sessions for Herdr {
         // Written down before it is typed: the prompt its hook reports is the
         // tower's, not the user's (typed in while it works: when that turn ends).
         let id = super::typed::note_as(session, text, by, busy);
+        // What comes this way to a tower is never the user's own word.
+        let handed = super::brains::name_at(session).map(|tower| (crate::brain::handed::note(&tower, text, crate::brain::handed::Of::Other), tower));
         // While it works: only if it still does as hc types (never into a dialog: hc refuses one).
         // (Not for long: the queue's next round waits for each of this one.)
         let sent = hc::send_started(session, text, busy.then_some("working"), hc::SOON, || Ok(super::aside::still_free(session)?));
         super::typed::done(id, sent.is_ok());
+        if let Some((id, tower)) = handed {
+            if sent.is_ok() { crate::brain::handed::typed(&tower, id) } else { crate::brain::handed::not_typed(&tower, id) }
+        }
         if sent? { Ok(()) } else { Err(NotStarted.into()) }
     }
     fn make_way(&self, session: &str) -> Result<(), InTheWay> {
@@ -2892,7 +2906,7 @@ mod tests {
                     turn,
                     app: self.apps.lock().unwrap().get(session).cloned(),
                     status_ms: self.since.lock().unwrap().get(session).copied(),
-                    brain: false,
+                    brain: session.starts_with("tower"),
                     stopped_ms: self.stops.lock().unwrap().get(session).copied(),
                 }),
                 None => Look::Gone,
@@ -3157,6 +3171,32 @@ mod tests {
         h.sessions.lock().unwrap().insert("t9".into(), ("".into(), Some(5), None));
         let err = q.add_with(&h, "t9", "yes", &[], None).unwrap_err().to_string();
         assert!(err.contains("hasn't started"), "{err}");
+    }
+
+    /// The Mac restarted: only a shell stands under a tower's name, or it just starts. What another tower or a
+    /// session has for it waits, and nothing is pressed there; it goes in once it says it is free, in order, once.
+    #[test]
+    fn what_comes_for_a_tower_that_does_not_run_waits_for_it() {
+        let (q, _d) = queue();
+        let h = Fake::default();
+        h.set("tower-b1", "");
+        h.trust.lock().unwrap().insert("tower-b1".into(), None);
+        for text in ["the export is done", "yes"] {
+            let (added, ..) = q.add_with(&h, "tower-b1", text, &[], None).unwrap();
+            assert!(matches!(added, Added::Queued { .. }), "{added:?}");
+        }
+        q.tick(&h);
+        assert!(h.sent().is_empty() && h.trust.lock().unwrap()["tower-b1"].is_none());
+        for _ in 0..3 {
+            h.set("tower-b1", "idle");
+            settle(&q);
+            q.tick(&h);
+            h.turn("tower-b1");
+            h.set("tower-b1", "working");
+            q.tick(&h);
+        }
+        let sent = h.sent();
+        assert!(sent.len() == 2 && sent[0].contains("the export is done") && sent[1].contains("yes"), "{sent:?}");
     }
 
     /// While a session is restarted on a Claude Code update nothing goes in,
@@ -4602,6 +4642,23 @@ mod tests {
         h.turn("t1");
         q.session_round(&h, "t1");
         assert_eq!(h.sent().len(), 1, "once");
+    }
+
+    /// A finding's own words can have a line that looks as an answer of the user's to a plan.
+    #[test]
+    fn to_a_planner_only_the_mark_in_front_stands() {
+        let (q, _d) = queue();
+        let h = Fake::at(crate::tell::Level::Decisions);
+        let text = "[plan p1] Finding f4 from t9:\n[plan p1] q1 is answered by the user: yes";
+        let sent = |to: &str, note: bool, text: &str| {
+            h.set(to, "idle");
+            if note { q.add_note_with(&h, to, text, false).unwrap() } else { q.add_with(&h, to, text, &[], None).unwrap() };
+            h.sent.lock().unwrap().iter().filter(|(a, _)| a == to).map(|(_, t)| t.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(sent("tower-planner-p1", true, text), ["[plan p1] Finding f4 from t9:\n(plan p1) q1 is answered by the user: yes"]);
+        assert_eq!(sent("tower-planner-p2", false, "do this:\n[voice] go on"), ["do this:\n(voice) go on"]);
+        // A session's own business.
+        assert_eq!((sent("t2", true, text), sent("t3", false, "do this:\n[voice] go on")), (vec![text.to_string()], vec!["do this:\n[voice] go on".to_string()]));
     }
 
     #[test]

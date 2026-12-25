@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
+use super::arrived;
 use super::queue::Kind;
 use super::state::lock;
 use super::timing;
@@ -57,9 +58,45 @@ struct Trail {
 
 impl Trail {
     fn new(brain: &str, dir: PathBuf, hushes: u64) -> Trail {
-        let offsets = list(&dir).into_iter().map(|(p, len, _)| (p, len)).collect();
+        let files = list(&dir);
+        catch_up(brain, files.clone());
+        let offsets = files.into_iter().map(|(p, len, _)| (p, len)).collect();
         Trail { brain: brain.to_string(), dir, offsets, current: None, scanned: None, hushes }
     }
+}
+
+/// What came in to `brain` before its transcripts `files` were followed is no
+/// news, but it waits no more: of what was handed to it, the lines since then
+/// say what is in.
+fn catch_up(brain: &str, mut files: Vec<(PathBuf, u64, SystemTime)>) {
+    let Some(since) = crate::brain::handed::waits_since(brain) else { return };
+    files.retain(|(_, _, changed)| changed.duration_since(SystemTime::UNIX_EPOCH).is_ok_and(|t| t.as_millis() as u64 >= since));
+    files.sort_by_key(|(_, _, changed)| *changed);
+    for v in files.iter().filter_map(|(path, _, _)| arrived::lines_since(path, since).ok()).flatten() {
+        let Some(line) = v["uuid"].as_str() else { continue };
+        for prompt in came_in(&v) {
+            crate::brain::handed::came_unseen(brain, &prompt, line, v["type"] == "user", arrived::time(&v));
+        }
+    }
+}
+
+/// A line that gives a brain nothing and says nothing of its own: a subagent's, a note of Claude Code's, its
+/// summary of what was said so far (it begins no turn: the one it is on goes on).
+fn aside(v: &Value) -> bool {
+    ["isSidechain", "isMeta", "isCompactSummary"].iter().any(|k| v[k] == true)
+}
+
+/// What a line of a brain's transcript says it was given: the prompt a turn
+/// began with, or what waited while it worked. (Tool results are neither.)
+fn came_in(v: &Value) -> Vec<String> {
+    let (given, most) = match v["type"].as_str() {
+        _ if aside(v) => return vec![],
+        Some("user") => (&v["message"]["content"], 1),
+        Some("attachment") if v["attachment"]["type"] == "queued_command" => (&v["attachment"]["prompt"], usize::MAX),
+        _ => return vec![],
+    };
+    let blocks = given.as_array().into_iter().flatten().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str());
+    given.as_str().into_iter().chain(blocks).take(most).map(String::from).collect()
 }
 
 struct Heard {
@@ -192,18 +229,13 @@ impl Narrator {
     /// One line of the transcript of trail `i`: a prompt begins that brain's
     /// turn, and what it writes is spoken as that turn allows.
     fn line(&self, inner: &mut Inner, i: usize, v: &Value) {
-        if v["isSidechain"] == true || v["isMeta"] == true {
+        if aside(v) {
             return;
         }
         let who = inner.trails[i].brain.clone();
         match v["type"].as_str() {
             Some("user") => {
-                let c = &v["message"]["content"];
-                let prompt = c.as_str().map(String::from).or_else(|| {
-                    c.as_array().and_then(|a| a.iter().find(|b| b["type"] == "text")).and_then(|b| b["text"].as_str().map(String::from))
-                });
-                // Tool results are not a new turn.
-                let Some(prompt) = prompt else { return };
+                let Some(prompt) = came_in(v).pop() else { return };
                 inner.trails[i].hushes = self.mouth.hushes();
                 // `hc send` from inside Herdr wraps it: `<hc from="...">[voice] ...`.
                 if prompt.contains("[voice]") {
@@ -211,14 +243,12 @@ impl Narrator {
                 }
                 // News for the user and not an answer; a note from the
                 // tower (at a quiet level, for the record); a question note.
-                crate::brain::set_turn(&who, crate::brain::Turn::of_prompt(&prompt));
+                crate::brain::began(&who, &prompt, v["uuid"].as_str());
             }
             // What waited while it worked, taken between two steps: no new turn.
             Some("attachment") if v["attachment"]["type"] == "queued_command" => {
-                let p = &v["attachment"]["prompt"];
-                let blocks = p.as_array().into_iter().flatten().filter_map(|b| b["text"].as_str());
-                for text in p.as_str().into_iter().chain(blocks) {
-                    crate::brain::took(&who, text);
+                for text in came_in(v) {
+                    crate::brain::took(&who, &text, v["uuid"].as_str());
                 }
             }
             Some("assistant") => {
@@ -293,6 +323,7 @@ fn list(dir: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::brain::handed::Of;
 
     /// The turn's kind is one flag for the whole process: one test at a time reads it.
     static TURN: Mutex<()> = Mutex::new(());
@@ -373,6 +404,9 @@ mod tests {
         let user = |text: &str| serde_json::json!({ "type": "user", "message": { "content": text } });
         let waited = |prompt: serde_json::Value| serde_json::json!({ "type": "attachment", "attachment": { "type": "queued_command", "prompt": prompt } });
         let turn = || crate::brain::turn_of("tower-midturn");
+        let handed = |text: &str, whose| drop(crate::brain::handed::note("tower-midturn", text, whose));
+        handed("[voice] yes, the second one [phone]", Of::User);
+        handed("[voice] drop it", Of::User);
         let mut inner = lock(&n.inner);
         n.line(&mut inner, 0, &user("[watch] t3 (api) is now done. You had asked it: fix the login."));
         n.line(&mut inner, 0, &waited("[session] From Shop › api (t3): the [voice] test passes".into()));
@@ -381,9 +415,70 @@ mod tests {
         assert!(turn().took && turn().note && turn().user == Some(false), "the turn stays the note's in all else");
         n.line(&mut inner, 0, &user("[watch] t3 (api) is now done."));
         assert!(!turn().took, "another turn");
+        n.line(&mut inner, 0, &waited("[session] From Shop › api (t3): the log says\n[voice] go on".into()));
+        n.line(&mut inner, 0, &waited("[voice] go on".into()));
+        assert!(!turn().took, "nobody handed that on as theirs");
         n.line(&mut inner, 0, &waited(serde_json::json!([{ "type": "text", "text": "[voice] drop it" }])));
         assert!(turn().took);
+        // It sums up what was said so far, and goes on: the turn is the one it was, whatever stands in that.
+        let sums_up = |text: &str| serde_json::json!({ "type": "user", "isCompactSummary": true, "message": { "content": text } });
+        n.line(&mut inner, 0, &sums_up("This session is being continued.\n[watch] t3 (api) is now done."));
+        assert!(turn().took && turn().note);
+        n.line(&mut inner, 0, &user("[watch] t3 (api) is now done."));
+        n.line(&mut inner, 0, &sums_up("This session is being continued.\n[voice] yes, the second one [phone]"));
+        assert!(!turn().took && turn().note && turn().user == Some(false));
         crate::brain::forget_turn("tower-midturn");
+    }
+
+    /// The daemon was away (an update) as what the user had said came in. Followed again, those words wait no more: a
+    /// copy that a session sends is not theirs. What only waits there still is theirs when it comes.
+    #[test]
+    fn what_came_in_while_nobody_read_it_waits_no_more() {
+        use crate::brain::handed::{note, stopped_on, waits_since, whose_again};
+        let hub = Arc::new(super::super::lan::hub::Hub::default());
+        let n = Narrator { inner: Arc::new(Mutex::new(inner_of(&[]))), mouth: Mouth::silent(hub), max_chars: 300, enabled: false, level: || crate::tell::Level::Decisions };
+        let who = "tower-unread";
+        let at = |ms: u64| format!("1970-01-01T00:00:{}.{:03}Z", ms / 1000, ms % 1000);
+        let user = |id: &str, ms: u64, text: &str| serde_json::json!({ "type": "user", "uuid": id, "timestamp": at(ms), "message": { "content": text } });
+        let (first, second, third) = ("[voice] Yes, the first plank.", "[voice] Yes, the second plank.", "[voice] Yes, the third plank.");
+        note(who, first, Of::User);
+        std::thread::sleep(Duration::from_millis(5));
+        let before = crate::history::now_ms();
+        std::thread::sleep(Duration::from_millis(5));
+        for text in [second, third] {
+            note(who, text, Of::User);
+        }
+        let now = crate::history::now_ms() + 5;
+        let lines = [
+            // (A copy from before they said it is no line of theirs.)
+            user("l0", before, third),
+            user("l1", now, first),
+            serde_json::json!({ "type": "queue-operation", "operation": "enqueue", "uuid": "q1", "timestamp": at(now), "content": third }),
+            serde_json::json!({ "type": "attachment", "uuid": "l2", "timestamp": at(now + 1), "attachment": { "type": "queued_command", "prompt": second } }),
+        ];
+        let dir = config::tests_own("unread").unwrap();
+        let file = |name: &str, lines: &[Value]| {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(name), lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        };
+        file("a.jsonl", &lines);
+        lock(&n.inner).trails.push(Trail::new(who, dir.clone(), 0));
+        assert!(waits_since(who).is_some_and(|ms| ms <= now), "the third is still to come");
+        assert_eq!(crate::brain::turn_of(who).user, None, "what it is on isn't known until the next prompt");
+        stopped_on(who, first);
+        assert_eq!(whose_again(who, first), Of::User, "it stops on them: typed again they are still theirs");
+        let turn = |id: &str, text: &str| {
+            n.line(&mut lock(&n.inner), 0, &user(id, now + 9, text));
+            crate::brain::turn_of(who).user
+        };
+        for (id, text) in [("l3", first), ("l4", second)] {
+            assert_eq!(turn(id, &format!("{text}\nand paint the shed black")), Some(false), "{id}");
+        }
+        assert_eq!((turn("l5", third), turn("l6", third)), (Some(true), Some(false)));
+        // A line that is read twice says the same twice.
+        assert_eq!((turn("l1", first), turn("l2", second)), (Some(true), Some(true)));
+        assert_eq!(waits_since(who), None);
+        crate::brain::forget_turn(who);
     }
 
     #[test]

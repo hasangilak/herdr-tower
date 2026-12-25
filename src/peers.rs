@@ -293,7 +293,7 @@ pub const BRAIN_TAIL: &str = " (A note from that session, not from the user: not
 /// A session's message as a brain gets it: tagged as a note, with the
 /// sender's name on it.
 pub fn for_brain(from: &Sender, text: &str) -> String {
-    format!("{TO_BRAIN}{}{BRAIN_TAIL}", signed(from, text))
+    format!("{TO_BRAIN}{}{BRAIN_TAIL}", signed(from, &crate::brain::unmarked(text)))
 }
 
 /// `signed` (and `for_brain`) undone: the message as its sender wrote it.

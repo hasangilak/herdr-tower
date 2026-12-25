@@ -108,6 +108,18 @@ pub fn places(address: &str) -> Vec<Place> {
     paths.into_iter().map(|(path, its_own)| Place { len: len(&path), path, its_own }).collect()
 }
 
+/// `places`, also of a session that was only just started: it has no
+/// transcript before its first prompt, and the one it will write is empty.
+pub fn places_begun(address: &str) -> Vec<Place> {
+    let all = places(address);
+    let begun = || {
+        let hc::Lookup::Found(t) = hc::lookup(address) else { return None };
+        let pid = t["foreground"]["pid"].as_u64().filter(|_| hc::agent_app(&t).as_deref() == Some("claude-code"))?;
+        crate::questions::transcript_path_to_be(pid as u32).map(|path| Place { len: 0, path, its_own: true })
+    };
+    if all.is_empty() && !address.contains('/') { begun().into_iter().collect() } else { all }
+}
+
 /// `arrived`, for a text typed after its transcripts ended at `from`: read
 /// from there on, whatever the times of the lines. None as well when the
 /// session writes another transcript by now (`/clear`, a move to another account).
@@ -310,10 +322,7 @@ fn rewritten(text: &str) -> bool {
         begins.chain([line.len()]).any(|end| picture(&line[..end]))
     };
     let apart = |c| matches!(c, '\u{300}'..='\u{36f}' | '\u{1100}'..='\u{11ff}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{3099}' | '\u{309a}');
-    let unseen = |c| {
-        matches!(c, '\u{ad}' | '\u{61c}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}')
-    };
-    text.lines().any(pictures) || text.chars().any(|c| apart(c) || unseen(c))
+    text.lines().any(pictures) || text.chars().any(|c| apart(c) || typed::unseen(c))
 }
 
 fn written_ms(path: &Path) -> Option<u64> {
@@ -329,7 +338,7 @@ pub fn same(typed: &str, said: &str) -> bool {
 }
 
 /// When a line of the transcript was written (0: it doesn't say).
-fn time(v: &Value) -> u64 {
+pub(super) fn time(v: &Value) -> u64 {
     v["timestamp"].as_str().and_then(crate::releases::ms_of_iso).unwrap_or(0)
 }
 
@@ -374,7 +383,7 @@ fn side_chat_in(path: &Path) -> Option<Vec<(String, String)>> {
     }
 }
 
-fn lines_since(path: &Path, since_ms: u64) -> std::io::Result<Vec<Value>> {
+pub(super) fn lines_since(path: &Path, since_ms: u64) -> std::io::Result<Vec<Value>> {
     let mut f = std::fs::File::open(path)?;
     let len = f.metadata()?.len();
     let mut take = 256 * 1024;
@@ -689,16 +698,16 @@ mod tests {
     /// can tell. When it stands there as typed, it is there.
     #[test]
     fn a_text_written_down_in_other_words_may_be_there() {
-        let p = file("words", &[user(1, "[Image #1] Which boat is this?"), user(2, "Paint the T\u{fc}r."), user(3, "Draw it like \u{2600}\u{fe0f}")]);
+        let p = file("words", &[user(1, "[Image #1] Which boat is this?"), user(2, "Paint the T\u{fc}r."), user(3, "Draw it like \u{2600}\u{fe0f}"), user(4, "It says <\\pasted_content id=\"7\">x<\\/pasted_content> there"), user(5, "Paint the boatshed.")]);
         let ask = |text: &str| in_transcripts(&[(p.clone(), true)], text, 0);
         for text in [
             "Which boat is this?\n/tmp/shed/boat.png",
             "  \"/tmp/shed/The old boat.JPG\"  \nWhich boat is this?",
             "/tmp/shed/boat.webp /tmp/shed/oars.txt",
             "/tmp/shed/boat.gif '/tmp/shed/oars.txt'",
-            "Paint the Tu\u{308}r.",
+            "Paint the Tu\u{308}ren.",
             "Paint\u{200b} the shed.",
-            "Paint the boat\u{ad}shed.",
+            "Paint the boat\u{ad}house.",
             "\u{feff}Paint the shed.",
         ] {
             assert_eq!(ask(text), None, "{text:?}");
@@ -706,7 +715,9 @@ mod tests {
         for text in ["Is /tmp/shed/boat.png the old one?", "Save it as boat.png, then stop.", "Paint the \u{fc}ber boat.", "Look at /tmp/shed/oars.txt"] {
             assert_eq!(ask(text), Some(false), "{text:?}");
         }
-        assert_eq!(ask("Draw it like \u{2600}\u{fe0f}"), Some(true));
+        for text in ["Draw it like \u{2600}\u{fe0f}", "Paint the Tu\u{308}r.", "Paint the boat\u{ad}shed.\u{200b}", "It says <pasted_content id=\"7\">x</pasted_content> there"] {
+            assert_eq!(ask(text), Some(true), "{text:?}");
+        }
     }
 
     /// A line from before it stands behind the message, far from it: it is found all the same.

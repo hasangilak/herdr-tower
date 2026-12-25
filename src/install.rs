@@ -233,7 +233,7 @@ pub fn doctor() -> Result<()> {
     check(brain::brain_dir_exists(), format!("brain folder {}", config::brain_dir().display()));
     let voice = crate::protocol::is_running();
     check(voice, format!("voice daemon {}", if voice { "running" } else { "not running (tower up)" }));
-    let b = hc::get(brain::NAME).filter(|t| t["state"] == "live");
+    let b = hc::get(brain::NAME).filter(brain::up);
     check(b.is_some(), format!("brain {}", b.as_ref().and_then(hc::status_word).unwrap_or_else(|| "not running".into())));
     // What the brains run on, and each space's own.
     let known = crate::brains::known_from_herdr();

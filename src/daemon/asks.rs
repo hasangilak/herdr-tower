@@ -2152,9 +2152,9 @@ impl Asks {
         let asks = trust_prompt(screen, folder_of(t));
         let ours = if asks == Some(Trust::Answer) { trust_ours(address, &name, screen, folder_of(t)) } else { Ours::Users };
         match asks {
-            Some(_) if ours == Ours::Answered => return,
-            // Somebody else is at its terminal: the radar's next round looks at it again.
-            Some(_) if ours == Ours::Later => {
+            // Answered, and another question may stand right behind it, which is the user's; or somebody else
+            // is at its terminal: the radar's next round looks at it again (while it is blocked).
+            Some(_) if ours != Ours::Users => {
                 let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 i.look_again.insert(address.to_string());
                 i.msgs.remove(address);
@@ -5129,6 +5129,8 @@ pub(super) mod tests {
 
     /// Claude Code's folder-trust question as a reviewer's own folder gets
     /// it (both accounts, 17 Dec), its cursor on "No, exit".
+    /// Another question of Claude Code's own, with trust and a yes in it (2.1.358).
+    const IMPORTS: &str = "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n  Allow external CLAUDE.md file imports?\n  Never allow this for third-party repositories. Only use Claude Code with files you trust.\n\n  \u{276f} No, disable external imports\n    Yes, allow external imports\n";
     const REVIEWER_TRUST: &str = " Accessing workspace:\n\n /s/reviews/shop-review-web-12\n\n Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source project, or work from your team).\n\n Claude Code'll be able to read, edit, and execute files here.\n\n \u{26a0} This folder pre-approves 32 tool permissions in .claude/settings.local.json:\n   Bash(gh pr view:*), Bash(gh pr diff:*), Bash(gh pr checkout:*)\n\n These will apply without asking. Only proceed if you trust this configuration.\n\n Trusting this folder loads .claude/settings.local.json.\n Files here can run code and change settings without asking. Security guide\n\n \u{276f} No, exit\n   Yes, I trust this folder\n\n enter to confirm \u{b7} esc to cancel";
 
     /// A prompt behind something half typed in a side chat: its card says so, and once it shows it is read, though
@@ -5208,6 +5210,8 @@ pub(super) mod tests {
     #[test]
     fn the_tower_says_yes_itself_to_trusting_a_folder_it_made() {
         let of = |folder: &str| trust_prompt_in(REVIEWER_TRUST, folder, Path::new("/s/reviews"));
+        // Whether files from elsewhere may be read in is no folder question, not even in a folder the tower made.
+        assert_eq!(trust_prompt_in(IMPORTS, "/s/reviews/shop-review-web-12", Path::new("/s/reviews")), None);
         assert_eq!(of("/s/reviews/shop-review-web-12"), Some(Trust::Answer));
         assert_eq!(of("/s/reviews/shop-review-web-12/"), Some(Trust::Answer));
         assert_eq!(of("/w/.tower-worktrees/shop/web"), Some(Trust::Answer), "a space's worktree, as before");
@@ -5275,6 +5279,8 @@ pub(super) mod tests {
         assert_eq!(run(vec![on_yes, gone], true), (true, vec!["down enter".to_string(), "enter".to_string()]));
         assert_eq!(run(vec![REVIEWER_TRUST.to_string()], true), (false, vec!["down enter".to_string(); 3]));
         assert_eq!(run(vec![REVIEWER_TRUST.to_string()], false), (false, vec!["down enter".to_string()]));
+        // The next question isn't this one, though it speaks of trust too: this one is answered, and nothing is pressed there.
+        assert_eq!(run(vec![IMPORTS.to_string()], true), (true, vec!["down enter".to_string()]));
         // A screen that can't be read isn't one without the question: looked at again, and nothing pressed for it.
         let gone = || Some("\u{276f} ".to_string());
         assert_eq!(run_seen(vec![None, None, gone()], true), (true, vec!["down enter".to_string()]));
@@ -10961,7 +10967,9 @@ pub(super) mod tests {
             let lost = a.upsert(QuestionSet { command: String::new(), ..two.clone() });
             assert_eq!((&lost.id, &lost.command), (&now.id, &two.command), "{what}");
             escalate_perm(&a, &now);
-            assert!(d.for_question(&now.id)[0] != card && !d.get(&card).unwrap().unanswered(), "{what}: a card of its own");
+            assert!(d.for_question(&now.id)[0] != card && d.get(&card).unwrap().closed_ms.is_some(), "{what}: a card of its own, and the first one's is over");
+            // (That it was answered in its terminal is noted off this thread, a moment later.)
+            until("the first one is noted as answered", || !d.get(&card).unwrap().unanswered());
             // And a yes to this one is typed, also where only its session is named. (No terminal here: its card says so.)
             for target in ["t37", now.id.as_str()] {
                 let e = a.answer(target, &ans0(), true).unwrap_err().to_string();

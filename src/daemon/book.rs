@@ -6,7 +6,8 @@
 //! - `seen`: the last status of every agent session, so a restarted voice can
 //!   tell which ones stopped working while it was down.
 //! - `outbox`: reports decided but not yet taken by the brain (it may be
-//!   restarting too). A watch moves into the outbox the moment it fires, in
+//!   restarting too), and whatever else was meant for a brain that wasn't
+//!   there (`KEPT`, `ASKED`), in one order. A watch moves into the outbox the moment it fires, in
 //!   one write, so a finish is reported once: never lost, never twice.
 //!
 //! `reconcile` is the startup check: given the book, the open jobs in the
@@ -17,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::arrived::Place;
 use crate::hc::SessionStatus;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -66,6 +68,11 @@ impl Watch {
     }
 }
 
+/// `Pending::kind` of a note nobody has again: kept because its brain wasn't there.
+pub const KEPT: &str = "kept";
+/// `Pending::kind` of the user's own words, kept for the same reason.
+pub const ASKED: &str = "asked";
+
 /// A report owed to the brain.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -79,12 +86,117 @@ pub struct Pending {
     pub msg: String,
     /// The short line to say out loud when the brain can't take it.
     pub speech: String,
-    /// `watch` (asked for) or `job` (an open job, no watch).
+    /// `watch` (asked for) or `job` (an open job, no watch); `KEPT` and `ASKED`.
     pub kind: String,
     pub at_ms: u64,
     /// Already said out loud once (the brain was away).
     pub spoken: bool,
+    /// Kept for the one brain of this name, and no other (else: its space's, or the main one).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub to: String,
+    /// A kept note that is for the record only.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub record: bool,
+    /// The user's words: where they were said (`mac`, `phone:<device>`), the
+    /// phone that hears the answer, and whether they were spoken.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phone: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub aloud: bool,
+    /// A kept note with the user's own words in it (their answer to a card,
+    /// say): never dropped for its age, and it says when they said that.
+    /// `speech` is what they hear when no brain comes for it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub theirs: bool,
+    /// It is being typed, saved before the first key. One that a daemon finds
+    /// so as it starts may be in already: its transcript says (`Became`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub going: Option<Going>,
+    /// It may be in already, nobody can tell, and it goes in all the same.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub again: bool,
+    /// The user's words, and nobody can tell whether they are in: a card asks
+    /// them (its id; empty: not raised yet). Not typed until they say so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unsure: Option<String>,
+    /// Since when this run of the daemon tries to hand it on.
+    #[serde(skip)]
+    pub tried_ms: Option<u64>,
 }
+
+/// How a kept text is being typed: since when, as it is typed (with all that
+/// goes with it), and where the transcripts of that session ended then.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Going {
+    pub at_ms: u64,
+    pub text: String,
+    pub places: Vec<Place>,
+}
+
+/// How long hc may take to type something: by then it is in, or never will be.
+pub const GOES_MS: u64 = 90_000;
+
+/// What became of a text that was being typed as the daemon stopped, or as hc gave no answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Became {
+    /// Its brain has it.
+    In,
+    /// It has not, for sure.
+    Out,
+    /// hc may be at it still.
+    Soon,
+    /// Nobody can tell.
+    Unsure,
+}
+
+impl Going {
+    /// `found`: whether it stands in the transcript (None: that can't be told).
+    pub fn became(&self, found: Option<bool>, now_ms: u64) -> Became {
+        match found {
+            Some(true) => Became::In,
+            _ if now_ms.saturating_sub(self.at_ms) < GOES_MS => Became::Soon,
+            Some(false) => Became::Out,
+            None => Became::Unsure,
+        }
+    }
+}
+
+impl Pending {
+    /// Meant for a brain that wasn't there (no report of the radar's).
+    pub fn kept(&self) -> bool {
+        self.kind == KEPT || self.kind == ASKED
+    }
+
+    /// The user's own words are in it: what they said, asked or answered.
+    /// Such a one may have a tower merge something, so it never goes in twice
+    /// on a guess. (A note of the tower's own may.)
+    pub fn users(&self) -> bool {
+        self.kind == ASKED || self.theirs
+    }
+
+    /// The very same one, whatever became of it meanwhile (`spoken`, `going`).
+    fn is(&self, o: &Pending) -> bool {
+        (&self.kind, &self.address, &self.status, &self.to, &self.msg, self.at_ms) == (&o.kind, &o.address, &o.status, &o.to, &o.msg, o.at_ms)
+    }
+
+    /// A kept note as its brain gets it now: with what it can't know itself.
+    pub fn words(&self, now_ms: u64) -> String {
+        let mut said = self.msg.clone();
+        if self.theirs && now_ms.saturating_sub(self.at_ms) >= LATE_MS {
+            said += &format!(" (The user said this {}, when no tower ran: handed on now.)", crate::failover::when(self.at_ms, now_ms));
+        }
+        if self.again {
+            said += crate::brain::MAY_BE_IN;
+        }
+        said
+    }
+}
+
+/// What the user said is old enough to say when that was.
+const LATE_MS: u64 = 60_000;
 
 /// A session that stood at a prompt when its report went out. The line about
 /// it was only written down: the tower answers most prompts itself, and shows
@@ -195,8 +307,14 @@ impl Book {
     /// status; a note (the send queue's) once per text.
     pub fn owe(&mut self, p: Pending) -> bool {
         // Notes (the send queue's, the agenda ledger's) and PR news are each their own; a session's status is told once.
-        let own = |k: &str| k == "queue" || k == "pr" || k == "agenda";
-        let same = |o: &Pending| if own(&p.kind) { o.msg == p.msg } else { o.address == p.address && o.status == p.status && !own(&o.kind) };
+        let own = |k: &str| k == "queue" || k == "pr" || k == "agenda" || k == KEPT || k == ASKED;
+        // (The user's words are theirs each time they say them.)
+        let same = |o: &Pending| match p.kind.as_str() {
+            ASKED => false,
+            KEPT => o.kind == KEPT && o.msg == p.msg && o.to == p.to,
+            k if own(k) => o.msg == p.msg,
+            _ => o.address == p.address && o.status == p.status && !own(&o.kind),
+        };
         if self.outbox.iter().any(same) {
             return false;
         }
@@ -224,19 +342,63 @@ impl Book {
         true
     }
 
-    /// Hands each report to `send` (true: taken), oldest first, dropping stale ones.
-    /// Returns whether anything changed.
-    pub fn deliver(&mut self, now_ms: u64, mut send: impl FnMut(&mut Pending) -> bool) -> bool {
-        let before = self.outbox.clone();
-        self.outbox.retain(|p| now_ms.saturating_sub(p.at_ms) < STALE_MS);
-        let mut keep = vec![];
-        for mut p in std::mem::take(&mut self.outbox) {
-            if !send(&mut p) {
-                keep.push(p);
-            }
+    /// Drops the reports that are too old to be told. Whether there were any.
+    /// (What the user said is never dropped: it says when that was.)
+    pub fn drop_stale(&mut self, now_ms: u64) -> bool {
+        let before = self.outbox.len();
+        self.outbox.retain(|p| p.users() || now_ms.saturating_sub(p.at_ms) < STALE_MS);
+        self.outbox.len() < before
+    }
+
+    pub fn owes(&self, p: &Pending) -> bool {
+        self.outbox.iter().any(|o| o.is(p))
+    }
+
+    /// `p` is about to be typed. False: it is owed no more (the user took it back).
+    pub fn going(&mut self, p: &Pending, going: Going) -> bool {
+        let Some(o) = self.outbox.iter_mut().find(|o| o.is(p)) else { return false };
+        o.going = Some(going);
+        true
+    }
+
+    /// How `p` is being typed, as it was written down.
+    pub fn how(&self, p: &Pending) -> Option<Going> {
+        self.outbox.iter().find(|o| o.is(p))?.going.clone()
+    }
+
+    /// The user's word on what they said at `at`, when nobody could tell
+    /// whether it is in (`Pending::unsure`): it goes in `again`, or it is left.
+    /// False: that isn't asked (any more).
+    pub fn decide(&mut self, at: u64, again: bool) -> bool {
+        let Some(i) = self.outbox.iter().position(|p| p.at_ms == at && p.unsure.is_some()) else { return false };
+        if again {
+            let p = &mut self.outbox[i];
+            (p.going, p.unsure, p.again) = (None, None, true);
+        } else {
+            self.outbox.remove(i);
         }
-        self.outbox = keep;
-        self.outbox != before
+        true
+    }
+
+    /// What came of handing `p` on: it is out of the outbox when its brain
+    /// took it, else there as it is by now. Whether that changed the book.
+    pub fn handed(&mut self, p: Pending, taken: bool) -> bool {
+        let Some(i) = self.outbox.iter().position(|o| o.is(&p)) else { return false };
+        if taken {
+            self.outbox.remove(i);
+            return true;
+        }
+        let changed = self.outbox[i] != p;
+        self.outbox[i] = p;
+        changed
+    }
+
+    /// The user takes back what they said at `at`: it is out of the outbox.
+    /// None: it isn't there. Else as it was: with `going` its keys may be on
+    /// their way, or in since the last run.
+    pub fn take_back(&mut self, at: u64) -> Option<Pending> {
+        let i = self.outbox.iter().position(|p| p.kind == ASKED && p.at_ms == at)?;
+        Some(self.outbox.remove(i))
     }
 }
 
@@ -539,31 +701,25 @@ mod tests {
         );
         assert!(b.fire("t22", |_| report("t22", "done")).is_none(), "a watch fires once");
         b.save_to(&path);
-        let mut tries = 0;
-        b.deliver(200, |p| {
-            tries += 1;
-            p.spoken = true;
-            false
-        });
-        assert_eq!((tries, b.outbox.len(), b.outbox[0].spoken), (1, 1, true), "kept for later, said out loud once");
+        let mut told = b.outbox[0].clone();
+        told.spoken = true;
+        assert!(!b.drop_stale(200) && b.handed(told.clone(), false) && !b.handed(told, false));
+        assert_eq!((b.outbox.len(), b.outbox[0].spoken), (1, true), "kept for later, said out loud once");
         b.save_to(&path);
 
         // Restarted again before the brain took it: nothing new is owed, the report is still waiting.
         let mut b = Book::load_from(&path);
         assert!(reconcile(&b, &[], &herdr, |_| true).is_empty(), "no second report for the same finish");
         assert_eq!(b.outbox.len(), 1);
-        let mut got = vec![];
-        assert!(b.deliver(300, |p| {
-            got.push(p.msg.clone());
-            true
-        }));
-        assert_eq!(got, vec!["[watch] t22 is now done."]);
+        let got = b.outbox[0].clone();
+        assert_eq!(got.msg, "[watch] t22 is now done.");
+        assert!(b.owes(&got) && b.handed(got.clone(), true) && !b.owes(&got) && !b.handed(got, true));
         b.save_to(&path);
 
         // And once more: all quiet.
         let mut b = Book::load_from(&path);
         assert!(reconcile(&b, &[], &herdr, |_| true).is_empty());
-        assert!(!b.deliver(400, |_| panic!("nothing left to send")));
+        assert!(b.outbox.is_empty() && !b.drop_stale(400), "nothing left to send");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -614,7 +770,7 @@ mod tests {
         assert!(b.owe(report("t1", "done")));
         assert!(!b.owe(report("t1", "done")));
         assert!(b.owe(report("t1", "blocked")));
-        assert!(b.deliver(100 + STALE_MS, |_| false), "a day-old report is dropped");
+        assert!(!b.drop_stale(99 + STALE_MS) && b.drop_stale(100 + STALE_MS), "a day-old report is dropped");
         assert_eq!(b.outbox.len(), 0);
     }
 }

@@ -1553,6 +1553,19 @@ impl Decisions {
                 self.answered(id, &label);
                 Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label }))
             }
+            // (Not started: the card stays, with why.)
+            Act::StartThere { terminal, label } => {
+                if let Err(e) = super::brains::start_here(&terminal, &|| drop(self.answered(id, &label))) {
+                    return Err(Refused::Failed(format!("{e:#}")));
+                }
+                Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label }))
+            }
+            // (Decided in the book first: a stop in between leaves a card that says nothing new.)
+            Act::Unsure { at, again, label } => {
+                super::brains::decide(at, again);
+                self.answered(id, &label);
+                Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label }))
+            }
             Act::ClaudeCode { look: false, .. } => match self.dismiss(id) {
                 Ok(d) => Ok(json!({ "ok": true, "id": id, "state": d.state.word() })),
                 Err(e) => Err(Refused::Failed(format!("{e:#}"))),
@@ -1703,6 +1716,23 @@ impl Decisions {
     pub fn offer_restart(&self, conversation: &str, card: Option<crate::failover::Card>) -> Option<(String, bool)> {
         let key = format!("{}{conversation}", decisions::RESTART_KEY);
         self.offer_own(&key, card, "restart", "a session's Claude Code update didn't go as it should", |b, c, now| b.restarted_wrong(conversation, c, now))
+    }
+
+    /// The card for the towers and planners that don't start (`super::brains`;
+    /// None: they all run, and an open one stops).
+    pub fn offer_brains(&self, card: Option<crate::failover::Card>) -> Option<(String, bool)> {
+        self.offer_own(decisions::BRAINS_KEY, card, "brains", "a tower doesn't start", |b, c, now| b.brains_down(c, now))
+    }
+
+    /// The card for words of the user's that may be in already
+    /// (`crate::brains::unsure_card`; None: that is known by now): its id.
+    pub fn offer_unsure(&self, at: u64, card: Option<crate::failover::Card>) -> Option<String> {
+        self.offer_own(&format!("{}{at}", decisions::UNSURE_KEY), card, "brains", "words that may be in already", |b, c, now| b.unsure(at, c, now)).map(|(id, _)| id)
+    }
+
+    /// The open cards of such words, by when they were said.
+    pub fn unsure_open(&self) -> Vec<u64> {
+        lock(&self.book).open.iter().filter_map(|d| d.key.strip_prefix(decisions::UNSURE_KEY)?.parse().ok()).collect()
     }
 
     /// "Always do this?" (`crate::standing`) for a kind of question: its
