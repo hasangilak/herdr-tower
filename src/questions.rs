@@ -724,9 +724,11 @@ fn bash_block(lines: &[&str]) -> Option<String> {
 // ---- the session's transcript ----
 
 /// The questions of a session's open `AskUserQuestion` call.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Asked {
     pub tabs: Vec<Tab>,
+    /// When it was asked, as its own line says: Claude Code writes to the transcript while a question stands, too.
+    pub at_ms: Option<u64>,
     /// Its message has another call with no result yet: a command whose prompt can stand in front of the question.
     pub beside: bool,
 }
@@ -734,7 +736,7 @@ pub struct Asked {
 /// The questions of the last `AskUserQuestion` call that has no answer yet (of more in one message: the first, which
 /// is the one that shows).
 pub fn transcript_questions(jsonl: &str) -> Option<Asked> {
-    let mut pending: Vec<(String, Value)> = vec![];
+    let mut pending: Vec<(String, Value, Option<u64>)> = vec![];
     let mut others: Vec<(String, Value)> = vec![];
     let mut by = Value::Null;
     for line in jsonl.lines() {
@@ -761,19 +763,19 @@ pub fn transcript_questions(jsonl: &str) -> Option<Asked> {
                         pending.clear();
                     }
                     by = message["id"].clone();
-                    pending.push((c["id"].as_str().unwrap_or("").to_string(), c["input"].clone()));
+                    pending.push((c["id"].as_str().unwrap_or("").to_string(), c["input"].clone(), v["timestamp"].as_str().and_then(crate::releases::ms_of_iso)));
                 }
                 Some("tool_use") if v["isSidechain"] != true => others.push((c["id"].as_str().unwrap_or("").to_string(), message["id"].clone())),
                 Some("tool_result") => {
                     let open = |id: &str| c["tool_use_id"].as_str() != Some(id);
-                    pending.retain(|(id, _)| open(id));
+                    pending.retain(|(id, ..)| open(id));
                     others.retain(|(id, _)| open(id));
                 }
                 _ => {}
             }
         }
     }
-    let (_, input) = pending.into_iter().next()?;
+    let (_, input, at_ms) = pending.into_iter().next()?;
     let tabs: Vec<Tab> = input["questions"]
         .as_array()?
         .iter()
@@ -796,7 +798,7 @@ pub fn transcript_questions(jsonl: &str) -> Option<Asked> {
             ..Default::default()
         })
         .collect();
-    (!tabs.is_empty()).then(|| Asked { tabs, beside: others.iter().any(|(_, message)| *message == by) })
+    (!tabs.is_empty()).then(|| Asked { tabs, at_ms, beside: others.iter().any(|(_, message)| *message == by) })
 }
 
 /// The transcript of the Claude Code process `pid`: its session file (in
@@ -1812,16 +1814,26 @@ fn drawn(s: &str) -> String {
     squash(s).chars().filter(|c| c.is_alphanumeric() || *c < '\u{2190}' && !matches!(*c, '\u{300}'..='\u{36f}' | '\u{200b}'..='\u{200f}')).collect()
 }
 
+/// The same with its signs, for answers that only those tell apart: "5 MB ≤" and "5 MB ≥".
+fn signed(s: &str) -> String {
+    squash(s).chars().filter(|c| !matches!(*c, '\u{300}'..='\u{36f}' | '\u{200b}'..='\u{200f}' | '\u{fe00}'..='\u{fe0f}')).collect()
+}
+
 /// `line`, a tab's answer on the review, is `pick` and nothing else: each option's label once, in any order (they stand
 /// there as they were ticked), and all of the words of one's own. Among several choices one with a comma or a quotation
-/// mark in it stands there as a JSON string.
+/// mark in it stands there as a JSON string. Where two answers differ only in their signs, those count as well: a pick
+/// never passes as its opposite.
 fn just_that(line: &str, tab: &Tab, pick: &Pick) -> bool {
-    let mut wants: Vec<String> = pick.options.iter().map(|i| tab.options[*i].label.clone()).chain(pick.other.as_deref().map(clean_text)).collect();
+    let own = pick.other.as_deref().map(clean_text);
+    let all: Vec<&str> = tab.options.iter().map(|o| o.label.as_str()).chain(own.as_deref()).collect();
+    let alike = all.iter().enumerate().any(|(i, a)| all[..i].iter().any(|b| drawn(a) == drawn(b) && signed(a) != signed(b)));
+    let look: fn(&str) -> String = if alike { signed } else { drawn };
+    let mut wants: Vec<String> = pick.options.iter().map(|i| tab.options[*i].label.clone()).chain(own.clone()).collect();
     // (The longest first: one may be a part of another.)
     wants.sort_by_key(|w| std::cmp::Reverse(w.len()));
-    let mut rest = drawn(line);
+    let mut rest = look(line);
     for w in &wants {
-        let forms = [drawn(&json!(w).to_string()), drawn(w)];
+        let forms = [look(&json!(w).to_string()), look(w)];
         let Some((at, n)) = forms.iter().find_map(|f| rest.find(f.as_str()).map(|at| (at, f.len()))) else { return false };
         rest.replace_range(at..at + n, "");
     }

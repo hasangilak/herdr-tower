@@ -4710,7 +4710,7 @@ fn claudes_dialog(
     let prompt = matches!(kind, "permission" | "plan");
     let approves = status["kind"] == "permission" || status["msg"].as_str().is_some_and(|m| m.trim_start().starts_with("approve "));
     match asked() {
-        Some(questions::Asked { tabs, beside }) => match questions::asked_on(text, &tabs) {
+        Some(questions::Asked { tabs, beside, .. }) => match questions::asked_on(text, &tabs) {
             Some(s) => Some((s, Some(tabs))),
             None if !its && prompt && screen.as_ref().is_some_and(|s| !questions::one_of_them(&s.question, &tabs)) => screen.map(|s| (s, None)),
             None if !its && approves && beside => screen.map(|s| (s, None)),

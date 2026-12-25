@@ -646,3 +646,26 @@ fn the_review_is_held_against_the_whole_answer() {
         assert_eq!(just_that(shows, tools, &p), fits, "{shows}");
     }
 }
+
+/// Answers that only a sign tells apart are held against each other with their signs: none passes as its opposite.
+#[test]
+fn an_answer_never_passes_as_one_with_another_sign() {
+    let tab = |labels: &[&str]| Tab { multi: true, options: labels.iter().map(|l| Opt { label: l.to_string(), ..Default::default() }).collect(), ..Default::default() };
+    for pair in [["5 MB ≤", "5 MB ≥"], ["A → B", "A ← B"], ["✅", "❌"], ["Up", "Up ↑"], ["Yes, ✅", "Yes, ❌"]] {
+        let of = tab(&pair);
+        for (i, shows) in pair.iter().enumerate() {
+            for shows in [shows.to_string(), json!(shows).to_string()] {
+                let fits = [0, 1].map(|n| just_that(&shows, &of, &Pick { options: vec![n], other: None }));
+                assert_eq!(fits, [i == 0, i == 1], "{shows}");
+            }
+        }
+        assert!(just_that(&pair.join(", "), &of, &Pick { options: vec![1, 0], other: None }), "{pair:?}");
+        // Words of one's own beside such an option, too.
+        let own = Pick { options: vec![], other: Some(pair[1].into()) };
+        assert_eq!([pair[1], pair[0]].map(|shows| just_that(shows, &tab(&pair[..1]), &own)), [true, false], "{pair:?}");
+    }
+    // (Where nothing else looks like it, a sign that a terminal draws otherwise is no other answer.)
+    let heart = Pick { options: vec![0], other: None };
+    assert!(just_that("Red ❤️", &tab(&["Red ❤", "Blue"]), &heart) && just_that("Red", &tab(&["Red ❤", "Blue"]), &heart));
+    assert!(just_that("Red ❤️", &tab(&["Red ❤", "Red ✿"]), &heart) && !just_that("Red ✿", &tab(&["Red ❤", "Red ✿"]), &heart));
+}

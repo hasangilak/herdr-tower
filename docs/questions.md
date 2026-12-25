@@ -891,8 +891,10 @@ beside it: another call of the same message, or one of a helper agent's
 (`calls::open_beside_question`, from the transcripts). Its prompt would come up
 in the moment the question is over, and no screen says so before. The card says
 that it is to be answered in the session, or again in a moment: a helper that
-only works looks the same until its call is over. The same goes where nobody can
-tell, because the session's transcript can't be read here.
+only works looks the same until its call is over. How long the question has
+stood there is read from its own line, never from the file's time: Claude Code
+writes to that file meanwhile, too. The same goes where nobody can tell,
+because the session's transcript can't be read here.
 
 On any surprise it stops and says where (`status: failed`, `error`), and
 the user can finish in the terminal. When they do (or answer it there in

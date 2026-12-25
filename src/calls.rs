@@ -79,9 +79,10 @@ fn open_in(jsonl: &str) -> Vec<Option<Call>> {
 /// in there).
 pub fn open_beside_question(path: &Path) -> Option<bool> {
     let asked = crate::questions::transcript_questions(&last_of(path, 2 * HELPER_TAIL)?)?;
-    // (It has written nothing since it asked, and a helper that waits doesn't either: however long ago that was.)
-    let since = std::fs::metadata(path).and_then(|m| m.modified()).ok()?.elapsed().unwrap_or_default();
-    Some(asked.beside || helpers(path, HELPER_AGE + since).iter().any(|p| tail(p).is_none_or(|t| !open_in(&t).is_empty())))
+    // (A helper that waits writes nothing, however long the question has stood there. When that was, the question's own
+    // line says; without it any helper's call counts, of whatever age.)
+    let age = asked.at_ms.map_or(Duration::MAX, |at| HELPER_AGE + Duration::from_millis(crate::history::now_ms().saturating_sub(at)));
+    Some(asked.beside || helpers(path, age).iter().any(|p| tail(p).is_none_or(|t| !open_in(&t).is_empty())))
 }
 
 /// The call the prompt `detail` shows, of the session whose transcript is at
@@ -584,19 +585,26 @@ mod tests {
     #[test]
     fn what_is_open_beside_a_question_is_known() {
         let call = |message: &str, id: &str, tool: &str, input: Value| line(message, "/w", &serde_json::json!({ "type": "tool_use", "id": id, "name": tool, "input": input }).to_string());
-        let asks = call("m1", "q", "AskUserQuestion", serde_json::json!({ "questions": [{ "header": "Paint", "question": "Which colour?", "options": [{ "label": "Green" }, { "label": "Blue" }] }] }));
+        let undated = call("m1", "q", "AskUserQuestion", serde_json::json!({ "questions": [{ "header": "Paint", "question": "Which colour?", "options": [{ "label": "Green" }, { "label": "Blue" }] }] }));
+        // (The question has stood there for six hours. Its time in seconds since 1970, which reads as well.)
+        let asks = undated.replacen('{', &format!(r#"{{"timestamp":"1970-01-01T00:00:{}Z","#, crate::history::now_ms() / 1000 - 6 * 3600), 1);
+        // What Claude Code writes behind it when a message for the session is queued.
+        let queued = serde_json::json!({ "type": "queue-operation", "operation": "enqueue", "sessionId": "s1", "content": "The boats are painted." }).to_string();
         let (edits, over) = (call("m1", "e", "Edit", serde_json::json!({ "file_path": "/w/a.txt" })), became("e", 5, Some("done")));
         let helpers_call = call("h1", "b", "WebFetch", serde_json::json!({ "url": "https://example.com" }));
         let helpers_over = became("b", 5, Some("done"));
         let hours_ago = |h: u64| SystemTime::now() - Duration::from_secs(h * 3600);
-        for (n, (what, own, helper, helper_wrote, open)) in [
-            ("alone", vec![&asks], vec![], 0, Some(false)),
-            ("a call of the same message", vec![&asks, &edits], vec![], 0, Some(true)),
-            ("that one is over", vec![&edits, &asks, &over], vec![], 0, Some(false)),
-            ("a helper's call", vec![&asks], vec![&helpers_call], 7, Some(true)),
-            ("a helper's that is over", vec![&asks], vec![&helpers_call, &helpers_over], 7, Some(false)),
-            ("one nobody wrote to for long before the question", vec![&asks], vec![&helpers_call], 12, Some(false)),
-            ("no question", vec![&edits], vec![], 0, None),
+        // (What; the session's transcript, written to how many hours ago; a helper's, the same; something is open.)
+        for (n, (what, own, wrote, helper, helper_wrote, open)) in [
+            ("alone", vec![&asks], 6, vec![], 0, Some(false)),
+            ("a call of the same message", vec![&asks, &edits], 6, vec![], 0, Some(true)),
+            ("that one is over", vec![&edits, &asks, &over], 6, vec![], 0, Some(false)),
+            ("a helper's call", vec![&asks], 6, vec![&helpers_call], 7, Some(true)),
+            ("a helper's call, and a message was queued just now", vec![&asks, &queued], 0, vec![&helpers_call], 7, Some(true)),
+            ("a helper's that is over", vec![&asks], 6, vec![&helpers_call, &helpers_over], 7, Some(false)),
+            ("one nobody wrote to for long before the question", vec![&asks], 6, vec![&helpers_call], 12, Some(false)),
+            ("nobody knows when it was asked", vec![&undated], 0, vec![&helpers_call], 12, Some(true)),
+            ("no question", vec![&edits], 6, vec![], 0, None),
         ]
         .into_iter()
         .enumerate()
@@ -608,8 +616,7 @@ mod tests {
                 std::fs::write(p, lines.iter().map(|l| l.as_str()).collect::<Vec<_>>().join("\n")).unwrap();
                 std::fs::File::options().write(true).open(p).unwrap().set_modified(hours_ago(ago)).unwrap();
             };
-            // (The question has stood there for six hours.)
-            write(&path, &own, 6);
+            write(&path, &own, wrote);
             write(&sub, &helper, helper_wrote);
             assert_eq!(open_beside_question(&path), open, "{what}");
             std::fs::remove_dir_all(&dir).unwrap();

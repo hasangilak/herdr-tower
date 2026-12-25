@@ -25,7 +25,7 @@ fn a_question_with_a_prompts_words_is_no_prompt() {
     let screen = questions::parse_screen(&prompt_screen()).unwrap();
     let tabs = vec![questions::Tab { title: "Go".into(), question: screen.question.clone(), options: asked("three")[0].options.clone(), ..Default::default() }];
     for (says_it, beside, kind) in [("", false, "claude-ask"), ("permission", false, "claude-ask"), ("question", true, "claude-ask"), ("", true, "claude-ask"), ("permission", true, "claude-permission")] {
-        let (s, tabs) = claudes_dialog(&prompt_screen(), &says(says_it), false, || Some(questions::Asked { tabs: tabs.clone(), beside }), || false).unwrap();
+        let (s, tabs) = claudes_dialog(&prompt_screen(), &says(says_it), false, || Some(questions::Asked { tabs: tabs.clone(), beside, ..Default::default() }), || false).unwrap();
         assert_eq!(questions::build("t21", "shed", false, &s, tabs, "", "").kind, kind, "{says_it}, {beside}");
     }
 }
@@ -65,7 +65,7 @@ fn an_open_question_is_told_from_the_transcript_before_the_screen() {
         ("a helper's command, and no other of its message", prompt_screen(), "permission", "alone", false, prompt),
         ("a menu, no question anywhere", NEXT_LOOK.into(), "", "none", false, prompt),
     ] {
-        let of = |tabs: &Vec<questions::Tab>, beside: bool| questions::Asked { tabs: tabs.clone(), beside };
+        let of = |tabs: &Vec<questions::Tab>, beside: bool| questions::Asked { tabs: tabs.clone(), beside, ..Default::default() };
         let got = claudes_dialog(&text, &says(says_it), false, || (open != "none").then(|| of(&three, open == "beside")), || covered).map(|(s, tabs)| questions::build("t21", "shed", false, &s, tabs, "", ""));
         assert_eq!(got.as_ref().map(|s| (s.kind.as_str(), s.exact, questions::only_there(s))), want, "{what}");
         if let Some(s) = got.filter(|s| s.exact) {
@@ -87,7 +87,7 @@ fn asking(first: &str) -> (Asks, super::super::decisions::Decisions, Shows, Arc<
     a.looks = Arc::new(move |_: &str| {
         let (text, says_it) = s.lock().unwrap().clone();
         let status = says(says_it);
-        match claudes_dialog(&text, &status, false, || Some(questions::Asked { tabs: asked("three"), beside: false }), || false) {
+        match claudes_dialog(&text, &status, false, || Some(questions::Asked { tabs: asked("three"), ..Default::default() }), || false) {
             Some((s, tabs)) => Shown::Dialog(Box::new(QuestionSet { at_ms: crate::history::now_ms(), ..questions::build("t21", "shed", false, &s, tabs, "", "") })),
             None => Shown::Unread(json!({ "status": status })),
         }
