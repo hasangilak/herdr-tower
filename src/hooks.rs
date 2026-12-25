@@ -559,7 +559,7 @@ mod tests {
 
     #[test]
     fn a_restart_on_an_update_is_no_prompt_and_no_answer() {
-        let f = std::env::temp_dir().join(format!("tower-hooks-restart-{}.jsonl", crate::history::now_ms()));
+        let f = std::env::temp_dir().join(format!("tower-hooks-restart-{}.jsonl", std::process::id()));
         let mut rows = vec![
             json!({"type": "user", "message": {"content": "fix it"}}).to_string(),
             json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Fixed."}]}}).to_string(),

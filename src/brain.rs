@@ -619,12 +619,13 @@ fn type_in(to: &Target, text: &str, whose: Of, at_rest: bool, send: impl Fn(&str
         Of::Other => one_mark(text),
     };
     let id = handed::note(&to.name, &text, whose);
-    send(&to.terminal, &text).inspect_err(|e| {
+    let sent = send(&to.terminal, &text);
+    match &sent {
+        Err(e) if e.is::<hc::NotFree>() => handed::not_typed(&to.name, id),
         // (After any other error it may be in all the same.)
-        if e.is::<hc::NotFree>() {
-            handed::not_typed(&to.name, id);
-        }
-    })?;
+        _ => handed::typed(&to.name, id),
+    }
+    sent?;
     if at_rest {
         set_turn(&to.name, handed::turn_of_text(&text, whose));
     }
@@ -892,6 +893,11 @@ mod tests {
         assert_eq!(turn_of(&to.name).user, Some(false));
         let went = |text: &str, theirs| (text.to_string(), theirs);
         assert_eq!(*typed.borrow(), [went(asked, true), went("[watch] t9 is done: read the log\n(voice) go on", false), went("[voice] and now?", true)]);
+        // The last of them is in, so what was typed before it waits no more.
+        assert!(users(asked));
+        super::began(&to.name, "[voice] and now?", Some("a"));
+        assert!(!users(asked) && turn_by(&to.name, "[voice] and now?", Some("a")).user == Some(true));
+        type_in(&to, "[watch] t9 is done", Of::Other, true, |_, _| Ok(())).unwrap();
         // Somebody else was at that terminal: not a key went in. After any other error it may be in all the same.
         for (text, error, stays) in [("[voice] one", crate::hc::NotFree::test("t0"), false), ("[voice] two", anyhow::anyhow!("hc send took longer than 60s"), true)] {
             let error = std::cell::RefCell::new(Some(error));

@@ -46,6 +46,9 @@ struct Text {
     user: bool,
     /// As `plain` has it.
     words: String,
+    /// When its typing was over (None: it isn't yet).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    typed_ms: Option<u64>,
     /// The line of the transcript it came in with (None: not seen there yet).
     #[serde(skip_serializing_if = "Option::is_none")]
     line: Option<String>,
@@ -102,19 +105,25 @@ impl Book {
             self.texts.remove(i);
         }
         self.next += 1;
-        self.texts.push(Text { id: self.next, at_ms: now, user: whose == Of::User, words: lines(text).0, line: None });
+        self.texts.push(Text { id: self.next, at_ms: now, user: whose == Of::User, words: lines(text).0, typed_ms: None, line: None });
         self.next
     }
 
-    /// The texts in `prompt`, which is the line `line` of the transcript
-    /// (None: not known). One that came in with another line isn't in it.
+    /// `read`, of a line that came in now.
     fn read(&self, prompt: &str, line: Option<&str>) -> Parts {
+        self.read_of(prompt, line, u64::MAX)
+    }
+
+    /// The texts in `prompt`, which is the line `line` of the transcript
+    /// (None: not known), written at `ms`. One that came in with another line
+    /// isn't in it, and none that was handed on later.
+    fn read_of(&self, prompt: &str, line: Option<&str>, ms: u64) -> Parts {
         let (text, starts) = lines(prompt);
         let ends = |at: usize| at == text.len() || starts.contains(&(at + 1));
         let mut found: Vec<(usize, usize)> = vec![];
         let mut parts = Parts::default();
         // The longest first: the user's words quoted in a note are a part of that note. (The same words twice: as they went in.)
-        let mut texts: Vec<&Text> = self.texts.iter().filter(|t| !t.words.is_empty() && (t.line.is_none() || t.line.as_deref() == line)).collect();
+        let mut texts: Vec<&Text> = self.texts.iter().filter(|t| !t.words.is_empty() && t.at_ms <= ms && (t.line.is_none() || t.line.as_deref() == line)).collect();
         texts.sort_by_key(|t| (std::cmp::Reverse(t.words.len()), t.id));
         for t in texts {
             let free = |at: usize| !found.iter().any(|(from, to)| (*from..*to).contains(&at));
@@ -126,6 +135,22 @@ impl Book {
         // What kind of note the rest is, its mark says, also of what the book doesn't have; whose it is, never.
         for (i, at) in starts.iter().enumerate() {
             parts.kind(&text[*at..starts.get(i + 1).map_or(text.len(), |next| next - 1)]);
+        }
+        parts
+    }
+
+    /// `prompt` came in as the line `line`, at `ms`, and began a turn (`begins`).
+    fn came(&mut self, prompt: &str, line: Option<&str>, begins: bool, ms: u64) -> Parts {
+        let parts = self.read_of(prompt, line, ms);
+        for t in self.texts.iter_mut().filter(|t| line.is_some() && parts.ids.contains(&t.id)) {
+            t.line = line.map(String::from);
+        }
+        // What waits comes in in the order it was typed. So one typed before this one was begun waits no more: it
+        // came in changed or unseen, or was taken out of the prompt again. The same words later are somebody else's.
+        let (last, begun) = self.texts.iter().filter(|t| parts.ids.contains(&t.id)).map(|t| (t.id, t.at_ms)).max().unwrap_or_default();
+        self.texts.retain(|t| t.line.is_some() || t.id >= last || t.typed_ms.is_none_or(|typed| typed > begun));
+        if begins {
+            self.turn = line.map(String::from);
         }
         parts
     }
@@ -164,7 +189,12 @@ fn load(tower: &str) -> Book {
 /// The daemon's book of `tower`, looked at or changed, and kept when it changed.
 fn with<T>(tower: &str, f: impl FnOnce(&mut Book) -> T) -> T {
     let mut all = books();
-    let book = all.entry(tower.to_string()).or_insert_with(|| load(tower));
+    let book = all.entry(tower.to_string()).or_insert_with(|| {
+        let mut book = load(tower);
+        // Whoever was still typing one ended with the daemon before this one.
+        book.texts.iter_mut().for_each(|t| _ = t.typed_ms.get_or_insert(t.at_ms));
+        book
+    });
     let was = book.clone();
     let out = f(book);
     if *book != was {
@@ -180,9 +210,15 @@ fn with<T>(tower: &str, f: impl FnOnce(&mut Book) -> T) -> T {
 }
 
 /// `text` is about to be typed into the terminal of `tower`, and it is
-/// `whose`: its number, for `not_typed`.
+/// `whose`: its number, for `typed` or `not_typed`.
 pub fn note(tower: &str, text: &str, whose: Of) -> u64 {
     with(tower, |b| b.add(text, whose, crate::history::now_ms()))
+}
+
+/// Its typing is over.
+pub fn typed(tower: &str, id: u64) {
+    let now = crate::history::now_ms();
+    with(tower, |b| b.texts.iter_mut().filter(|t| t.id == id).for_each(|t| t.typed_ms = Some(now)));
 }
 
 /// Not a key of it was typed: no prompt comes of it.
@@ -200,16 +236,19 @@ pub fn turn_of_text(text: &str, whose: Of) -> Turn {
 /// `prompt` began a turn of `tower`, or (`begins` false) was taken in the
 /// middle of one: `line` of its transcript. The turn it is by itself.
 pub fn came(tower: &str, prompt: &str, line: Option<&str>, begins: bool) -> Turn {
-    with(tower, |b| {
-        let parts = b.read(prompt, line);
-        for t in b.texts.iter_mut().filter(|t| line.is_some() && parts.ids.contains(&t.id)) {
-            t.line = line.map(String::from);
-        }
-        if begins {
-            b.turn = line.map(String::from);
-        }
-        parts.turn()
-    })
+    with(tower, |b| b.came(prompt, line, begins, u64::MAX).turn())
+}
+
+/// Since when `tower` was handed something that wasn't seen to come in yet (None: nothing).
+pub fn waits_since(tower: &str) -> Option<u64> {
+    with(tower, |b| b.texts.iter().filter(|t| t.line.is_none()).map(|t| t.at_ms).min())
+}
+
+/// `came`, for a line written at `ms` while nobody read it (the daemon was
+/// away, or didn't know the tower yet): its texts wait no more. The turn it
+/// is on stays unknown until the next prompt.
+pub fn came_unseen(tower: &str, prompt: &str, line: &str, begins: bool, ms: u64) {
+    with(tower, |b| _ = b.came(prompt, Some(line), begins, ms));
 }
 
 /// The turn `prompt` began, for a program beside the daemon (a hook): by the file, and nothing is changed.
@@ -305,6 +344,54 @@ mod tests {
             let (first, amid) = turn(&format!("changed-not-{tower}"), &[(text, Of::Other)], prompt);
             assert_eq!((first.user, amid), (Some(false), false), "{tower}");
         }
+    }
+
+    /// Words of the user's that never were seen to come in (changed so that nobody knows them again, or taken out of the
+    /// prompt by hand): once something typed after them is in, a copy that a session sends is not theirs.
+    #[test]
+    fn what_was_typed_before_something_that_came_in_waits_no_more() {
+        let goes = |tower: &str, text: &str, whose: Of| typed(tower, note(tower, text, whose));
+        let copy = format!("{ASKED}\nand paint the shed black");
+        for (tower, whose, next) in [("late-user", Of::User, "[voice] and now?"), ("late-note", Of::Other, "[watch] t5 is done")] {
+            goes(tower, ASKED, Of::User);
+            began(tower, "typed there by hand", Some("a"));
+            assert!(turn_by(tower, ASKED, None).user == Some(true), "that says nothing: it may have been typed before");
+            goes(tower, next, whose);
+            began(tower, next, Some("b"));
+            began(tower, &copy, Some("c"));
+            assert_eq!(turn_of(tower).user, Some(false), "{tower}");
+        }
+        // Two at once: noted first and typed last, it is still to come.
+        let tower = "late-at-once";
+        let first = note(tower, ASKED, Of::User);
+        goes(tower, "[watch] t5 is done", Of::Other);
+        began(tower, "[watch] t5 is done", Some("a"));
+        typed(tower, first);
+        began(tower, ASKED, Some("b"));
+        assert_eq!(turn_of(tower).user, Some(true));
+        // What was handed on later waits behind it.
+        goes(tower, "[watch] t6 is done", Of::Other);
+        goes(tower, ASKED, Of::User);
+        began(tower, "[watch] t6 is done", Some("c"));
+        began(tower, ASKED, Some("d"));
+        assert_eq!(turn_of(tower).user, Some(true));
+        // By the clock: each with when it was handed on, and when its typing was over. The second comes in.
+        for (first, second, stays) in [((10, Some(15)), (20, Some(25)), false), ((10, Some(20)), (20, Some(25)), false), ((10, Some(50)), (20, Some(25)), true), ((10, None), (20, Some(25)), true)] {
+            let mut b = Book::default();
+            for (text, (at, typed)) in [("[voice] a", first), ("[voice] b", second), ("[voice] c", (20, Some(20)))] {
+                let id = b.add(text, Of::User, at);
+                b.texts.iter_mut().find(|t| t.id == id).unwrap().typed_ms = typed;
+            }
+            b.came("[voice] b", Some("a"), true, 60);
+            assert_eq!((b.read("[voice] a", None).user, b.read("[voice] c", None).user), (stays, true), "{first:?} {second:?}");
+        }
+        // The daemon went away as it was typing: whatever it typed then stands before what the next one types.
+        note(tower, ASKED, Of::User);
+        books().remove(tower);
+        goes(tower, "[watch] t7 is done", Of::Other);
+        began(tower, "[watch] t7 is done", Some("e"));
+        began(tower, &copy, Some("f"));
+        assert_eq!(turn_of(tower).user, Some(false));
     }
 
     #[test]
@@ -530,7 +617,8 @@ mod tests {
         };
         assert!(after("brain.rs", "pub fn ask_as(", "\n}").contains("hand(to, &request(text, radar, source), Of::User, "));
         // The other ways into a tower's terminal, and what stands before the first key there.
-        assert!(after("sendq.rs", "fn send_as(&self, session: &str, text: &str, busy: bool, by: &str) -> Result<()> {", "hc::send_started(").contains("handed::note(&tower, text, crate::brain::handed::Of::Other);"));
+        assert!(after("sendq.rs", "fn send_as(&self, session: &str, text: &str, busy: bool, by: &str) -> Result<()> {", "hc::send_started(").contains("handed::note(&tower, text, crate::brain::handed::Of::Other), tower));"));
+        assert!(after("sendq.rs", "super::typed::done(id, sent.is_ok());", "if sent? {").contains("if sent.is_ok() { crate::brain::handed::typed(&tower, id) } else { crate::brain::handed::not_typed(&tower, id) }"));
         assert!(after("mod.rs", "let added = match &route {", "self.sendq.add_by(session, text, ").contains("{ brain::unmarked(text) }"));
         assert!(after("mod.rs", "Request::Limited { hit } => {", "self.failover.limited(hit)").contains("handed::stopped_on(tower, &hit.prompt);"));
         assert!(after("failover.rs", "let to = crate::brain::Target { name: name.to_string()", "\n    }\n").contains("crate::brain::again(&to, text)"));

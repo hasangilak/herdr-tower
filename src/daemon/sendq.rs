@@ -2608,13 +2608,14 @@ impl Sessions for Herdr {
         // tower's, not the user's (typed in while it works: when that turn ends).
         let id = super::typed::note_as(session, text, by, busy);
         // What comes this way to a tower is never the user's own word.
-        if let Some(tower) = super::brains::name_at(session) {
-            crate::brain::handed::note(&tower, text, crate::brain::handed::Of::Other);
-        }
+        let handed = super::brains::name_at(session).map(|tower| (crate::brain::handed::note(&tower, text, crate::brain::handed::Of::Other), tower));
         // While it works: only if it still does as hc types (never into a dialog: hc refuses one).
         // (Not for long: the queue's next round waits for each of this one.)
         let sent = hc::send_started(session, text, busy.then_some("working"), hc::SOON, || Ok(super::aside::still_free(session)?));
         super::typed::done(id, sent.is_ok());
+        if let Some((id, tower)) = handed {
+            if sent.is_ok() { crate::brain::handed::typed(&tower, id) } else { crate::brain::handed::not_typed(&tower, id) }
+        }
         if sent? { Ok(()) } else { Err(NotStarted.into()) }
     }
     fn make_way(&self, session: &str) -> Result<(), InTheWay> {

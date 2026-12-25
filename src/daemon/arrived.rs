@@ -326,7 +326,7 @@ pub fn same(typed: &str, said: &str) -> bool {
 }
 
 /// When a line of the transcript was written (0: it doesn't say).
-fn time(v: &Value) -> u64 {
+pub(super) fn time(v: &Value) -> u64 {
     v["timestamp"].as_str().and_then(crate::releases::ms_of_iso).unwrap_or(0)
 }
 
@@ -371,7 +371,7 @@ fn side_chat_in(path: &Path) -> Option<Vec<(String, String)>> {
     }
 }
 
-fn lines_since(path: &Path, since_ms: u64) -> std::io::Result<Vec<Value>> {
+pub(super) fn lines_since(path: &Path, since_ms: u64) -> std::io::Result<Vec<Value>> {
     let mut f = std::fs::File::open(path)?;
     let len = f.metadata()?.len();
     let mut take = 256 * 1024;
