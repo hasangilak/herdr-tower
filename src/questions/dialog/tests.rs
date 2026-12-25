@@ -566,7 +566,7 @@ fn a_key_of_somebody_else_is_never_sent_with_the_answers() {
         ("one, a choice", &one, vec![answer(0, json!(1))], vec!["Sea blue".into()]),
         ("one, several", &tools, vec![answer(0, json!({ "options": [0, 2], "other": "A lamp" }))], vec!["Rake, Ladder, A lamp".into()]),
     ];
-    let keys: [&[&str]; 14] = [&["x"], &["n", "o"], &[","], &["1"], &["2"], &["3"], &["4"], &["4", "x"], &["up"], &["down"], &["left"], &["right"], &["enter"], &["right", "2"]];
+    let keys: [&[&str]; 15] = [&["x"], &["up", "x"], &["n", "o"], &[","], &["1"], &["2"], &["3"], &["4"], &["4", "x"], &["up"], &["down"], &["left"], &["right"], &["enter"], &["right", "2"]];
     // (Several choices stand there as they were ticked: the same ones in another order are the same answer.)
     let parts = |answers: &[String]| -> Vec<Vec<String>> {
         let sorted = |a: &String| {
@@ -587,6 +587,13 @@ fn a_key_of_somebody_else_is_never_sent_with_the_answers() {
                     let r = drive(&mut t, &set, answers, true);
                     if t.count < nth {
                         break;
+                    }
+                    // Nor do the card's words go in behind theirs, sent or not.
+                    let card = |t: usize| answers.iter().find(|a| a.tab == t).and_then(|a| a.choice["other"].as_str());
+                    for (i, own) in t.d.own.iter().enumerate() {
+                        if card(i).is_some_and(|c| own.contains(c) && !own.starts_with(c)) {
+                            wrong.push(format!("{what}, {fit} rows, {does:?} behind key {nth}: {own:?} stands there"));
+                        }
                     }
                     match &t.d.sent {
                         Some(s) if parts(s) == parts(want) => sent += 1,
