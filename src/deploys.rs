@@ -702,6 +702,11 @@ pub fn read(set: &QuestionSet, at: &Place) -> Option<Read> {
     let say = reply(&ask);
     let yes = match set.kind.as_str() {
         "claude-permission" => {
+            // (`command_of` read these.)
+            let steps: &[&[&str]] = &[&["gh", "workflow", "run"], &["gh", "pr", "edit"]];
+            if !questions::nothing_beside(set, &questions::whole_command(set)?, steps, &crate::config::home().to_string_lossy()) {
+                return None;
+            }
             let i = set.tabs.first()?.options.iter().position(questions::plain_yes)?;
             RuleYes { label: set.tabs[0].options[i].label.clone(), choice: json!(i), why: why.into() }
         }

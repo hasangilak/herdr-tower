@@ -21,9 +21,9 @@ const BINS: &[&str] = &["/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin
 /// (`$[ … ]` calculates, as `$(( … ))` does.)
 const RETOLD: &[&str] = &["$[", "BASH_COMMAND", "ZSH_DEBUG_CMD", "ZSH_EVAL_CONTEXT", "histchars", "HISTFILE"];
 
-/// What makes another program of a name: `alias cat=sh`, zsh's `commands[cat]=…`.
+/// What makes another program of a name: `alias cat=sh`. (`commands[cat]=…`:
+/// the reader of the shell's lines gives up there.)
 const RENAMES: &[&str] = &["alias", "hash", "enable", "disable", "functions", "autoload"];
-const NAMES: &[&str] = &["aliases[", "galiases[", "saliases[", "commands[", "functions["];
 
 /// Programs (the shell's own among them) that may make another command of a
 /// name, or run what they read.
@@ -56,19 +56,25 @@ pub fn without(command: &str, code: Code) -> String {
     Text::read(command, None, "").map_or_else(|| command.to_string(), |t| t.kept(code))
 }
 
-/// `without`, for a yes nobody looks at after it: a text that goes into a file
-/// is left out only when that is a note (`note`, by its whole path, or as it
-/// is named when its folder isn't known), and none when the command may run
-/// a note. `beside`: what else `git` and `gh` may be asked there.
-pub fn without_in_notes(command: &str, code: Code, note: &dyn Fn(&str) -> bool, home: &str, beside: Asked) -> String {
+/// `without`, for a yes nobody looks at after it: only when every text that
+/// goes into a file goes into a note (`note`, by its whole path, or as it is
+/// named when its folder isn't known). (That nothing beside it runs one is
+/// looked at apart: `command::beside`.)
+pub fn without_in_notes(command: &str, code: Code, note: &dyn Fn(&str) -> bool, home: &str) -> String {
     match Text::read(command, Some(note), home) {
-        Some(t) if !t.may_run_a_note(beside) => t.kept(code),
+        Some(t) if t.runs().all(|(i, s)| t.into_notes(i, s)) => t.kept(code),
         _ => command.to_string(),
     }
 }
 
 /// How the text of a heredoc that stays is read (`without`).
 pub type Code<'a> = &'a dyn Fn(&Simple, &str, bool) -> Option<String>;
+
+/// `command` as it is read here: off the screen, with its wrapped lines
+/// joined where it can't be read, or a heredoc has no command, without that.
+pub fn as_read(command: &str) -> String {
+    Text::read(command, None, "").map_or_else(|| command.to_string(), |t| t.c.iter().collect())
+}
 
 /// `command` as the screen shows it, with the lines joined again that its
 /// wrap plainly split (`questions::wrapped_into`); a heredoc's text as it is.
@@ -103,45 +109,28 @@ pub fn unwrapped(command: &str) -> String {
 
 /// A `printf`'s form that has its words printed as they are (`%s`), no number
 /// made of them: the shell calculates one, and runs what stands in that.
-fn only_prints(form: &str) -> bool {
+pub fn only_prints(form: &str) -> bool {
     let kinds = form.replace("%%", "");
     !form.starts_with('-') && !form.contains(OPEN) && kinds.split('%').skip(1).all(|k| k.trim_start_matches(|c: char| c.is_ascii_digit() || "-.".contains(c)).starts_with(['s', 'b', 'q', 'c']))
+}
+
+/// `sort`, `uniq` and `base64` asked for nothing that starts another program
+/// or writes a file by itself. (Any other one: it has no such way.)
+pub fn plain_reader(name: &str, args: &[String]) -> bool {
+    let asks = |k: &str| args.iter().any(|a| a.starts_with(k));
+    // (`-uo file`, `-Do file`.)
+    let out = args.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('o'));
+    match name {
+        "sort" => !(out || asks("--o") || asks("--c") || asks("--files")),
+        "uniq" => args.iter().filter(|a| !a.starts_with('-') || *a == "-").count() < 2,
+        "base64" => !(out || asks("--o")),
+        _ => true,
+    }
 }
 
 /// The place of the program among a step's words, behind what it sets (`A=1`).
 fn program_at(words: &[String]) -> Option<usize> {
     words.iter().position(|w| w.split_once('=').is_none_or(|(n, _)| !is_name(n.trim_end_matches('+'))))
-}
-
-/// Programs that run nothing of what stands in a file, however they are asked.
-const HARMLESS: &[&str] = &["echo", "printf", "ls", "date", "cd", "pwd", "true", "false", ":", "test", "[", "[[", "sleep", "wait", "stat", "du", "df", "ps", "pgrep", "uptime", "mkdir", "touch", "basename", "dirname", "seq", "exit"];
-
-/// Names by which a program is told what else to run (`GIT_EDITOR` and all
-/// of git's and gh's own), or where to find it.
-const TELLS: &[&str] = &["PATH", "path", "HOME", "PAGER", "EDITOR", "VISUAL", "SHELL", "BROWSER", "SSH_ASKPASS", "XDG_CONFIG_HOME"];
-
-/// What `git` and `gh` are asked, by the words that say it.
-pub type Asked = &'static [(&'static str, &'static [&'static str])];
-
-/// What only shows something.
-const SHOWS: Asked = &[("git", &["status", "log", "show", "diff", "rev-parse", "branch", "ls-files", "ls-tree"]), ("gh", &["pr view", "pr list", "pr checks", "pr diff", "run view", "run list", "issue view", "issue list"])];
-
-/// What a python's text needs to run another program or a text, and all it may
-/// import beside a note.
-const RUNS_TEXT: &[&str] = &["exec", "eval", "compile", "import_module", "importlib", "runpy", "subprocess", "system", "popen", "spawn", "getattr", "globals", "locals", "vars(", "modules", "builtins", "__"];
-const IMPORTS: &[&str] = &["sys", "os", "re", "json", "io", "glob", "pathlib", "datetime", "time", "collections", "textwrap", "itertools", "math", "string"];
-
-/// A python's text that runs nothing else, as far as its words say: in doubt no.
-fn only_python(text: &str) -> bool {
-    let imports = text.split(['\n', ';']).map(str::trim).filter(|l| l.contains("import")).all(|l| {
-        let names = match l.strip_prefix("from ") {
-            Some(rest) => rest.split(" import ").next().unwrap_or_default(),
-            None => l.strip_prefix("import ").unwrap_or("?"),
-        };
-        names.split(',').all(|n| IMPORTS.contains(&n.split(" as ").next().unwrap_or_default().trim().split('.').next().unwrap_or_default()))
-    });
-    let low = text.to_lowercase();
-    imports && !RUNS_TEXT.iter().any(|w| low.contains(w))
 }
 
 /// A command and what the parser read in it.
@@ -243,14 +232,39 @@ impl<'a> Text<'a> {
     /// is printed goes into a program (`exec > >(sh)`), `cat` or `echo` may be
     /// another program, or what a function prints goes on where it is called.
     fn retold(&self) -> bool {
-        let renames = |s: &Simple| s.words.iter().any(|w| NAMES.iter().any(|n| w.starts_with(n))) || program_at(&s.words).is_some_and(|p| RENAMES.contains(&s.words[p].as_str()));
+        let renames = |s: &Simple| program_at(&s.words).is_some_and(|p| RENAMES.contains(&s.words[p].as_str()));
         let calls = |s: &Simple| program_at(&s.words).is_some_and(|p| s.words[p].contains(OPEN) || self.script.functions.contains(&s.words[p]));
+        // (`$A cat=sh`: one of the shell's own, or not written out.)
+        let own = |v: &str| v.is_empty() || v.contains(OPEN) || RENAMES.contains(&v) || TAKES_OVER.contains(&v) || shell::GIVES.contains(&v);
+        let unnamed = |s: &Simple| {
+            let Some(name) = program_at(&s.words).and_then(|p| s.words[p].strip_prefix(OPEN)).and_then(|w| w.split_once(CLOSE)).filter(|(_, rest)| !rest.contains('/')).map(|(n, _)| n) else { return false };
+            let given = self.given(name);
+            given.is_empty() || given.iter().any(|(_, v)| own(v))
+        };
+        // (Where programs are looked for: `cat` may be another file there.)
+        // (In front of a program, or given by one of the shell's own: not `gh … -f path=a`.)
+        let given = |s: &Simple| program_at(&s.words).map_or(s.words.len(), |p| if s.words[p].contains(OPEN) || s.words[p..].iter().any(|w| shell::GIVES.contains(&w.as_str())) { s.words.len() } else { p });
+        let finds = |s: &Simple| s.words[..given(s)].iter().filter(|w| w.split(['=', '[', '+']).next().is_some_and(|n| matches!(n, "PATH" | "path"))).any(|w| w.contains('=') && !self.has_none(w));
         let all: String = self.c.iter().collect();
         RETOLD.iter().any(|w| all.contains(w))
             || self.script.fills.iter().any(|f| matches!(self.slice(*f).as_str().trim_start_matches(['$', '{']).split(|c: char| !(c.is_alphanumeric() || c == '_')).next(), Some("_")))
-            || self.runs().any(|(_, s)| renames(s) || s.writes.iter().any(|w| w.contains(OPEN) && w.contains('(')))
+            || self.runs().any(|(_, s)| renames(s) || unnamed(s) || finds(s) || s.writes.iter().any(|w| w.contains(OPEN) && w.contains('(')))
             // (A function may be called in what `eval`, a trap or `sh -c` runs, too.)
             || (!self.script.functions.is_empty() && (self.turned || self.runs().any(|(k, s)| calls(s) && !self.ways(k, 0))))
+    }
+
+    /// `PATH=…` with folders that are written out and have none of the programs
+    /// known here, now or by anything else this command does.
+    fn has_none(&self, word: &str) -> bool {
+        let all: String = self.c.iter().collect();
+        word.strip_prefix("PATH=").is_some_and(|v| {
+            shell::written(v).split(':').all(|part| {
+                let folder = part.strip_prefix("${HOME}").or_else(|| part.strip_prefix('~')).map_or_else(|| part.to_string(), |rest| format!("{}{rest}", crate::config::home().display()));
+                let last = part.rsplit("${HOME}").next().unwrap_or(part);
+                let told_once = last.len() > 2 && all.matches(last).count() == 1;
+                matches!(part, "${PATH}") || BINS.contains(&part) || (folder.starts_with('/') && !folder.contains("${") && told_once && !READERS.iter().chain(&["echo", "printf", "git"]).any(|p| std::path::Path::new(&folder).join(p).exists()))
+            })
+        })
     }
 
     /// The program a step runs, by its place among the words and its name;
@@ -416,52 +430,10 @@ impl<'a> Text<'a> {
         (own && !value.is_empty() && self.surely_before(*at, i)).then_some(*value)
     }
 
-    /// Something in the command may run a file it wrote a text into, or hand
-    /// that text on to another file. Each
-    /// program has to be one that surely doesn't: a python that names nothing
-    /// to run another with, a `sed` that prints some lines, `git log`.
-    fn may_run_a_note(&self, beside: Asked) -> bool {
-        // A value in front of a program, or a name of `TELLS`.
-        let told = |s: &Simple| {
-            let p = program_at(&s.words);
-            s.words[..p.unwrap_or(s.words.len())].iter().filter_map(|w| w.split_once('=')).map(|(n, _)| n.trim_end_matches('+')).any(|n| {
-                if p.is_some() { !(n.starts_with("LC_") || n == "LANG" || n == "TZ") } else { n.starts_with("GIT") || n.starts_with("GH") || TELLS.contains(&n) }
-            })
-        };
-        let harmless = |s: &Simple| {
-            if told(s) {
-                return false;
-            }
-            let Some(p) = program_at(&s.words) else { return true };
-            let Some((_, name)) = self.program(s) else { return false };
-            let args: Vec<&str> = s.words[p + 1..].iter().map(String::as_str).collect();
-            match name {
-                "printf" if args.first().is_some_and(|a| a.starts_with("-v")) => false,
-                "sed" => matches!(args.as_slice(), ["-n", lines, ..] if lines.ends_with('p') && lines[..lines.len() - 1].chars().all(|c| c.is_ascii_digit() || ",$".contains(c))) && !args[2..].iter().any(|a| a.starts_with('-')),
-                "python3" => args.first() == Some(&"-") && !args[1..].iter().any(|a| a.starts_with('-')) && s.reads.is_empty() && s.body.as_deref().is_some_and(only_python),
-                "git" | "gh" => {
-                    let asked = args.join(" ");
-                    SHOWS.iter().chain(beside).any(|(n, shows)| *n == name && shows.iter().any(|w| asked == *w || asked.starts_with(&format!("{w} ")))) && !args.iter().any(|a| ["--ext", "--output", "--textconv", "--up", "--rec", "--exec"].iter().any(|o| a.starts_with(o)))
-                }
-                _ => HARMLESS.contains(&name) || self.only_reads(s),
-            }
-        };
-        !self.runs().all(|(i, s)| harmless(s) && self.into_notes(i, s))
-    }
-
     /// One of `READERS`, asked for nothing that starts another program or
     /// writes a file by itself.
     fn only_reads(&self, s: &Simple) -> bool {
-        let Some((p, name)) = self.program(s) else { return false };
-        let args = &s.words[p + 1..];
-        let asks = |k: &str| args.iter().any(|a| a.starts_with(k));
-        READERS.contains(&name)
-            && match name {
-                "sort" => !(args.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('o')) || asks("--o") || asks("--c") || asks("--files")),
-                "uniq" => args.iter().filter(|a| !a.starts_with('-') || *a == "-").count() < 2,
-                "base64" => !(asks("-o") || asks("--o")),
-                _ => true,
-            }
+        self.program(s).is_some_and(|(p, name)| READERS.contains(&name) && plain_reader(name, &s.words[p + 1..]))
     }
 
     /// The word that has that part of the command in it: its step, and which one.
@@ -538,13 +510,75 @@ mod tests {
         let root = env!("CARGO_MANIFEST_DIR");
         let left = |c: &str| {
             let c = c.replace("ROOT", root).replace("NOTE", "note.md <<'E'\nthe boats\nE\n");
-            !without_in_notes(&c, &|_, _, _| None, &|f| f == format!("{root}/src/note.md"), "/Users/me", &[]).contains("boats")
+            !without_in_notes(&c, &|_, _, _| None, &|f| f == format!("{root}/src/note.md"), "/Users/me").contains("boats")
         };
         for c in ["cat >> ROOT/src/NOTE", "cd ROOT/src && cat >> NOTE", "D=ROOT/src; cd \"$D\"; cat >> ./NOTE"] {
             assert!(left(c), "{c}");
         }
-        for c in ["cat >> NOTE", "cd ROOT/src; cd /; cat >> NOTE", "cd ROOT; cd src; cat >> NOTE", "cd ROOT/none; cat >> NOTE", "(cd ROOT/src); cat >> NOTE", "false && cd ROOT/src; cat >> NOTE", "cat >> NOTEcd ROOT/src", "cd src; cat >> NOTE", "cd ROOT/src; cat >> ../NOTE"] {
+        for c in ["cat >> NOTE", "cd ROOT/src; cd /; cat >> NOTE", "cd ROOT; cd src; cat >> NOTE", "cd ROOT/none; cat >> NOTE", "(cd ROOT/src); cat >> NOTE", "false && cd ROOT/src; cat >> NOTE", "cat >> NOTEcd ROOT/src", "cd src; cat >> NOTE", "cd ROOT/src; cat >> ../NOTE",
+            "D=ROOT/src true; cat >> $D/NOTE", "D=ROOT/src; D+=/..; cat >> $D/NOTE", "D+=ROOT/src; cat >> $D/NOTE", "D=ROOT; D+=/src; cat >> $D/NOTE", "for D in ROOT/src; do cat >> $D/NOTEdone"] {
             assert!(!left(c), "{c}");
+        }
+    }
+
+    /// A name for the home folder counts as that only when the command gives it no other,
+    /// and one with a pattern in it for no file.
+    #[test]
+    fn a_note_is_one_file_that_is_known() {
+        let left = |c: &str| !without_in_notes(&format!("{c} <<'E'\nthe boats\nE\n"), &|_, _, _| None, &|f| f.starts_with("/home/me/notes/"), "/home/me").contains("boats");
+        for (c, ok) in [("cat >> ~/notes/a.md", true), ("cat >> $HOME/notes/a.md", true), ("HOME=/tmp; cat >> $HOME/notes/a.md", false), ("cat >> ~/notes/*.md", false), ("cat >> ~/notes/{a.md,../b}", false)] {
+            assert_eq!(left(c), ok, "{c}");
+        }
+    }
+
+    /// What `printf` makes a number of, and a name that something is done to,
+    /// isn't only text.
+    #[test]
+    fn a_text_that_is_used_for_more_stays() {
+        for (c, stays) in [
+            ("printf '%s %q' 'boats' a", false),
+            ("printf '%d' 'boats'", true),
+            ("printf \"$F\" 'boats'", true),
+            ("X=$(echo 'boats'); echo \"$X ${X}\"", false),
+            ("X=$(echo 'boats'); echo \"${X:0:3}\"", true),
+        ] {
+            assert_eq!(without(c, &|_, _, _| None).contains("boats"), stays, "{c}");
+        }
+    }
+
+    /// `cat` may be another program where the command says where to look for it.
+    #[test]
+    fn a_program_may_be_another_one_where_it_is_looked_for() {
+        for (c, stays) in [
+            ("PATH=/opt/homebrew/bin:$PATH; echo 'boats' | cat", false),
+            ("export PATH=\"$HOME/.none-there/bin:$PATH\"; echo 'boats' | cat", false),
+            ("mkdir -p /tmp/none-there; cp a /tmp/none-there/cat; PATH=/tmp/none-there:$PATH; echo 'boats' | cat", true),
+            ("PATH=a:$PATH; echo 'boats' | cat", true),
+            ("PATH=$X:$PATH; echo 'boats' | cat", true),
+            ("PATH=tools:$PATH; echo 'boats' | cat", true),
+            // A function of that name, or what one prints, goes on where it is called.
+            ("cat() { a; }; echo 'boats' | cat", true),
+            ("f() { echo 'boats'; }; f | a", true),
+            ("f() { echo 'boats'; }; f", false),
+            // Into a name first, or into a text that goes on.
+            ("echo \"${Z:=$(echo 'boats')}\"; a $Z", true),
+            ("X=$(echo 'boats'); echo \"${Z:=$X}\"; a $Z", true),
+            ("X=$(echo 'boats'); a <<E\n$X\nE", true),
+            ("X=$(echo 'boats'); cat <<E | a\n$X\nE", true),
+            ("X=$(echo 'boats'); cat <<E\n$X\nE", false),
+            ("PATH=/bin/../bin:$PATH; echo 'boats' | cat", true),
+            ("path=(/tmp/a); echo 'boats' | cat", true),
+            ("path+=(/tmp/a); echo 'boats' | cat", true),
+            ("PATH+=:/tmp/a; echo 'boats' | cat", true),
+            ("export PATH=a:$PATH; echo 'boats' | cat", true),
+            ("gh api a -f path=src/a; echo 'boats' | cat", false),
+            // What runs isn't written out, or one of the shell's own.
+            ("$X a; echo 'boats' | cat", true),
+            ("X=set; $X -A a b; echo 'boats' | cat", true),
+            ("X=ls; $X a; echo 'boats' | cat", false),
+            ("$X/ls a; echo 'boats' | cat", false),
+        ] {
+            assert_eq!(without(c, &|_, _, _| None).contains("boats"), stays, "{c}");
         }
     }
 }
