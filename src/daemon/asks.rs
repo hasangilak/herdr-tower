@@ -4659,8 +4659,8 @@ fn read_dialog(address: &str, t: &Value, screen_text: &str, read_ms: u64) -> Opt
     {
         let helper = call.transcript.clone();
         questions::set_command(&mut set, call);
-        // What it may delete without asking: its own temporary files.
-        if crate::command::may_remove(&set.command) {
+        // What it may delete without asking, or write beside a note or its PR: its own temporary files.
+        if crate::command::may_remove(&set.command) || crate::command::may_write_beside(&set.command) {
             set.own = crate::calls::own(&path, Some(&helper));
         }
     }

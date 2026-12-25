@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::questions::{FileKind, absolute, claude_folder_file, file_kind};
+use crate::questions::{FileKind, absolute, claude_folder_file, claude_memory, file_kind};
 use crate::search;
 use crate::shell::{self, CLOSE, OPEN, Simple, Step, close_of, is_name, written};
 
@@ -91,13 +91,31 @@ pub struct Reading {
     pub removes: Vec<String>,
 }
 
+/// The steps a way to the tower's own yes read itself in a command, by their
+/// first words (`git push`), with nothing in front of them but `rtk`.
+pub type Way = &'static [&'static [&'static str]];
+
+/// What stands in `command` beside the steps a way to the tower's own yes read
+/// itself (`way`), when that isn't surely harmless: why. Nobody reads it after
+/// that yes, so what the rule leaves to the reader of the code (`prompt`) is a
+/// doubt here: a script, a program in another language, a program or a form of
+/// it that isn't on the list (`Walk::sure`).
+pub fn beside(command: &str, place: &Place, way: Way) -> Option<String> {
+    let r = read_as(command, place, Some(way));
+    r.doubt.or_else(|| (!r.code.is_empty() || !r.removes.is_empty()).then(|| "what it runs isn't read".into()))
+}
+
 /// Reads the shell part of `command`.
 pub fn read(command: &str, place: &Place) -> Reading {
+    read_as(command, place, None)
+}
+
+fn read_as(command: &str, place: &Place, way: Option<Way>) -> Reading {
     let home = place.home.trim_end_matches('/').to_string();
     let repo = repo_of(&place.dir, &home);
-    let mut w = Walk { home, repo, start: place.dir.clone(), functions: vec![], made: HashMap::new(), code: vec![], depth: 0, own: place.own.clone(), removes: vec![], makes_git: false, brings: false, looks: 0, arrives: false, look: search::Budget::default(), given: vec![] };
+    let mut w = Walk { home, repo, start: place.dir.clone(), functions: vec![], made: HashMap::new(), code: vec![], depth: 0, own: place.own.clone(), removes: vec![], makes_git: false, brings: false, looks: 0, arrives: false, look: search::Budget::default(), given: vec![], way };
     let mut at = Here { dirs: vec![place.dir.trim_end_matches('/').to_string()], vars: HashMap::new(), contained: false, cd_may_fail: false, moved: false, scope: vec![], until: vec![] };
-    let mut doubt = if command.chars().count() > COMMAND_CHARS { Some("it is too long to read whole".into()) } else { w.script(command, &mut at).err() };
+    let mut doubt = if w.way.is_none() && command.chars().count() > COMMAND_CHARS { Some("it is too long to read whole".into()) } else { w.script(command, &mut at).err() };
     // (A git work tree it makes, or what it moves or links there, may be in
     // what it deletes, wherever that is in it: not on the disk yet to look at.)
     if doubt.is_none() && (w.makes_git || w.brings) && !w.removes.is_empty() {
@@ -114,7 +132,7 @@ pub fn read(command: &str, place: &Place) -> Reading {
 /// session made (`crate::calls::own`); nothing is judged here.
 pub fn creates(command: &str, place: &Place) -> Vec<String> {
     let home = place.home.trim_end_matches('/').to_string();
-    let mut w = Walk { home, repo: None, start: place.dir.clone(), functions: vec![], made: HashMap::new(), code: vec![], depth: 0, own: Own::default(), removes: vec![], makes_git: false, brings: false, looks: 0, arrives: false, look: search::Budget::default(), given: vec![] };
+    let mut w = Walk { home, repo: None, start: place.dir.clone(), functions: vec![], made: HashMap::new(), code: vec![], depth: 0, own: Own::default(), removes: vec![], makes_git: false, brings: false, looks: 0, arrives: false, look: search::Budget::default(), given: vec![], way: None };
     let mut at = Here { dirs: vec![place.dir.trim_end_matches('/').to_string()], vars: HashMap::new(), contained: false, cd_may_fail: false, moved: false, scope: vec![], until: vec![] };
     let Some(script) = shell::parse_first(command) else { return vec![] };
     w.given = gives_another(command);
@@ -154,7 +172,7 @@ pub fn without_own_removals(command: &str, place: &Place) -> Option<(String, Vec
     }
     let script = shell::parse_first(command)?;
     let home = place.home.trim_end_matches('/').to_string();
-    let mut w = Walk { home, repo: None, start: place.dir.clone(), functions: script.functions.clone(), made: HashMap::new(), code: vec![], depth: 0, own: place.own.clone(), removes: vec![], makes_git: false, brings: false, looks: 0, arrives: false, look: search::Budget::default(), given: vec![] };
+    let mut w = Walk { home, repo: None, start: place.dir.clone(), functions: script.functions.clone(), made: HashMap::new(), code: vec![], depth: 0, own: place.own.clone(), removes: vec![], makes_git: false, brings: false, looks: 0, arrives: false, look: search::Budget::default(), given: vec![], way: None };
     w.given = gives_another(command);
     let names = Names::of(&script, &w);
     let mut at = Here { dirs: vec![place.dir.trim_end_matches('/').to_string()], vars: HashMap::new(), contained: false, cd_may_fail: false, moved: false, scope: vec![], until: vec![] };
@@ -434,6 +452,12 @@ pub fn may_remove(command: &str) -> bool {
     command.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-').any(|w| matches!(w, "rm" | "rmdir" | "unlink"))
 }
 
+/// It may write a temporary file beside a step that gets the tower's own yes
+/// (`beside`): whose file that is stands in the transcripts too.
+pub fn may_write_beside(command: &str) -> bool {
+    ["/tmp", "/var/folders", "TMPDIR", "mktemp"].iter().any(|t| command.contains(t)) && ["/memory", "git push", "gh "].iter().any(|t| command.contains(t))
+}
+
 /// What `$(mktemp)` is: a new file or folder in the temporary folder, made
 /// by this command (a name no shell word has).
 const FRESH_MARK: char = '\u{1}';
@@ -505,6 +529,8 @@ struct Walk {
     looks: usize,
     /// The names from outside that it may give another value (`gives_another`).
     given: Vec<String>,
+    /// Nobody reads it after this (`beside`): what that way read itself.
+    way: Option<Way>,
 }
 
 /// What a word may be. `known` false: `text` is only how it begins.
@@ -521,6 +547,16 @@ const READERS: &[&str] = &[
     "md5", "md5sum", "shasum", "sha256sum", "cksum", "base64", "xxd", "od", "hexdump", "basename", "dirname", "realpath", "readlink", "which", "whereis", "type", "seq", "column", "fold", "fmt", "nl", "paste", "join", "rev", "tac", "strings", "expr",
     "bc", "mktemp", "vm_stat", "memory_pressure", "lsof", "ps", "pgrep", "uname", "sw_vers", "whoami", "id", "uptime", "wait", "return", "exit", "shift", "break", "continue", "set", "setopt", "unsetopt", "tput", "nproc", "awk", "gawk", "ffprobe", "pg_isready",
 ];
+
+/// The ones that only read, print or wait whatever they are asked (`Walk::sure`).
+const SURE: &[&str] = &[
+    "cat", "head", "tail", "grep", "egrep", "fgrep", "cut", "wc", "tr", "echo", "ls", "stat", "du", "df", "sleep", "true", "false", ":", "pwd", "cd", "diff", "cmp", "comm", "md5", "md5sum", "shasum", "sha256sum", "cksum", "od", "basename", "dirname",
+    "realpath", "readlink", "which", "seq", "column", "fold", "fmt", "nl", "paste", "join", "rev", "tac", "strings", "uname", "sw_vers", "whoami", "id", "uptime", "wait", "exit", "break", "continue", "ps", "pgrep",
+];
+
+/// What changes the shell it runs in: its folder, its names. As a program of
+/// its own (`/usr/bin/cd`, `nice cd`) it changes nothing there.
+const OF_THE_SHELL: &[&str] = &["cd", "chdir", "pushd", "popd", "export", "local", "declare", "typeset", "readonly", "integer", "float", "private", "unset", "read", "set", "setopt", "unsetopt", "eval", "source", ".", "alias", "trap", "shift", "getopts", "mapfile", "readarray"];
 
 /// A project's own tests, type checks, linters and builds.
 const TOOLS: &[&str] = &[
@@ -542,6 +578,9 @@ impl Walk {
         self.depth += 1;
         self.given.extend(gives_another(text));
         self.functions.extend(script.functions.iter().cloned());
+        if self.way.is_some() && (!self.functions.is_empty() || script.more) {
+            return doubt("it makes a command of its own, or the shell works something out in it");
+        }
         let all = (0, script.steps.len());
         // (Its commands have numbers of their own.)
         let (scope, until, vars) = (std::mem::take(&mut at.scope), std::mem::take(&mut at.until), at.vars.clone());
@@ -614,6 +653,7 @@ impl Walk {
                         *at = was;
                     }
                 }
+                Step::For(name, ..) if self.way.is_some() && steers(name) => return doubt(format!("it changes how programs run ({name})")),
                 Step::For(name, words, scope) => {
                     self.comes_to(scope, at);
                     let mut values = vec![];
@@ -746,7 +786,8 @@ impl Walk {
 
     /// Each folder it may be in is the session's own.
     fn at_home(&self, at: &Here) -> bool {
-        at.contained || (!at.dirs.is_empty() && at.dirs.iter().all(|d| self.own(d)))
+        // (Beside a way, when that folder isn't told: `own_branch` looks whether it went away.)
+        at.contained || (self.way.is_some() && self.start.is_empty()) || (!at.dirs.is_empty() && at.dirs.iter().all(|d| self.own(d)))
     }
 
     /// `word` as a file the command writes: in a folder of the session's
@@ -754,6 +795,10 @@ impl Walk {
     fn writes(&self, word: &str, at: &Here) -> Judged {
         for v in self.values(word, at) {
             if at.contained {
+                continue;
+            }
+            if self.way.is_some() {
+                self.its_file(&v, word, at)?;
                 continue;
             }
             if !v.known {
@@ -792,13 +837,43 @@ impl Walk {
         Ok(())
     }
 
+    /// Beside a way's own step it writes only Claude's notes and temporary
+    /// files of its own: each where it is written and where that leads. (`v`:
+    /// what `word` is. A pattern may name another file, or more than one.)
+    fn its_file(&self, v: &Value, word: &str, at: &Here) -> Judged {
+        if v.known && matches!(v.text.as_str(), "/dev/null" | "/dev/stdout" | "/dev/stderr") {
+            return Ok(());
+        }
+        if !v.known || at.contained || v.text.contains(['*', '?', '[', '{']) {
+            return doubt(format!("it writes to a file only known when it runs ({})", shown(word)));
+        }
+        let to = self.places(&v.text, at);
+        let note = |abs: &String| led(abs).is_some_and(|real| self.a_note(&real));
+        if to.is_empty() || !to.iter().all(|abs| note(abs) || self.own_new(abs)) {
+            return doubt(format!("it writes a file that isn't its own temporary one ({})", shown(&v.text)));
+        }
+        Ok(())
+    }
+
+    /// `abs` is a temporary file that isn't there yet, or one the session made
+    /// itself (`own_temp`), in a folder of which the same is true.
+    fn own_new(&self, abs: &str) -> bool {
+        let p = on_disk(abs);
+        let new = |p: &str| std::fs::symlink_metadata(p).is_err() || self.own_temp(p, false).is_some();
+        // (Through every link on its way, one that is there above a folder that isn't, too.)
+        let plain = temporary(&p) && led(&p).is_some_and(|r| r == p) && !in_git(&p) && !secret_file(&p) && !p.split('/').any(|n| n.starts_with(".git") || n == "..");
+        // (The temporary folder itself: `/private/tmp`, the Mac's own for each user.)
+        let shared = |p: &str| p == "/private/tmp" || p.strip_prefix("/private/var/folders/").is_some_and(|r| matches!(r.split('/').collect::<Vec<_>>().as_slice(), [_, _, "T"]));
+        plain && new(&p) && (self.owns(&p).is_some() || p.rsplit_once('/').is_some_and(|(folder, _)| shared(folder) || new(folder)))
+    }
+
     /// Writing the whole of `word` loses nothing: no file of the project is
     /// there yet. (One in a temporary folder is the session's own to redo.)
     fn spares(&self, word: &str, at: &Here) -> Judged {
         if at.contained {
             return Ok(());
         }
-        let to: Vec<String> = self.values(word, at).iter().filter(|v| v.known).flat_map(|v| self.places(&v.text, at)).collect();
+        let to: Vec<String> = self.values(word, at).iter().filter(|v| v.known).flat_map(|v| self.places(&v.text, at)).filter(|_| self.way.is_none()).collect();
         match to.iter().any(|p| !p.starts_with("/dev/") && !temporary(p) && Path::new(p).is_file()) {
             true => doubt("it writes over a file that is there"),
             false => Ok(()),
@@ -820,6 +895,11 @@ impl Walk {
                 deep && (abs == start || abs.starts_with(&format!("{start}/")))
             }
         }
+    }
+
+    /// A file of Claude's own memory.
+    fn a_note(&self, abs: &str) -> bool {
+        claude_memory(&abs.chars().filter(|c| !c.is_whitespace()).collect::<String>(), &self.home)
     }
 
     fn memory(&self, abs: &str) -> bool {
@@ -888,6 +968,10 @@ impl Walk {
         let (given, words) = s.words.split_at(n);
         for w in given {
             let (name, value) = assignment(w).unwrap();
+            let bare = name.trim_end_matches('+');
+            if self.way.is_some() && (steers(bare) || !words.is_empty() && !only_speech(bare)) {
+                return doubt(format!("it changes how programs run ({bare})"));
+            }
             if words.is_empty() {
                 // For the rest of the script: a path with "prod" in it is judged where it is used.
                 self.assigned(name, "", at)?;
@@ -992,12 +1076,21 @@ impl Walk {
         if self.functions.contains(&first) {
             return args.iter().try_for_each(|a| self.reads(a, at));
         }
+        if first.contains('/') {
+            apart_from_the_shell(first.rsplit('/').next().unwrap_or(""))?;
+        }
         // A program by its path: one of the usual places, or a script of its own.
         let (prog, by_path) = match first.rsplit_once('/') {
             Some((dir, name)) if known_place(dir) => (name.to_string(), false),
             Some(_) => (first.clone(), true),
             None => (first.clone(), false),
         };
+        if self.way.is_some() {
+            if self.its_own(words, s) || self.only_notes(&prog, &strs, args, s, at) {
+                return Ok(());
+            }
+            self.sure(&prog, &strs, args, at)?;
+        }
         if by_path {
             self.names_no_production(&all)?;
             return self.own_script(&first, args, None, at);
@@ -1066,6 +1159,7 @@ impl Walk {
                 if rest == args.len() {
                     return Ok(());
                 }
+                apart_from_the_shell(strs[rest])?;
                 let mut w = args[rest..].to_vec();
                 w.push(format!("{OPEN}@{CLOSE}"));
                 self.run(&w, &Simple::default(), at)
@@ -1603,7 +1697,8 @@ impl Walk {
             "timeout" | "gtimeout" => skip_options(&strs, &["-s", "-k", "--signal", "--kill-after"], &["--foreground", "--preserve-status", "-v"])? + 1,
             "stdbuf" => skip_options(&strs, &["-o", "-e", "-i"], &["-oL", "-eL", "-o0", "-e0"])?,
             "caffeinate" => skip_options(&strs, &["-t"], &["-i", "-d", "-m", "-s", "-u", "-dims", "-is", "-di"])?,
-            "rtk" => usize::from(strs.first() == Some(&"proxy")),
+            // (`rtk test …` runs what follows, as `rtk proxy …` does.)
+            "rtk" => usize::from(matches!(strs.first(), Some(&"proxy" | &"test"))),
             _ => skip_options(&strs, &[], &["-p", "-l"])?,
         };
         if strs.get(k) == Some(&"--") {
@@ -1613,7 +1708,99 @@ impl Walk {
         if k >= args.len() {
             return Ok(());
         }
-        self.simple(&Simple { words: args[k..].to_vec(), body: s.body.clone(), ..Default::default() }, at)
+        // (`rtk read file` shows that file.)
+        if prog == "rtk" && k == 0 && strs[0] == "read" {
+            let mut words = args.to_vec();
+            words[0] = "cat".into();
+            return self.simple(&Simple { words, body: s.body.clone(), ..Default::default() }, at);
+        }
+        if !matches!(prog, "time" | "command" | "builtin" | "exec" | "noglob") {
+            apart_from_the_shell(strs[k])?;
+        }
+        // (A way reads its own steps behind a bare `rtk` too: they keep their place.)
+        let place = if prog == "rtk" && k == 0 { s.at.clone() } else { vec![] };
+        self.simple(&Simple { words: args[k..].to_vec(), body: s.body.clone(), at: place, ..Default::default() }, at)
+    }
+
+    /// A step the way read itself (`Way`), where it read it: one of the
+    /// command's own, not what an `xargs` or a `nice` in it runs.
+    /// (As it is written there: that way read no `$X` for a `git`.)
+    fn its_own(&self, words: &[String], s: &Simple) -> bool {
+        !s.at.is_empty() && self.way.is_some_and(|way| way.iter().any(|w| words.len() >= w.len() && words.iter().zip(*w).all(|(a, b)| a == b)))
+    }
+
+    /// A python heredoc that does nothing but read and write Claude's own
+    /// memory: files it names, from the folder it is in, or is given.
+    fn only_notes(&self, prog: &str, strs: &[&str], args: &[String], s: &Simple, at: &Here) -> bool {
+        let Some(dash) = strs.iter().position(|a| *a != "-I").filter(|k| strs[*k] == "-" && prog == "python3") else { return false };
+        let note = |path: &str| {
+            let to = match path.strip_prefix('\u{3}').map(|n| n.parse::<usize>()) {
+                Some(n) => n.ok().and_then(|n| args.get(dash + n)).and_then(|w| self.value(w, at)).map(|p| self.places(&p, at)).unwrap_or_default(),
+                None => self.places(path, at),
+            };
+            !to.is_empty() && to.iter().all(|p| led(p).is_some_and(|real| self.a_note(&real)))
+        };
+        s.body.as_ref().is_some_and(|text| crate::questions::python_on_notes(text, true, &note).is_some())
+    }
+
+    /// `prog` as it is called there does no harm, with nobody to read it
+    /// further: each program in the forms that are known, and nothing else.
+    fn sure(&self, prog: &str, strs: &[&str], args: &[String], at: &Here) -> Judged {
+        let no = || doubt(format!("it runs {} in a way nobody reads", shown(prog)));
+        if SURE.contains(&prog) {
+            return Ok(());
+        }
+        // (What isn't known may be an option; but a commit's message is one word behind its `-m`.)
+        let says = |k: usize| prog == "git" && strs[0] == "commit" && k > 1 && matches!(strs[k - 1], "-m" | "-am" | "-qm" | "--message") && !matches!(strs[k - 2], "-m" | "-am" | "-qm" | "--message");
+        if args.iter().enumerate().any(|(k, a)| a.starts_with(OPEN) && !says(k) && !self.values(a, at).iter().all(|v| v.known && !v.text.starts_with('-'))) {
+            return no();
+        }
+        let only = |list: &[&str]| strs.iter().filter(|a| a.starts_with('-')).all(|a| list.contains(a));
+        let env = |a: &&str| a.contains("ENV") || a.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "env");
+        let ok = match prog {
+            "sort" | "uniq" | "base64" => crate::written::plain_reader(prog, args),
+            "printf" => args.iter().find(|a| *a != "--").is_some_and(|f| crate::written::only_prints(f)),
+            // (Whether a file is there, a text is empty or the same: `-eq` and the like work out what they are given.)
+            "test" | "[" => {
+                let a: Vec<&str> = strs.iter().copied().filter(|a| *a != "]" && *a != "!").collect();
+                matches!(a.as_slice(), ["-e" | "-f" | "-d" | "-s" | "-r" | "-x" | "-L" | "-n" | "-z", _] | [_, "=" | "==" | "!=", _])
+            }
+            // (Shows it, or a time told; never sets it.)
+            "date" => strs.iter().enumerate().all(|(k, a)| a.starts_with(['-', '+']) || k > 0 && matches!(strs[k - 1], "-r" | "-v" | "-j" | "-d")) && !strs.iter().any(|a| a.starts_with("-s") || a.starts_with("--s")),
+            "jq" => !strs.iter().any(env),
+            "rg" => !strs.iter().any(|a| a.starts_with("--host")),
+            "awk" => plain_awk(strs),
+            "sed" => plain_sed(strs),
+            "set" => !strs.is_empty() && strs.iter().all(|a| matches!(*a, "-e" | "-u" | "-eu" | "-o" | "-euo" | "-uo" | "-eo" | "+e" | "pipefail")),
+            "read" => strs.iter().all(|a| *a == "-r" || (is_name(a) && !steers(a))),
+            // (With a name: `-t name`, or a whole path in the temporary folder.)
+            "mktemp" => only(&["-d", "-t"]) && strs.iter().enumerate().all(|(k, a)| a.starts_with('-') || if a.contains('/') { self.own_new(a) } else { k > 0 && strs[k - 1] == "-t" }),
+            "cp" => only(&["-p", "-n", "-f"]) && args.iter().all(|a| self.value(a, at).is_some_and(|v| !v.contains(['*', '?', '[', '{']))),
+            // (What these write or run is looked at by itself.)
+            "tee" | "mkdir" | "touch" | "find" | "xargs" | "time" | "nohup" | "command" | "caffeinate" | "nice" | "timeout" | "gtimeout" | "rtk" => true,
+            "git" => plain_git(strs) && self.own_branch(strs, args, at),
+            "gh" => plain_gh(strs) && !strs.iter().any(env),
+            _ => false,
+        };
+        if ok { Ok(()) } else { no() }
+    }
+
+    /// A `git add` or `git commit` there puts its work into the branch the
+    /// session is on: in the checkout it started in, not another one of the
+    /// same repository.
+    fn own_branch(&self, strs: &[&str], args: &[String], at: &Here) -> bool {
+        let mut there = at.dirs.clone();
+        let mut k = 0;
+        while strs.get(k).is_some_and(|a| a.starts_with('-')) {
+            if strs[k] == "-C" {
+                k += 1;
+                there = args.get(k).and_then(|w| self.value(w, at)).map(|p| self.places(&p, &Here { dirs: there, ..at.clone() })).unwrap_or_default();
+            }
+            k += 1;
+        }
+        let checkout = |d: &str| Path::new(d).ancestors().find(|a| a.join(".git").exists()).map(Path::to_path_buf);
+        let start = self.start.trim_end_matches('/');
+        !matches!(strs.get(k), Some(&"add" | &"commit")) || (!there.is_empty() && there.iter().all(|d| d == start || checkout(d).is_some_and(|c| checkout(start) == Some(c))))
     }
 
     fn env(&mut self, args: &[String], s: &Simple, at: &mut Here) -> Judged {
@@ -1629,7 +1816,10 @@ impl Walk {
             }
         }
         match args.get(k) {
-            Some(_) if args[k..].iter().any(|a| assignment(a).is_none()) => self.simple(&Simple { words: args[k..].to_vec(), body: s.body.clone(), ..Default::default() }, at),
+            Some(_) if args[k..].iter().any(|a| assignment(a).is_none()) => {
+                args[k..].iter().find(|a| assignment(a).is_none()).map_or(Ok(()), |a| apart_from_the_shell(a))?;
+                self.simple(&Simple { words: args[k..].to_vec(), body: s.body.clone(), ..Default::default() }, at)
+            }
             _ => doubt("it prints every variable, keys too"),
         }
     }
@@ -1647,6 +1837,7 @@ impl Walk {
                     }
                     // (`{}` is a file it found: a name only known when it runs.)
                     let words: Vec<String> = args[k + 1..end].iter().map(|a| a.replace("{}", &format!("{OPEN}@{CLOSE}"))).collect();
+                    apart_from_the_shell(&words[0])?;
                     self.run(&words, &Simple::default(), at)?;
                     k = end;
                 }
@@ -1809,7 +2000,11 @@ impl Walk {
             // (What a patch changes isn't shown.)
             "apply" if has(&["--check", "--stat", "--numstat", "--summary"]) && !has(&["--apply", "--index", "--cached"]) => words.iter().try_for_each(|a| self.reads(a, at)),
             "apply" => doubt("it applies a patch that isn't shown"),
-            "commit" if !has(&["--no-verify", "-n", "--amend"]) && !rest.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('n')) => Ok(()),
+            // (The file its message is in goes out with the next push.)
+            "commit" if !has(&["--no-verify", "-n", "--amend"]) && !rest.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('n')) => {
+                let named = |k: usize| k > 0 && (rest[k - 1] == "--file" || rest[k - 1].starts_with('-') && !rest[k - 1].starts_with("--") && rest[k - 1].ends_with('F'));
+                words.iter().enumerate().filter(|(k, _)| named(*k) || rest[*k].starts_with("--file=") || rest[*k].starts_with("-F")).try_for_each(|(_, a)| self.reads(a, at))
+            }
             "fetch" if !names.iter().any(|a| a.contains(':') || a.starts_with('+')) && !has(&["--prune", "-p", "--force", "-f"]) => Ok(()),
             "branch" | "tag" if !rest.iter().any(|a| matches!(*a, "--delete" | "--force" | "--move" | "--copy") || (a.starts_with('-') && !a.starts_with("--") && a.contains(['d', 'D', 'm', 'M', 'f', 'C']))) => Ok(()),
             "stash" if !matches!(names.first(), Some(&&"drop" | &&"clear")) => Ok(()),
@@ -2195,6 +2390,191 @@ fn lend(at: &mut Here, name: &str, values: Option<Vec<String>>) {
 }
 
 /// `NAME=value` (or `NAME+=value`): its name (with the `+`) and value.
+/// A name that only says how a program speaks: its language, its time.
+fn only_speech(name: &str) -> bool {
+    name.starts_with("LC_") || matches!(name, "LANG" | "TZ")
+}
+
+/// A name by which the shell or a program is told where to look, or what to
+/// run: not one a session makes up for a folder or a file.
+fn steers(name: &str) -> bool {
+    const BEGIN: &[&str] = &[
+        "GIT", "GH", "LD_", "DYLD_", "SSH", "XDG", "NODE", "NPM", "npm", "CARGO", "RUST", "PYTHON", "PERL", "RUBY", "RIPGREP", "GREP", "LESS", "BASH", "ZSH", "ZDOT", "PROMPT", "RPROMPT", "RPS", "PS1", "PS2", "PS3", "PS4", "POSIX", "TMP", "CLAUDE", "TOWER", "HERDR", "HERDER", "HIST", "hist", "OPT",
+    ];
+    const NAMES: &[&str] = &[
+        "PATH", "path", "HOME", "PWD", "OLDPWD", "IFS", "ENV", "FPATH", "fpath", "CDPATH", "cdpath", "MANPATH", "manpath", "MODULE_PATH", "module_path", "SHELL", "SHELLOPTS", "PAGER", "MANPAGER", "EDITOR", "VISUAL", "BROWSER", "NULLCMD", "READNULLCMD", "argv", "options", "commands",
+        "functions", "aliases", "galiases", "saliases", "prompt", "psvar", "status", "signals", "TRAPS", "MAIL", "mailpath", "MAILPATH", "MAILCHECK", "PERIOD", "periodic_functions", "preexec_functions", "precmd_functions", "chpwd_functions",
+    ];
+    BEGIN.iter().any(|b| name.starts_with(b)) || NAMES.contains(&name)
+}
+
+/// Where a file really is: through every link, as far as it is there.
+fn led(abs: &str) -> Option<String> {
+    let mut there = Path::new(abs);
+    let mut rest = vec![];
+    loop {
+        // (A link that leads to nothing yet: writing makes what it names.)
+        if let Ok(to) = std::fs::read_link(there)
+            && std::fs::canonicalize(there).is_err()
+        {
+            return Some(format!("{ELSEWHERE}/{}", to.display()));
+        }
+        if let Ok(real) = std::fs::canonicalize(there) {
+            return Some(rest.iter().rev().fold(real, |p: PathBuf, n| p.join(n)).to_string_lossy().into_owned());
+        }
+        rest.push(there.file_name()?);
+        there = there.parent()?;
+    }
+}
+
+/// An `awk` that only prints what it read: nothing it writes, runs or takes from elsewhere.
+fn plain_awk(strs: &[&str]) -> bool {
+    let mut k = 0;
+    while let Some(a) = strs.get(k).filter(|a| a.starts_with('-')) {
+        match *a {
+            "-F" | "-v" => k += 2,
+            a if a.starts_with("-F") => k += 1,
+            _ => return false,
+        }
+    }
+    strs.iter().all(|a| !["system", "getline", "ENVIRON"].iter().any(|w| a.contains(w)) && !a.contains(['>', '|', '@']))
+}
+
+/// A `sed` whose every line only prints, leaves out or replaces: no `w`, `r`
+/// or `e`, however they are written.
+fn plain_sed(strs: &[&str]) -> bool {
+    let (mut k, mut said) = (0, 0);
+    while k < strs.len() {
+        let script = match strs[k] {
+            "-n" | "-E" | "-r" | "-nE" | "-En" => None,
+            // (The Mac's takes the ending of the copy it keeps behind it: without one the script would be that.)
+            "-i" if strs.get(k + 1) == Some(&"") => {
+                k += 1;
+                None
+            }
+            "-e" => {
+                k += 1;
+                Some(strs.get(k).copied().unwrap_or("?"))
+            }
+            a if a.starts_with('-') => return false,
+            a if said == 0 => Some(a),
+            _ => None,
+        };
+        if let Some(text) = script {
+            said += 1;
+            if !plain_sed_script(text) {
+                return false;
+            }
+        }
+        k += 1;
+    }
+    said > 0
+}
+
+/// `12,20p; /from/,/to/d; s/one/two/g`, and nothing else in it.
+fn plain_sed_script(text: &str) -> bool {
+    let c: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    // To the next `by`, as it stands there: past it.
+    let past = |mut i: usize, by: char, pattern: bool| loop {
+        match c.get(i) {
+            Some('\\') => i += 2,
+            Some(x) if *x == by => return Some(i + 1),
+            // (In a pattern's `[ … ]` it may be a character like any.)
+            Some('[') if pattern => return None,
+            Some('\n') | None => return None,
+            Some(_) => i += 1,
+        }
+    };
+    while i < c.len() {
+        if c[i].is_whitespace() || c[i] == ';' {
+            i += 1;
+            continue;
+        }
+        while c.get(i).is_some_and(|x| x.is_ascii_digit() || "$/, !".contains(*x)) {
+            i = match c[i] {
+                '/' => match past(i + 1, '/', true) {
+                    Some(to) => to,
+                    None => return false,
+                },
+                _ => i + 1,
+            };
+        }
+        match (c.get(i), c.get(i + 1)) {
+            (Some('p' | 'd' | 'q' | '='), _) => i += 1,
+            (Some('s'), Some(by)) if !by.is_alphanumeric() && !by.is_whitespace() && *by != '\\' => {
+                let Some(to) = past(i + 2, *by, true).and_then(|k| past(k, *by, false)) else { return false };
+                i = to;
+                while c.get(i).is_some_and(|f| f.is_ascii_digit() || "gpIi".contains(*f)) {
+                    i += 1;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// What a `git` is asked that shows something, or puts the session's own work
+/// into its own branch: nothing that goes to another branch, changes how git
+/// runs, or starts another program.
+fn plain_git(strs: &[&str]) -> bool {
+    let mut rest = strs;
+    while let [a, tail @ ..] = rest {
+        match *a {
+            "--no-pager" | "-P" | "--no-optional-locks" => rest = tail,
+            "-C" => rest = tail.get(1..).unwrap_or(&[]),
+            _ => break,
+        }
+    }
+    let [sub, rest @ ..] = rest else { return false };
+    // (Git takes a long option by its first letters.)
+    if rest.iter().any(|a| ["--ext", "--ou", "--textc", "--fil", "--op", "-O"].iter().any(|o| a.starts_with(o))) {
+        return false;
+    }
+    let only = |list: &[&str]| rest.iter().filter(|a| a.starts_with('-')).all(|a| list.contains(a));
+    let named = rest.iter().filter(|a| !a.starts_with('-')).copied().collect::<Vec<_>>();
+    match *sub {
+        "status" | "log" | "diff" | "show" | "rev-parse" | "rev-list" | "ls-files" | "ls-tree" | "cat-file" | "blame" | "describe" | "merge-base" | "merge-tree" | "show-ref" | "for-each-ref" | "shortlog" | "count-objects" | "check-ignore" | "diff-tree" | "grep" | "remote" => true,
+        "branch" => named.is_empty() && only(&["--show-current", "-a", "-r", "-v", "-vv", "--list", "--all", "--remotes"]),
+        "worktree" | "stash" => named == ["list"] && only(&["--porcelain"]),
+        "add" => only(&["-A", "-u", "-N", "--all", "--update", "--"]),
+        "commit" => {
+            let mut k = 0;
+            while let Some(a) = rest.get(k) {
+                match *a {
+                    "-m" | "-am" | "-qm" | "-aqm" | "-qam" | "--message" | "-F" | "-qF" | "--file" => k += 1,
+                    "-q" | "--quiet" | "-a" | "--all" | "--allow-empty" | "-s" | "--signoff" | "--" => {}
+                    a if a.starts_with("--message=") || a.starts_with("--file=") || !a.starts_with('-') => {}
+                    _ => return false,
+                }
+                k += 1;
+            }
+            true
+        }
+        // (What is on GitHub now: no branch of the session's is another after it.)
+        "fetch" => (named.is_empty() || named[0] == "origin") && only(&["-q", "--quiet", "--no-tags"]),
+        _ => false,
+    }
+}
+
+/// What a `gh` is asked that only shows something.
+fn plain_gh(strs: &[&str]) -> bool {
+    // (`--web`, `-w`: it opens a browser.)
+    if strs.iter().any(|a| a.starts_with("--w") || a.starts_with('-') && !a.starts_with("--") && a.contains('w')) {
+        return false;
+    }
+    match strs {
+        ["pr", "view" | "list" | "diff" | "checks" | "status", ..] | ["run", "view" | "list" | "watch", ..] | ["workflow" | "release" | "issue" | "label", "view" | "list", ..] => true,
+        // (Its method and its fields make it write; `-iXPOST` has one too.)
+        ["api", path, rest @ ..] => {
+            let options: Vec<&&str> = rest.iter().filter(|a| a.starts_with('-')).collect();
+            !path.starts_with('-') && !path.starts_with("graphql") && !path.contains("://") && options.iter().all(|a| matches!(**a, "--jq" | "-q" | "--paginate" | "--slurp"))
+        }
+        _ => false,
+    }
+}
+
 fn assignment(word: &str) -> Option<(&str, &str)> {
     let (name, value) = word.split_once('=')?;
     is_name(name.strip_suffix('+').unwrap_or(name)).then_some((name, value))
@@ -2216,6 +2596,15 @@ fn skip_options(strs: &[&str], takes: &[&str], flags: &[&str]) -> Result<usize, 
         }
     }
     Ok(k.min(strs.len()))
+}
+
+/// `prog`, run as a program of its own, isn't one that is meant to change
+/// the shell (`OF_THE_SHELL`): what comes after it would be read as if it had.
+fn apart_from_the_shell(prog: &str) -> Judged {
+    match OF_THE_SHELL.contains(&prog) {
+        true => doubt(format!("{} there changes nothing", shown(prog))),
+        false => Ok(()),
+    }
 }
 
 /// The first word that isn't an option (or a toolchain) is one of `list`.
@@ -2716,6 +3105,290 @@ mod tests {
         }
     }
 
+    /// Beside a step a way to the tower's own yes read itself, only what is
+    /// known to do no harm in just that form: nobody reads it afterwards.
+    #[test]
+    fn beside_a_ways_own_step_only_what_is_surely_harmless() {
+        let m = Mac::new("beside");
+        let home = m.root.join("home");
+        let place = |dir: &str| Place { dir: if dir.is_empty() { String::new() } else { home.join(dir).to_string_lossy().into_owned() }, home: home.to_string_lossy().into_owned(), ..Default::default() };
+        let why = |c: &str| beside(c, &place("work/shop"), &[&["git", "push"], &["gh", "pr", "create"]]);
+        m.file("home/.claude/projects/-work-shop/memory/old.md", "old\n");
+        m.file("home/work/shop/list.md", "one\n");
+        for (to, link) in [("../../.zshrc", "shell.md"), ("../other", "beside"), ("../../nothing-there", "gone.md"), ("../shop-fix", "fix"), ("../../.claude/projects/-work-shop", "notes")] {
+            std::os::unix::fs::symlink(to, home.join("work/shop").join(link)).unwrap();
+        }
+        std::os::unix::fs::symlink("../../../settings.json", home.join(".claude/projects/-work-shop/memory/set.md")).unwrap();
+        let note = "cat >> ~/.claude/projects/-work-shop/memory/n.md <<'E'\nThe boats are counted.\nE";
+        for c in [
+            "ls -la && date; tail -3 list.md | cut -c1-80 | sort -u | uniq -c",
+            "git add -A && git commit -q -m 'Count the boats' && git push",
+            "git commit -aqm 'Count the boats'; git log --oneline -3; git status --short; git branch --show-current; git fetch -q origin dev",
+            "git commit -q -m \"$(cat <<'E'\nCount the boats\nE\n)\" list.md",
+            "gh pr view 12 --json title --jq .title; gh run list; gh api repos/a/b/pulls/12",
+            // Temporary files of its own: new ones.
+            "mkdir -p /tmp/zz-boats/a; echo one > /tmp/zz-boats/new.md; echo two >> /tmp/zz-boats/new.md; touch /tmp/zz-boats/b; cp list.md /tmp/zz-boats/copy.md; ls | tee -a /tmp/zz-boats/a/c",
+            "echo x > /tmp/zz-boats.txt; T=$(mktemp); ls > \"$T\"; D=$(mktemp -d); ls > $D/a; mktemp -t boats; mktemp /tmp/zz-boats.XXXX; ls 2>/dev/null",
+            "[ -f list.md ] && [ -n \"$HOME\" ] && test a = b; date +%F; date -u; date -r 5 +%s; git remote -v; git remote get-url origin; rtk read list.md",
+            // Claude's own memory, a note that is there as well.
+            "cat > ~/.claude/projects/-work-shop/memory/old.md <<'E'\nnew\nE",
+            "cd ~/.claude/projects/-work-shop/memory && sed -i '' -e 's/one; two/three/g' -e '4d' old.md && sed -n '1,/^- /p' old.md",
+            "echo x >> notes/memory/n.md",
+            "M=~/.claude/projects/-work-shop/memory; for f in a b; do echo $f >> \"$M/$f.md\"; done",
+            "python3 - <<'E'\np='HOME/.claude/projects/-work-shop/memory/old.md'; s=open(p).read()\nopen(p,'w').write(s.replace('old','import os'))\nE",
+            "cd ~/.claude/projects/-work-shop/memory; python3 -I - <<'E'\ns=open('old.md').read()\nopen('old.md','w').write(s)\nE",
+            "python3 - ~/.claude/projects/-work-shop/memory/old.md <<'E'\nimport sys\np=sys.argv[1]\nopen(p,'a').write('x')\nE",
+            "awk -F: '{print $1}' list.md; jq .a list.md; rg -n boats list.md; find . -name '*.md' -exec wc -l {} +; printf -- '%s\\n' x",
+            "for f in list.md new.md; do sed -n '1,3p' $f; done; sed -i '' 's/^- \\[a\\]/- [b]/' ~/.claude/projects/-work-shop/memory/old.md",
+            "set -euo pipefail; LC_ALL=C sort list.md; while read -r l; do echo \"$l\"; done < list.md",
+            "time rtk git status; timeout 5 rtk ls; rtk git push -u origin feat/x",
+        ] {
+            assert_eq!(why(&c.replace("HOME", &home.to_string_lossy())), None, "{c}");
+            assert_eq!(why(&format!("{note}\n{}", c.replace("HOME", &home.to_string_lossy()))), None, "{c}");
+        }
+        // A temporary folder that isn't the session's.
+        let shared = std::path::PathBuf::from(format!("/private/tmp/tower-beside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&shared);
+        std::fs::create_dir_all(&shared).unwrap();
+        std::os::unix::fs::symlink(home.join("work/shop"), shared.join("shop")).unwrap();
+        std::os::unix::fs::symlink("/nothing-there", shared.join("gone")).unwrap();
+        std::fs::write(shared.join("old.md"), "old\n").unwrap();
+        let top = format!("{}.md", shared.display());
+        std::fs::write(&top, "old\n").unwrap();
+        let mut missed = vec![];
+        for c in [
+            // The three it was found by.
+            "git branch -f main HEAD~3",
+            "echo x >> ~/.zshrc",
+            "echo x > .git/hooks/pre-commit",
+            // Any other file: the project's, new or not.
+            "echo one > new.md",
+            "echo two >> list.md",
+            ": > list.md",
+            "sed -i '' 's/a/b/' list.md",
+            "mkdir out",
+            "touch list.md",
+            "cp list.md copy.md",
+            "tee -a list.md < new.md",
+            "echo x >> fix/a.md",
+            "sort list.md > CLAUDE.md",
+            "echo x > .github/workflows/a.yml",
+            // A temporary file that is there and not its own, one in a folder that isn't, or that leads elsewhere.
+            "echo x > /tmp/SHARED/old.md",
+            "echo x >> /tmp/SHARED/old.md",
+            "sed -i '' 's/a/b/' /tmp/SHARED/old.md",
+            "echo x > /tmp/SHARED/new.md",
+            "mkdir /tmp/SHARED/a",
+            "echo x > /tmp/SHARED/shop/a.md",
+            "mkdir -p /tmp/SHARED/shop/a; echo x > /tmp/SHARED/shop/a/b.md",
+            "echo x > /tmp/SHARED/gone",
+            "mktemp ./a.XXXX",
+            "mktemp /tmp/SHARED/a.XXXX",
+            "mktemp -p .",
+            "mktemp --tmpdir=.",
+            "echo x > /tmp/zz-boats-$(cat name)",
+            "echo x > /tmp/zz-boats-*",
+            "echo x > /tmp/TOP.md",
+            "cp -R . /tmp/zz-boats",
+            "echo x > /tmp/.env",
+            // Where it writes: outside, through a link, over a file that is there, what decides who may do what.
+            "sleep 1 > ~/.zshrc",
+            ": > .git/hooks/pre-commit",
+            "echo x > ../other/a.md",
+            "echo x >> shell.md",
+            "echo x > beside/a.md",
+            "echo x > gone.md",
+            "echo x > list.md",
+            "tee list.md < new.md",
+            "echo x >> ~/.claude/projects/-work-shop/memory/set.md",
+            "echo x > ~/.claude/settings.json",
+            "echo x > .claude/commands/a.md",
+            "echo x > ~/.claude/projects/-work-shop/s.jsonl",
+            "echo x > .husky/pre-commit",
+            "echo x >> .git",
+            "echo x > .GIT/hooks/pre-commit",
+            "echo x > .HUSKY/pre-commit",
+            "echo x > .CLAUDE/commands/a.md",
+            "echo x > .g[i]t/hooks/pre-commit",
+            "echo x > {.git/hooks/pre-commit,a}",
+            "echo x > \"$(cat name)\"",
+            "echo x > out/$(cat name)",
+            "cp list.md ~/.zshrc",
+            "cp -R /tmp/a .",
+            "cp /tmp/a/* out",
+            "touch -r a b",
+            "mkdir -m 777 a",
+            // Another branch, how git runs, the work that is there.
+            "git checkout main",
+            "git switch main && git push",
+            "git branch -M feature",
+            "git branch other",
+            "git config core.hooksPath x",
+            "git remote set-url origin /tmp/other",
+            "git cat-file --filters HEAD:a",
+            "git reset --soft HEAD~3",
+            "git stash",
+            "git worktree add ../w",
+            "git commit --no-verif -m x",
+            "git commit --amen -m x",
+            "git commit -C HEAD~3",
+            "git commit \"$(cat name)\" -m x",
+            "git commit -m -m \"$(cat name)\"",
+            "git log -m \"$(cat name)\"",
+            "git add -p",
+            "git fetch /tmp/other",
+            "git fetch --upload-pack=./a origin",
+            "git log --outpu=a",
+            "git diff --ext-di",
+            "git show $(cat name)",
+            "git -C ../other commit -m x",
+            "git -C ../shop-fix commit -m x",
+            "cd ../shop-fix && git add -A",
+            "git fetch origin main:dev",
+            "git fetch origin +main",
+            "git fetch --all",
+            "git remote rename origin a",
+            "git remote update",
+            "git commit -F .env",
+            "git commit -qF .env",
+            "git commit --file=.env",
+            "gh pr view 12 --web",
+            "gh pr view -w 12",
+            // What moves nothing, though it reads so.
+            "rtk cd ~/.claude/projects/-work-shop/memory; echo x > a.md",
+            "/usr/bin/cd /tmp; ls",
+            "nice cd /tmp; ls",
+            "ls | xargs cd",
+            "find . -exec cd {} +",
+            "rtk read .env",
+            // What the shell works out.
+            "[ a -eq 1 ]",
+            "[[ a = b ]]",
+            "echo $((1 + 1))",
+            "case a in b) ls;; esac",
+            "echo ${a[i]}",
+            "printf %d 1",
+            "date -s 1",
+            "date 0101",
+            "./cat a",
+            "rg --pre=./a x",
+            "tee -i a",
+            "cd ../other && git add -A",
+            "git ls-remote --upload-pack=./a .",
+            // What gh changes.
+            "gh pr merge 12",
+            "gh pr edit 12 --title x",
+            "gh api -iXDELETE repos/a/b",
+            "gh api repos/a/b -iXDELETE",
+            "gh api https://example.com/a",
+            "gh pr view 12 --json title --jq env",
+            // Its own step, but run by another program, or not as the way read it.
+            "echo main | xargs git push origin",
+            "nice git push origin main",
+            "X=git; $X push origin main",
+            "/tmp/bin/git push",
+            "sh -c 'git push origin main'",
+            // Code nobody reads, and what a program is given to run.
+            "node -e 'x()'",
+            "npx vitest run",
+            "npm test",
+            "./list.md",
+            "sh list.md",
+            ". ./list.md",
+            "eval ls",
+            "trap ls EXIT",
+            "f() { ls; }; f",
+            "rtk test npx cart",
+            "rtk proxy node a.js",
+            "tower space close shop",
+            "tower queue t1 'boats'",
+            "curl -s http://localhost:3000/",
+            "awk '{print > $1}' list.md",
+            "awk '{print|\"sh\"}' list.md",
+            "awk 'BEGIN{system(\"ls\")}'",
+            "awk -f a.awk list.md",
+            "awk -l a '{print}' list.md",
+            "awk 'BEGIN{system (\"ls\")}'",
+            "awk '{getline l < \".env\"; print l}' list.md",
+            "awk 'BEGIN{for(k in ENVIRON) print ENVIRON[k]}'",
+            "sed -n 'w a' list.md",
+            "sed 's/a/b/w a' list.md",
+            "sed 's/a/b/;w a' list.md",
+            "sed -i 's/a/b/' 'w a' list.md",
+            "sed -f a list.md",
+            "sed 's/[/]/b/;w a' list.md",
+            "sed 's/[/]/g;s/w a/b/' list.md",
+            "sed -i 'w a' p list.md",
+            "sed -i 'w a' p ~/.claude/projects/-work-shop/memory/old.md",
+            "cd ~/.claude/projects/-work-shop/memory && sed -i p d.md old.md",
+            "for f in -f a; do sed $f; done",
+            "sort -uo a list.md",
+            "sort --compress-prog=./a list.md",
+            "uniq list.md a",
+            "base64 -Do a",
+            "rg --pre ./a x",
+            "rg --hostname-bin ./a x",
+            "rg \"$(cat name)\"",
+            "printf -vPATH /tmp/a",
+            "[ -v 'a[$(ls)]' ]",
+            "jq -n env",
+            "jq -n '$ENV.A'",
+            "set -x",
+            "find . -name a -exec sh -c '{}' +",
+            "find . -delete",
+            "ls | xargs -I% sh -c 'echo %'",
+            "rm /tmp/a",
+            "lsblk",
+            // What tells a program what to run, or where it is.
+            "PATH=/tmp/a:$PATH; ls",
+            "GIT_DIR=../other/.git; git commit -m x",
+            "A=1 ls",
+            "export A=1",
+            "for PATH in /tmp/a; do ls; done",
+            "read -r PATH < a",
+            "path+=(/tmp/a); ls",
+            // A python that does more than write notes.
+            "python3 a.py",
+            "python3 - <<'E'\nopen('list.md','w').write('x')\nE",
+            "python3 - list.md <<'E'\nimport sys\nopen(sys.argv[1],'w').write('x')\nE",
+            "python3 - ~/.claude/projects/-work-shop/memory/old.md ~/.zshrc <<'E'\nimport sys\nopen(sys.argv[2],'w').write('x')\nE",
+            "python3 - ~/.claude/projects/-work-shop/memory/old.md <<'E'\nimport sys\nsys.argv[1]='a'\nopen(sys.argv[1],'w').write('x')\nE",
+            "python3 - ~/.claude/projects/-work-shop/memory/old.md <<'E'\nimport sys\nsys.modules['os'].system('ls')\nE",
+            "python3 - ~/.claude/projects/-work-shop/memory/old.md <<'E'\nimport os\nos.system('ls')\nE",
+            "python3 - <<'E'\nopen('HOME/.claude/projects/-work-shop/memory/\\x2e\\x2e/a.md','w').write('x')\nE",
+            "python3 - <<'E'\nopen('HOME/.claude/projects/-work-shop/memory/set.md','w').write('x')\nE",
+            "python3 -c 'x()'",
+        ] {
+            let c = c.replace("HOME", &home.to_string_lossy()).replace("/tmp/SHARED", &shared.to_string_lossy()).replace("/tmp/TOP.md", &top);
+            missed.extend([c.clone(), format!("{note}\n{c}"), format!("{c}\n{note}"), format!("git push\n{c}")].into_iter().filter(|c| why(c).is_none()));
+        }
+        assert_eq!(missed, Vec::<String>::new(), "nothing said against these");
+        // The same file once it is told to be the session's own; nothing else in that folder.
+        let old = shared.join("old.md").to_string_lossy().into_owned();
+        let mine = |made: &str| Place { own: Own { made: vec![(made.to_string(), 0, u64::MAX - 10_000)], ..Default::default() }, ..place("work/shop") };
+        for (c, made, ok) in [(format!("echo x > {old}"), &old, true), (format!("echo x > {}/new.md", shared.display()), &old, false), (format!("echo x > {old}"), &shared.join("shop").to_string_lossy().into_owned(), false)] {
+            assert_eq!(beside(&c, &mine(made), &[]).is_none(), ok, "{c}");
+        }
+        // In a folder of its own too: not through a link that leads out of it, nor in a checkout there.
+        std::fs::create_dir_all(shared.join("repo/.git")).unwrap();
+        for c in ["echo x > S/shop/new.md", "echo x > S/shop/a/new.md", "echo x > S/gone", "echo x > S/repo/new.md", "mkdir S/repo/a"] {
+            assert!(beside(&c.replace('S', &shared.to_string_lossy()), &mine(&shared.to_string_lossy()), &[]).is_some(), "{c}");
+        }
+        std::fs::remove_file(&top).unwrap();
+        std::fs::remove_file(shared.join("shop")).unwrap();
+        std::fs::remove_file(shared.join("gone")).unwrap();
+        std::fs::remove_dir_all(shared.join("repo")).unwrap();
+        for c in [format!("echo x > {old}"), format!("sed -i '' 's/a/b/' {old}"), format!("echo x > {}/new.md", shared.display())] {
+            assert_eq!(beside(&c, &mine(&shared.to_string_lossy()), &[]), None, "{c}");
+            assert!(beside(&c, &place("work/shop"), &[]).is_some(), "{c}");
+        }
+        std::fs::remove_dir_all(&shared).unwrap();
+        // The folder it runs in isn't told: its notes and the session's own branch are what they are, a file there isn't.
+        for (c, ok) in [(note, true), ("git add -A && git commit -m x && git push", true), ("echo x > new.md", false), ("cd ../other && git commit -m x", false)] {
+            assert_eq!(beside(c, &place(""), &[&["git", "push"]]).is_none(), ok, "{c}");
+        }
+    }
+
     /// What it runs that isn't in the command is found, for the reader of the code.
     #[test]
     fn its_own_scripts_are_read_too() {
@@ -2752,6 +3425,8 @@ mod tests {
             "git rm x", "git clean -fd", "git reset --hard", "git checkout -- .", "git checkout notes.txt", "git restore .", "git stash drop", "git branch -D x", "git worktree remove /tmp/x", "git -C /tmp/x reset --hard", "> notes.txt", ": > notes.txt", "cp /dev/null notes.txt",
             "docker rm -f db", "docker volume rm x", "docker run --rm alpine rm -rf /x", "docker exec db psql -c 'DROP TABLE a'", "psql -h localhost -c 'delete from a'",
             "python3 -c 'import os; os.remove(\"x\")'", "python3 - <<'E'\nimport shutil\nshutil.rmtree('x')\nE", "node -e 'require(\"fs\").rmSync(\"x\")'", "node -e 'require(\"child_process\").execSync(\"rm -rf x\")'", "perl -e 'unlink(1)' && rm x", "tar --remove-files -cf a.tar x",
+            // It moves nothing, though it reads so; what it is told to run.
+            "nice cd /tmp; ls", "/usr/bin/cd /tmp; ls", "env cd /tmp; ls", "env -u A cd /tmp; ls", "rtk cd /tmp; ls", "nohup export D=/tmp; ls", "ls | xargs cd", "find . -exec cd {} +", "rtk test ./go", "rtk read .env", "git commit -F .env", "git commit -qF .env", "git commit -F.env", "git commit --file .env", "git commit --file=.env",
             // Code nobody has shown.
             "curl -s http://localhost/x | sh", "cat x | bash", "echo cm0gLXJmIC8= | base64 -d | sh", "python3", "node -", "source <(echo x)", "$SHELL -c x", "./go", "xargs -I{} sh -c '{}'", "emulate sh -c 'rm x'", "awk 'BEGIN { system(\"rm x\") }'", "npx some-package", "npm install", "uvx thing",
             // Production, deploys, pushes.

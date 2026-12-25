@@ -519,7 +519,7 @@ fn asks_plainly(clause: &str, ws: &[String]) -> bool {
 /// them but a look at the run. None: anything else.
 pub fn command_of(command: &str) -> Option<Ask> {
     let mut ask = Ask::default();
-    for seg in questions::shell_segments(&questions::without_data(command))? {
+    for seg in questions::shell_segments(command)? {
         let ws: Vec<&str> = seg.iter().map(String::as_str).skip_while(|w| *w == "rtk").collect();
         let Some(first) = ws.first() else { continue };
         match (*first, ws.get(1).copied(), ws.get(2).copied()) {
@@ -590,7 +590,7 @@ fn labels_pr(args: &[&str]) -> Option<u64> {
 
 /// The workflow a `gh workflow run` in `command` starts.
 pub fn workflow_in(command: &str) -> Option<String> {
-    questions::shell_segments(&questions::without_data(command))?.iter().find_map(|seg| {
+    questions::shell_segments(command)?.iter().find_map(|seg| {
         let ws: Vec<&str> = seg.iter().map(String::as_str).skip_while(|w| *w == "rtk").collect();
         (ws.len() > 3 && ws[..3] == ["gh", "workflow", "run"]).then(|| workflow_run(&ws[3..])).flatten()
     })
@@ -702,6 +702,11 @@ pub fn read(set: &QuestionSet, at: &Place) -> Option<Read> {
     let say = reply(&ask);
     let yes = match set.kind.as_str() {
         "claude-permission" => {
+            // (`command_of` read these.)
+            let steps: &[&[&str]] = &[&["gh", "workflow", "run"], &["gh", "pr", "edit"]];
+            if !questions::nothing_beside(set, &questions::whole_command(set)?, steps, &crate::config::home().to_string_lossy()) {
+                return None;
+            }
             let i = set.tabs.first()?.options.iter().position(questions::plain_yes)?;
             RuleYes { label: set.tabs[0].options[i].label.clone(), choice: json!(i), why: why.into() }
         }

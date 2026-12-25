@@ -96,6 +96,7 @@ mod unsent;
 mod usage;
 mod ticket;
 mod worktrees;
+mod written;
 mod youtrack;
 mod backfill;
 

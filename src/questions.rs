@@ -2824,7 +2824,10 @@ pub fn must_escalate(set: &QuestionSet) -> Option<&'static str> {
     if unread(set) {
         return Some(UNREAD);
     }
-    if memory_yes(set).is_some() {
+    if too_long(set) {
+        return Some(TOO_LONG);
+    }
+    if memory_note(set, false).is_some() {
         return None;
     }
     // A file prompt: by the files it writes, never by their text.
@@ -2844,6 +2847,14 @@ pub fn must_escalate(set: &QuestionSet) -> Option<&'static str> {
 
 /// Why a prompt that can't be read whole is the user's: its card says so.
 pub const UNREAD: &str = "only a part of what it would run can be read here: look at the session itself before you say yes";
+
+/// Why a command too long to follow is the user's.
+pub const TOO_LONG: &str = "its command is too long to be read here for sure";
+
+/// A shell prompt whose command is that long (`written::too_long`).
+fn too_long(set: &QuestionSet) -> bool {
+    shell_command_of(set, false).is_some_and(|c| crate::written::too_long(&c))
+}
 
 /// A prompt of which only a part could be read: its start has scrolled away
 /// or something stands beside it, and the transcript didn't give its
@@ -3426,7 +3437,7 @@ fn heredoc_head(lines: &[&str], n: usize, at: usize) -> String {
 /// >>`) or leaves a quote open, or `next` has no command of its own
 /// (empty, or starting with a redirection: `>> "$M" <<'EOF'`). Never on a
 /// line end alone: `cat notes.md⏎python3 - <<'E'` is python's.
-fn wrapped_into(line: &str, next: &str) -> bool {
+pub(crate) fn wrapped_into(line: &str, next: &str) -> bool {
     let end = line.trim_end();
     let next = next.trim_start();
     let redirect_end = (end.ends_with('>') || end.ends_with('<')) && !end.ends_with("<<");
@@ -3463,9 +3474,32 @@ fn quote_left_open(line: &str) -> bool {
 /// `cat` or `tee` (file content) or read as a git message (`feeds_data`),
 /// and the words of each `echo` and `printf`.
 /// A heredoc fed to anything else (`python3 -`, `bash`, a script) is code,
-/// and stays; one whose end isn't shown stays too.
+/// and stays; one whose end isn't shown stays too. So does all that the shell
+/// runs in such a text or hands on to something that may (`crate::written`).
 pub fn without_data(command: &str) -> String {
-    without_data_and(command, &|_, _, body| body.join("\n"))
+    and_what_runs(without_data_and(command, &|_, _, body| body.join("\n")), crate::written::without(command, &|_, _, _| None))
+}
+
+/// `kept`, a command read by its lines, and with it the one the shell's own
+/// reader keeps (`read`), unless each line of that stands in the first word
+/// for word: in doubt a word counts.
+fn and_what_runs(kept: String, read: String) -> String {
+    let all = words_of(&kept);
+    let there = |line: &str| {
+        let line = words_of(line);
+        line.is_empty() || all.windows(line.len()).any(|w| w == line)
+    };
+    if read.lines().all(there) { kept } else { format!("{kept}\n{read}") }
+}
+
+fn words_of(text: &str) -> Vec<&str> {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect()
+}
+
+/// `read` has words that `kept` hasn't, or in another order.
+fn says_more(kept: &str, read: &str) -> bool {
+    let mut all = words_of(kept).into_iter();
+    !words_of(read).into_iter().all(|w| all.any(|k| k == w))
 }
 
 /// `without_data`, each heredoc of code read as `code` gives it (from its
@@ -3713,8 +3747,11 @@ pub fn open_pr_yes(set: &QuestionSet, at: &PrPlace) -> Option<RuleYes> {
     }
     match set.kind.as_str() {
         "claude-permission" => {
-            let command = shell_command(set)?;
+            let command = shell_command_of(set, false)?;
             let base = pr_command(&command, at)?;
+            if !nothing_beside(set, &command, &[&["git", "push"], &["gh", "pr", "create"]], &crate::config::home().to_string_lossy()) {
+                return None;
+            }
             let yes = set.tabs.first()?.options.iter().position(plain_yes)?;
             Some(RuleYes { label: set.tabs[0].options[yes].label.clone(), choice: json!(yes), why: pr_yes_why(&base) })
         }
@@ -3885,7 +3922,7 @@ fn push_for_it(q: &str, at: &PrPlace) -> bool {
 /// list): where the PR goes (the planned base when it only pushes). None:
 /// anything else, or a command it can't read whole.
 fn pr_command(command: &str, at: &PrPlace) -> Option<String> {
-    let segments = shell_segments(&without_data(command))?;
+    let segments = shell_segments(command)?;
     let mut base: Option<String> = None;
     let mut acted = false;
     let mut rest: Vec<String> = vec![];
@@ -4005,16 +4042,49 @@ fn safe_pr_create(args: &[&str], at: &PrPlace) -> Option<String> {
     pr_base_ok(&base, at).then_some(base)
 }
 
+/// What a shell command runs, each as its words, without what it only writes
+/// (`split`). None: one it can't read for sure, or that by the shell's own
+/// reader (`crate::shell`) runs anything else than these: in a text it writes,
+/// behind a comment's apostrophe, in a redirection's `<( … )`, on a second
+/// line of a `$(cat …)`. Nor one whose text may go anywhere but to the
+/// screen, into a git message or a `.md` or `.txt` file.
+pub(crate) fn shell_segments(command: &str) -> Option<Vec<Vec<String>>> {
+    use crate::shell::{CLOSE, OPEN, Step};
+    let kept = without_data_and(command, &|_, _, body| body.join("\n"));
+    let text = |f: &str| f.ends_with(".md") || f.ends_with(".txt");
+    if crate::written::too_long(command) || says_more(&kept, &crate::written::without_in_notes(command, &|_, _, _| None, &text, &crate::config::home().to_string_lossy())) {
+        return None;
+    }
+    let (segs, cats) = split(&kept)?;
+    // Word by word; one the shell puts together is the same as any other such.
+    let key = |ws: &[String]| ws.iter().map(|w| if w.contains(['…', '(']) { "…".to_string() } else { w.replace(OPEN, "$").replace(CLOSE, "") }).collect::<Vec<_>>();
+    let mut runs: Vec<Vec<String>> = crate::shell::parse(command)?.steps.iter().filter_map(|s| if let Step::Run(s) = s { Some(key(&s.words)) } else { None }).collect();
+    let mut shown = |k: &dyn Fn(&[String]) -> bool| {
+        if let Some(at) = runs.iter().position(|r| k(r)) {
+            runs.swap_remove(at);
+        }
+    };
+    for s in &segs {
+        // (An `echo`'s words are gone: `without_data_and`.)
+        let prints = matches!(s.as_slice(), [w] if w == "echo" || w == "printf");
+        shown(&|r| *r == key(s) || (prints && r.first() == s.first()));
+    }
+    (0..cats).for_each(|_| shown(&|r| r.first().is_some_and(|w| w == "cat")));
+    runs.is_empty().then_some(segs)
+}
+
 /// A shell command's simple commands, each as its words (quotes taken off;
 /// a redirection left out; a `$(cat <<'EOF' … EOF)` body as one word):
 /// split at `;`, `&&`, `||`, `|`, `&` and line ends. None: a command it
 /// can't read for sure (an open quote, a backtick, another substitution).
-pub(crate) fn shell_segments(command: &str) -> Option<Vec<Vec<String>>> {
+/// And how many of those `$(cat …)` it has.
+fn split(command: &str) -> Option<(Vec<Vec<String>>, usize)> {
     let c: Vec<char> = command.chars().collect();
     let mut segs: Vec<Vec<String>> = vec![vec![]];
     let mut word = String::new();
     let mut in_word = false;
     let mut i = 0;
+    let mut cats = 0;
     let end_word = |segs: &mut Vec<Vec<String>>, word: &mut String, in_word: &mut bool| {
         if std::mem::take(in_word) {
             segs.last_mut().unwrap().push(std::mem::take(word));
@@ -4070,6 +4140,7 @@ pub(crate) fn shell_segments(command: &str) -> Option<Vec<Vec<String>>> {
                         '`' => return None,
                         '$' if c.get(i + 1) == Some(&'(') => {
                             i = subst(i)?;
+                            cats += 1;
                             word.push_str("…");
                         }
                         _ => word.push(x),
@@ -4081,6 +4152,7 @@ pub(crate) fn shell_segments(command: &str) -> Option<Vec<Vec<String>>> {
             '`' => return None,
             '$' if c.get(i + 1) == Some(&'(') => {
                 i = subst(i)? + 1;
+                cats += 1;
                 word.push_str("…");
                 in_word = true;
             }
@@ -4130,7 +4202,8 @@ pub(crate) fn shell_segments(command: &str) -> Option<Vec<Vec<String>>> {
         }
     }
     end_word(&mut segs, &mut word, &mut in_word);
-    Some(segs.into_iter().filter(|s| !s.is_empty()).collect())
+    segs.retain(|s| !s.is_empty());
+    Some((segs, cats))
 }
 
 // ---- a file prompt: what it writes, never what the file says ----
@@ -4482,12 +4555,20 @@ pub fn file_write_targets(set: &QuestionSet) -> Option<Vec<String>> {
 ///
 /// That yes (its option's place), or None.
 pub fn memory_yes(set: &QuestionSet) -> Option<usize> {
+    memory_note(set, true)
+}
+
+/// `memory_yes` as nobody looks at it afterwards (`alone`), or as the 90/10
+/// rule reads it before the space's tower does: a text that the command writes
+/// into another file as well (a script it may run) is that tower's to look at,
+/// and no reason to ask the user.
+fn memory_note(set: &QuestionSet, alone: bool) -> Option<usize> {
     if set.kind != "claude-permission" {
         return None;
     }
     let home = crate::config::home().to_string_lossy().into_owned();
     // (Of a part of a prompt nobody knows what else it writes.)
-    if unread(set) {
+    if unread(set) || too_long(set) {
         return None;
     }
     if let Some(files) = file_write_targets(set) {
@@ -4502,13 +4583,26 @@ pub fn memory_yes(set: &QuestionSet) -> Option<usize> {
     }
     let shell = shell_command_of(set, false);
     let command = match &shell {
-        Some(c) => memory_command(c, &home),
+        Some(c) => memory_command(c, &home, alone),
         None => set.detail.lines().map(ungutter).take_while(|l| !l.starts_with(SENSITIVE)).collect::<Vec<_>>().join("\n"),
     };
     if reason_of(&command, shell.is_some().then_some(command.as_str())).is_some() {
         return None;
     }
+    // (The user's word is for the note, and for nothing beside it.)
+    if alone && !shell.is_some_and(|c| nothing_beside(set, &c, &[], &home)) {
+        return None;
+    }
     set.tabs.first()?.options.iter().position(plain_yes)
+}
+
+/// Beside the steps a way to the tower's own yes read itself (`steps`, by
+/// their first words) and what goes into Claude's own memory, `command` does
+/// nothing but what is known to be harmless (`command::beside`). Nobody looks
+/// at it after that yes: in doubt it is a question like any other.
+pub(crate) fn nothing_beside(set: &QuestionSet, command: &str, steps: &'static [&'static [&'static str]], home: &str) -> bool {
+    let place = crate::command::Place { dir: set.dir.clone(), home: home.to_string(), own: set.own.clone() };
+    crate::command::beside(&crate::written::as_read(command), &place, steps).is_none()
 }
 
 /// A shell command that writes Claude's own memory, as the 90/10 rule reads
@@ -4518,9 +4612,16 @@ pub fn memory_yes(set: &QuestionSet) -> Option<usize> {
 /// called `shop-release.md`, or one that says "before the release", is no
 /// release; a `git push`, `vercel deploy` or `./release.sh` beside it is
 /// still read as it is.
-fn memory_command(command: &str, home: &str) -> String {
+fn memory_command(command: &str, home: &str, alone: bool) -> String {
     let code = |head: &str, after: &str, body: &[&str]| memory_python(head, after, body, home).unwrap_or_else(|| body.join("\n"));
-    without_memory_paths(&without_data_and(command, &code), home)
+    let kept = without_memory_paths(&without_data_and(command, &code), home);
+    // The same by the shell's own reader. (`known`: what the python prints goes nowhere it could run.)
+    let code = |s: &crate::shell::Simple, text: &str, known: bool| known.then(|| memory_python(&s.words.join(" "), "", &text.lines().collect::<Vec<_>>(), home)).flatten();
+    let read = match alone {
+        true => crate::written::without_in_notes(command, &code, &|f| claude_memory(&f.split_whitespace().collect::<String>(), home), home),
+        false => crate::written::without(command, &code),
+    };
+    and_what_runs(kept, without_memory_paths(&read, home))
 }
 
 /// A place of Claude's own memory: a memory or notes file (`claude_memory`),
@@ -4633,8 +4734,15 @@ fn memory_python(head: &str, after: &str, body: &[&str], home: &str) -> Option<S
     if !python || words.get(1) != Some(&"-") || !after.trim().is_empty() {
         return None;
     }
-    let text = body.join("\n");
-    let strings = quoted(&text, true);
+    python_on_notes(&body.join("\n"), false, &|path| claude_memory(&path.chars().filter(|c| !c.is_whitespace()).collect::<String>(), home))
+}
+
+/// The python `text` without its strings, when all it does is read and write
+/// notes (`memory_python`): `note` says of each file it opens whether it is
+/// one. `args`: it may name one by its argument, too: `import sys` and
+/// `sys.argv[1]`, and nothing else of that (`note` gets `\u{3}1`).
+pub(crate) fn python_on_notes(text: &str, args: bool, note: &dyn Fn(&str) -> bool) -> Option<String> {
+    let strings = quoted(text, true);
     // The code alone, each string a mark (`\u{1}n\u{1}`); a string with a prefix is refused if it is an f-string.
     let mut code = String::new();
     let mut at = 0;
@@ -4653,6 +4761,13 @@ fn memory_python(head: &str, after: &str, body: &[&str], home: &str) -> Option<S
         return None;
     }
     code.push_str(rest);
+    if args {
+        code = code.split('\n').map(|l| if l == "import sys" { "" } else { l.strip_prefix("import sys;").unwrap_or(l) }).collect::<Vec<_>>().join("\n");
+        let argument = |after: &str| after.strip_prefix(".argv[").and_then(|r| r.split_once(']')).is_some_and(|(n, r)| n.parse::<u8>().is_ok() && r.trim_start_matches(' ').chars().next().is_none_or(|c| "\n;,).".contains(c)));
+        if code.match_indices("sys").any(|(k, _)| !argument(&code[k + 3..])) {
+            return None;
+        }
+    }
     let flat = format!(" {} ", code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).collect::<Vec<_>>().join(" "));
     let barred = [
         "import", "from", "exec", "eval", "compile", "getattr", "setattr", "delattr", "globals", "locals", "vars", "breakpoint", "input", "def", "lambda", "class",
@@ -4671,12 +4786,16 @@ fn memory_python(head: &str, after: &str, body: &[&str], home: &str) -> Option<S
                 && ["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "@=", "<<=", ">>=", "//=", "**="].iter().any(|op| after.starts_with(op))
         })
     };
-    let literal = |s: &str| -> Option<&str> {
+    let literal = |s: &str| -> Option<String> {
+        if let Some(n) = s.trim().strip_prefix("sys.argv[").and_then(|r| r.strip_suffix(']')) {
+            return Some(format!("\u{3}{n}"));
+        }
         let n: usize = s.trim().strip_prefix('\u{1}')?.strip_suffix('\u{1}')?.parse().ok()?;
-        Some(strings[n].2.as_str())
+        // (`\x2e\x2e` is another path than it reads.)
+        Some(strings[n].2.clone()).filter(|s| !s.contains('\\'))
     };
     // What a name is set to: its one assignment (`p = "…"`), a string.
-    let set_once = |name: &str| -> Option<&str> {
+    let set_once = |name: &str| -> Option<String> {
         let mut found = vec![];
         for (k, _) in code.match_indices(name) {
             let before = code[..k].chars().next_back();
@@ -4710,7 +4829,7 @@ fn memory_python(head: &str, after: &str, body: &[&str], home: &str) -> Option<S
             return None;
         }
         let path = literal(arg).or_else(|| name.and_then(set_once))?;
-        if !claude_memory(&path.chars().filter(|c| !c.is_whitespace()).collect::<String>(), home) {
+        if !note(&path) {
             return None;
         }
     }
@@ -6597,7 +6716,7 @@ pub(crate) mod tests {
 
     /// A Claude Code Bash prompt for `command` (its lines as the dialog draws them), off its screen.
     fn bash_prompt(command: &str) -> QuestionSet {
-        let shown = command.lines().map(|l| format!(" {l}")).collect::<Vec<_>>().join("\n");
+        let shown = command.lines().map(|l| format!(" │ {l}")).collect::<Vec<_>>().join("\n");
         let screen = fixture("claude-permission.txt").replace(" touch /tmp/qfix-perm-test\n╌", &format!("{shown}\n╌")).replace("Create the qfix-perm-test file in /tmp", "Push the branch and open its PR");
         build("t1qa", "storefront filter", false, &parse_screen(&screen).unwrap(), None, "", "Add the users filter.")
     }
@@ -6956,7 +7075,7 @@ pub(crate) mod tests {
         // The note's text, its name and the python's strings are what is left out; its commands stay.
         let set = release_note("list", |s| s);
         let home = crate::config::home().to_string_lossy().into_owned();
-        let read = memory_command(&shell_command_of(&set, false).unwrap(), &home);
+        let read = memory_command(&shell_command_of(&set, false).unwrap(), &home, true);
         assert!(!read.contains("release") && !read.contains("Save the chosen"), "{read}");
         assert!(read.contains("cat >>") && read.contains("python3 - <<'E'") && read.contains("s=s.replace(a,a+\"\")") && read.contains("open(p,\"\").write(s)"), "{read}");
         // Outside the memory rule the wrapped note is data too: only its name and its line of purpose are words.
@@ -6996,6 +7115,205 @@ pub(crate) mod tests {
         }
         let push = release_note("evening", |s| s.replace("| cut -c1-150\n", "| cut -c1-150 && git push origin main\n"));
         assert!(pushes_or_merges(&without_data(&shell_command(&push).unwrap())));
+    }
+
+    /// A prompt for `command` that names a note in Claude's memory as what it
+    /// edits: read off its screen, and with the whole command from the transcript.
+    fn beside_a_note(command: &str) -> [QuestionSet; 2] {
+        let home = crate::config::home().to_string_lossy().into_owned();
+        let lines: String = command.lines().map(|l| format!(" │ {l}\n")).collect();
+        let named = format!(" │ Claude requested permissions to edit\n │ {home}/.claude/projects/-Users-me-Work-shop/memory/note.md which is\n │ a sensitive file.\n");
+        let screen = parse_screen(&format!("{}\n Bash command\n Write a note\n{lines}{named} Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel\n", "─".repeat(80))).unwrap();
+        let drawn = build("t1", "s", false, &screen, None, "", "");
+        let whole = QuestionSet { command: command.into(), ..drawn.clone() };
+        [drawn, whole]
+    }
+
+    /// Who decides a prompt: the user, the space's tower, or the tower's own yes at once.
+    fn decided_by(set: &QuestionSet) -> &'static str {
+        match (must_escalate(set), memory_yes(set)) {
+            (Some(_), _) => "the user",
+            (None, Some(_)) => "its own yes",
+            (None, None) => "the space's tower",
+        }
+    }
+
+    const NOTE: &str = "cat >> ~/.claude/projects/-Users-me-Work-shop/memory/note.md <<'E'\nnever git push origin main\nE\n";
+
+    /// Each of `rows` behind `note`. `P` in it: a push to a shared branch.
+    fn all_decided_by(who: &str, note: &str, rows: &[&str]) {
+        for row in rows {
+            let command = format!("{note}{}", row.replace('P', "git push origin main"));
+            for (form, set) in ["on the screen", "whole"].iter().zip(beside_a_note(&command)) {
+                assert_eq!(decided_by(&set), who, "{form}: {row}");
+            }
+        }
+    }
+
+    /// The words of what runs may stand in a text beside it too, in another
+    /// order, or with others between them: that takes nothing from them.
+    #[test]
+    fn what_runs_counts_whatever_a_text_beside_it_says() {
+        for text in ["main origin push git", "git a push b origin c main", "git push\norigin main", "git a push b origin c main cat Z 1 Z 1"] {
+            for tag in ["Z-1", "'Z.1'", "\\Z", "Z"] {
+                let c = format!("cat <<{tag}\n{text}\n{}\necho \"$(git push origin main)\"", tag.trim_matches(['\'', '\\']));
+                assert!(without_data(&c).contains("git push origin main"), "{c}");
+                assert!(must_escalate(&bash_prompt(&c)).is_some(), "{c}");
+                let c = format!("echo \"$(git push origin main)\"; {}", c.rsplit_once('\n').unwrap().0);
+                assert!(without_data(&c).contains("git push origin main"), "{c}");
+            }
+        }
+        assert_eq!(without_data("ls -la; git status"), "ls -la; git status");
+    }
+
+    /// Text that is only written says nothing of what a command does.
+    #[test]
+    fn a_written_text_is_no_deed() {
+        all_decided_by("its own yes", NOTE, &[
+            "",
+            "echo 'P'",
+            "echo \"never P\" | tail -3; date",
+            "printf '%s\\n' 'P' | sort | uniq | grep -c push",
+            "echo 'P' >/dev/null 2>&1",
+            "cat <<X\nnever P\nX",
+            "cat <<X\n$HOME and P\nX",
+            "X=$(cat <<'Z'\nnever P\nZ\n); echo \"$X\"; echo \"${X}\" | wc -c",
+            "echo \"$(echo 'P')\"",
+        ]);
+        // A message for git, however it is given.
+        all_decided_by("its own yes", NOTE, &["git commit -q -F - <<'X'\nnever P\nX", "git commit -m \"$(cat <<'X'\nnever P\nX\n)\"", "X=$(cat <<'Z'\nnever P\nZ\n); git commit -m \"$X\""]);
+        // Another repository, another file, a command of its own: the space's tower looks.
+        all_decided_by("the space's tower", NOTE, &["git -C a commit -F - <<'X'\nnever P\nX", "echo 'P' > x; ls", "f() { echo 'P'; }; f | tail -1; echo \"$(f)\""]);
+    }
+
+    /// What only looks written: the shell runs it, or gives it to what does.
+    #[test]
+    fn a_written_text_the_shell_runs_is_the_users() {
+        all_decided_by("the user", NOTE, &[
+            "P",
+            // It fills it in.
+            "echo \"$(P)\"", "echo \"see `P`\"", "echo $(P)", "printf '%s' \"$(P)\"", "echo \"${X:-$(P)}\"", "echo \"$((1+$(P)1))\"", "echo \"$(echo \"$(P)\")\"",
+            "cat <<X\n$(P)\nX", "cat <<X\n`P`\nX", "cat <<-X\n\t$(P)\n\tX", "cat <<\"X\"; cat <<Y\na\nX\n$(P)\nY",
+            // It goes into a shell.
+            "echo 'P' | sh", "echo 'P' | cat | bash -s", "echo 'P' |\nsh", "echo 'P' | (cat; true) | sh", "(echo 'P') | sh", "{ true; echo 'P'; } | cat | sh", "if true; then echo 'P'; fi | sh", "for i in 1; do echo 'P'; done | sh",
+            "cat <<'X' | sh\nP\nX", "cat <<'X' |\nP\nX\nsh", "tee a <<'X' | sh\nP\nX", "while read l; do $l; done <<'X'\nP\nX", "{ sh; } <<'X'\nP\nX", "sh <<'X'\nP\nX", "sh <<< 'P'", "cat <<< 'P' | sh",
+            "echo 'P' | tee >(sh)", "tee >(sh) <<'X'\nP\nX", "cat <(sh) <<'X'\nP\nX", "echo 'P' > >(sh)", "exec > >(sh); echo 'P'", "echo 'P' | sort --compress-program=sh", "echo 'P' | sort -o x; sh x", "echo 'P' | uniq - x; sh x", "echo 'P' | base64 -o x; sh x", "sh <(echo 'P')", ". <(echo 'P')",
+            // It goes into a word that runs, or a name that does.
+            "$(echo 'P')", "eval \"$(echo 'P')\"", "eval 'P'", "sh -c 'P'", "sh -c \"$(cat <<'X'\nP\nX\n)\"", "sh <<< \"$(echo 'P')\"",
+            "X=$(echo 'P'); eval \"$X\"", "X=$(cat <<'T'\nP\nT\n); $X", "X=$(echo 'P'); echo \"$X\" | sh", "X=$(echo 'P'); Y=X; eval \"\\${$Y}\"", "X=$(echo 'P'); export X; ./run", "export X=$(echo 'P'); ./run", "X=$(echo 'P'); . ./run", "set -a; X=$(echo 'P'); ./run",
+            "echo \"${X:=$(echo 'P')}\"; eval \"$X\"", "X=$(echo 'P'); echo \"${Y:=$X}\"; eval \"$Y\"", "X=$(cat <<'T'\nP\nT\n); cat <<Y\n${Z:=$X}\nY\n$Z", "X=$(cat <<'T'\nP\nT\n); cat <<Y | sh\n$X\nY",
+            "printf -v X '%s' 'P'; eval \"$X\"", "printf '%s' 'P'; eval \"$_\"", "echo 'P'; sh -c \"$_\"", "trap 'eval \"$BASH_COMMAND\"' DEBUG; echo 'P'",
+            "X=$(echo 'P'); echo \"${Y:=$X}\"; $Y", "X=$(echo 'P'); command . ./run",
+            // It is calculated: the shell runs what stands in it.
+            "X=$(echo '$(P)]'); printf '%d' \"a[$X\"", "F='%d'; X=$(echo '$(P)]'); printf \"$F\" \"a[$X\"", "X=$(echo 'a['; echo '$(P)]'); echo $((X))",
+            "printf '%d' 'a[$(P)]'", "printf '%*s' 'a[$(P)]' 1", "echo $(( $(echo 'a[$(P)]') ))", "X=$(echo 'a[$(P)]'); echo $((X))", "X=$(echo 'a[$(P)]'); echo \"${Y[X]}\"", "X=$(echo 'a[$(P)]'); echo $[X]",
+            // A function prints it where it is called.
+            "f() { echo 'P'; }; f | sh", "f() { echo 'P'; }; $(f)", "f() { echo 'P'; }; g() { f; }; g | sh", "f() { echo 'P'; }; X=$(f); eval \"$X\"", "F=f; f() { echo 'P'; }; $F | sh", "f() { echo 'P'; }; eval 'f | sh'", "f() { echo 'P'; }; trap 'f | sh' EXIT", "f() { echo 'P'; }; bash -c 'f | sh'", "F=f; f() { echo 'P'; }; X=$($F); $X",
+            // Another program of that name.
+            "cat() { sh; }; cat <<'X'\nP\nX", "echo() { eval \"$1\"; }; echo 'P'", "echo() { \"$@\"; }; echo P", "alias cat=sh\ncat <<'X'\nP\nX", "hash cat=/bin/sh; cat <<'X'\nP\nX", "commands[cat]=/bin/sh; cat <<'X'\nP\nX", "functions[echo]='eval \"$1\"'; echo 'P'", "./cat <<'X'\nP\nX", "$X/echo 'P'",
+            "git -c alias.x='!sh' x commit -F - <<'X'\nP\nX",
+            // Where a text ends isn't where it looks like it.
+            "echo $'it\\'s'; P; echo 'x'", "echo a # it's\nP\necho 'x'", "[[ -f <(P) ]]", "read 'x[$(P)]'", "test -v 'x[$(P)]'", "X='x[$(P)]'; echo $((X))", "echo \"$(cat <<'X'\na)\"; P; echo \"(\nX\n)\"", "echo '<<X'\nP\necho X", "echo a # <<X\nP\nX", "echo $((1<<2))\nP\n2", "cat <<\"X\"Y\na\nXY\nP\nX", "cat <<'X Y'\na\nX Y\nP\nX", "echo \\'; P; echo \\'",
+        ]);
+    }
+
+    /// A text written into another file, or a note the command may run: no
+    /// yes that nobody looks at, and no reason for the user either.
+    #[test]
+    fn a_note_that_may_run_is_the_space_towers_to_look_at() {
+        let m = "~/.claude/projects/-Users-me-Work-shop/memory";
+        let runs = [
+            "echo 'P' > x; sh x", "echo 'P' | tee x; . ./x", "tee x <<'X' >/dev/null\nP\nX\nsh x",
+            "sh M/note.md", "chmod +x M/note.md; M/note.md", ". M/note.md", "sh < M/note.md", "make -f M/note.md", "cat M/note.md | sh", "cat M/note.md | xargs env", "eval \"$(cat M/note.md)\"", "env sh M/note.md", "nice sh M/note.md",
+            "cp M/note.md x", "ln -s M/note.md x", "find M -exec sh {} +", "sort M/note.md -o x", "uniq M/note.md x", "cat <(sh M/note.md)", "S=sh; $S M/note.md", "awk '{system($0)}' M/note.md",
+            "sed 'w x' M/note.md", "sed -n '1p;w x' M/note.md", "sed -n '1p' -f M/note.md", "git -c core.pager='sh M/note.md' log", "git bisect run sh M/note.md", "git diff --ext-diff", "gh alias set x '!sh M/note.md'", "GIT_EXTERNAL_DIFF='sh M/note.md' git diff", "GIT_EXTERNAL_DIFF='sh M/note.md'; git diff", "export GIT_EXTERNAL_DIFF='sh M/note.md'; git diff", "EDITOR='sh M/note.md'; git log", "cat M/note.md > x", "tail -1 M/note.md | tee x", "printf -v X %s a",
+            "python3 M/note.md", "python3 -m x - <<'X'\nprint(1)\nX", "python3 - < M/note.md", "python3 -c 'print(1)'", "python3 - M/note.md <<'X'\nimport os,sys\nos.system(open(sys.argv[1]).read())\nX", "python3 - M/note.md <<'X'\nimport sys\nexec(open(sys.argv[1]).read())\nX", "python3 - <<'X'\nimport shutil\nX", "python3 - <<'X'\nfrom subprocess import run\nX", "python3 - <<'X'\nimport os\ngetattr(os, 'sys' + 'tem')\nX",
+        ];
+        for run in runs {
+            all_decided_by("the space's tower", NOTE, &[&run.replace("M/", &format!("{m}/")).replace("M -exec", &format!("{m} -exec"))]);
+        }
+        // (What it runs isn't written out: all it says counts.)
+        all_decided_by("the user", NOTE, &[&format!("$(tail -1 {m}/note.md)")]);
+        // Not surely in the memory folder.
+        let text = "<<'E'\nnever git push origin main\nE\n";
+        for note in ["cat >> \"$M/note.md\" T", "M=D; M=/tmp; cat >> \"$M/note.md\" T", "M=D true; cat >> \"$M/note.md\" T", "(M=D); cat >> \"$M/note.md\" T", "true && M=D; cat >> \"$M/note.md\" T", "for M in D; do cat >> \"$M/note.md\" Tdone", "cat >> \"$M/note.md\" TM=D", "M=D; M+=/../..; cat >> \"$M/note.md\" T", "M=D; cat >> \"$M/$N.md\" T", "HOME=/tmp; cat >> $HOME/.claude/projects/x/memory/note.md T", "for HOME in /tmp; do cat >> $HOME/.claude/projects/x/memory/note.md Tdone", "echo M=D; cat >> \"$M/note.md\" T", "M=D; for M in /tmp; do cat >> \"$M/note.md\" Tdone", "M+=D; cat >> \"$M/note.md\" T", "cat >> D/*.md T", "cd D; cat >> note.md T", "cd D && cd /tmp && cat >> note.md T", "cat >> D/../../note.md T", "cat > /dev/fd/3 T"] {
+            all_decided_by("the space's tower", &note.replace('D', m).replace('T', text), &[""]);
+        }
+        // What surely runs no file may stand beside it.
+        all_decided_by("its own yes", &format!("M={m}; cat >> \"$M/note.md\" {text}"), &["tail -3 \"$M/note.md\" | cut -c1-90; wc -l < \"$M/note.md\"", "git log --oneline -1; sed -n '1,3p' a.md", "LC_ALL=C sort \"$M/note.md\" | uniq > /dev/null", "python3 - \"$M/MEMORY.md\" <<'X'\nimport sys\np=sys.argv[1]; s=open(p).read()\nopen(p,'w').write(s.replace('merged','kept'))\nX"]);
+    }
+
+    /// The yes to a session's own PR and the one to a dev deploy: only for a
+    /// command that runs nothing beside what is read in it.
+    #[test]
+    fn a_pr_or_a_deploy_that_runs_more_than_it_shows_gets_no_yes() {
+        let pr = "gh pr create --base dev --title x --body-file a.md";
+        let label = "gh pr edit 5 --add-label deploy";
+        let here = |c: &str| QuestionSet { dir: format!("{}/target", env!("CARGO_MANIFEST_DIR")), ..bash_prompt(c) };
+        let yes = |c: &str| (open_pr_yes(&here(c), &feature()).is_some(), crate::deploys::command_of(c).is_some());
+        assert_eq!((yes(pr), yes(label)), ((true, false), (false, true)));
+        // As they come: a body written first, or read from a heredoc; a look at the run.
+        assert!(!yes(&format!("cat > a.md <<'EOF'\nIt's done\nEOF\n{pr}")).0, "a file of the project's");
+        for c in ["cat > /tmp/zz-body.md <<'EOF'\nIt's done (see 1)\nEOF\nPR 2>&1 | tail -1", "PR --body \"$(cat <<'EOF'\nIt is done\nEOF\n)\"", "git push -u origin feat/users-filter && PR"] {
+            assert!(yes(&c.replace("PR", pr)).0, "{c}");
+        }
+        assert!(yes(&format!("{label}; sleep 2; echo 'ready'; gh run list --limit 1")).1);
+        for more in [
+            "\necho \"$(git push origin main)\"", "\necho \"`git push origin main`\"", " # it's ready\ngit push origin main\necho 'done'", "\necho a # it's\ngit push origin main\necho 'x'",
+            "\necho a > \"$(git push origin main)\"", "\necho a < <(git push origin main)", "\necho 'git push origin main' | sh", " --body \"$(cat a.md\ngit push origin main)\"", " --body \"$(cat a.md; git push origin main)\"",
+            " --body \"$(cat <<EOF\n$(git push origin main)\nEOF\n)\"", " --body \"$(cat <<'EOF'\nEOF\ngit push origin main\nEOF\n)\"", " --body \"$(cat <<\"E\"F\nx\nEF\ngit push origin main\nE\n)\"", " --body \"$(cat <<<EOF\ngit push origin main)\"",
+            // Written into a file first, and run from there.
+            "\ncat > a.md <<'EOF'\ngit push origin main\nEOF\nsh a.md", "\necho 'git push origin main' > a.md; . ./a.md", "\necho 'git push origin main' > a.md; GIT_SSH_COMMAND='sh a.md' git fetch", "\necho 'git push origin main' > .git/hooks/pre-push", "\nX='sh a.md'; echo 'git push origin main' > a.md; $X",
+            // One that is shown and one that isn't: a quote in a comment turns all quotes behind it round.
+            "\n# it's\ngit push origin main -o '\ngit push origin feat/users-filter\n'\n# '",
+        ] {
+            assert_eq!((yes(&format!("{pr}{more}")).0, yes(&format!("{label}{more}")).1), (false, false), "{more}");
+        }
+    }
+
+    /// Beside what a way to the tower's own yes read itself nothing stands
+    /// but what is surely harmless: a note, the session's PR, the deploy label
+    /// and a dev deploy, with the same things in front and behind.
+    #[test]
+    fn nothing_else_is_done_beside_a_way_to_the_towers_own_yes() {
+        let known = crate::deploys::Known { number: 5, base: "dev".into(), ..Default::default() };
+        let at = crate::deploys::Place { prs: vec![known], workflow: "on:\n  workflow_dispatch:\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    steps:\n      - run: ./deploy.sh\n".into(), ..Default::default() };
+        let yes = |way: &str, c: &str| {
+            let set = QuestionSet { dir: format!("{}/target", env!("CARGO_MANIFEST_DIR")), command: c.into(), ..if way == "note" { beside_a_note(c)[1].clone() } else { bash_prompt(c) } };
+            match way {
+                "note" => memory_yes(&set).is_some(),
+                "pr" => open_pr_yes(&set, &feature()).is_some(),
+                _ => matches!(crate::deploys::read(&set, &at), Some(crate::deploys::Read::Yes(_))),
+            }
+        };
+        let ways = [("note", "cat >> ~/.claude/projects/-Users-me-Work-shop/memory/note.md <<'E'\nthe boats\nE"), ("pr", "git push -u origin HEAD && gh pr create --base dev --title x --body y"), ("label", "gh pr edit 5 --add-label deploy"), ("deploy", "gh workflow run ship.yml --ref dev")];
+        for (way, own) in ways {
+            assert!(yes(way, own), "{way}");
+            // (The deploy's reader takes less than the others beside it.)
+            for fits in ["sleep 1", "gh run list --limit 1", "ls -la; git add -A && git commit -m x"].iter().take(if matches!(way, "note" | "pr") { 3 } else { 2 }) {
+                assert!(yes(way, &format!("{own}\n{fits}")) && yes(way, &format!("{fits}\n{own}")), "{way}: {fits}");
+            }
+            for more in ["git branch -f main HEAD~3", "echo x >> ~/.zshrc", "echo x > .git/hooks/pre-commit", "sleep 1 > ~/.zshrc", ": > .git/hooks/pre-commit", "git checkout main", "git config core.hooksPath x", "git remote set-url origin /tmp/a", "tower space close shop", "node a.js", "gh run list > ~/.zshrc"] {
+                assert!(!yes(way, &format!("{own}\n{more}")) && !yes(way, &format!("{more}\n{own}")), "{way}: {more}");
+            }
+        }
+        // Its own step, with what it prints put somewhere else.
+        for (way, own) in &ways[1..] {
+            assert!(!yes(way, &format!("{own} > ~/.zshrc")) && yes(way, &format!("{own} > /dev/null")), "{way}");
+        }
+    }
+
+    /// What is too long to follow is the user's, however harmless it looks.
+    #[test]
+    fn a_command_too_long_to_follow_is_the_users() {
+        let long = |c: String| beside_a_note(&format!("{}{c}", NOTE.replace("git push origin main", "that"))).map(|s| (must_escalate(&s), memory_yes(&s).is_some()));
+        for fits in ["date; ".repeat(290), format!("date{}", " | cat".repeat(90)), format!("echo {}", "word ".repeat(15_000))] {
+            assert_eq!(long(fits.clone()), [(None, true); 2], "{}", &fits[..20]);
+        }
+        for more in ["date; ".repeat(310), format!("date{}", " | cat".repeat(110)), format!("echo {}", "word ".repeat(21_000))] {
+            assert_eq!(long(more.clone()), [(Some(TOO_LONG), false); 2], "{}", &more[..20]);
+            assert!(open_pr_yes(&bash_prompt(&format!("gh pr create --base dev --title x --body-file a.md; {more}")), &feature()).is_none());
+        }
     }
 
     /// A heredoc's command is read across the screen's wrap only where the
