@@ -240,7 +240,7 @@ type Offer = (String, String);
 /// The answers on question `t` of `set`, in their order: the tower's, with what each sends, and the dialog's own, with what it says of each.
 /// (None on one to be answered in its session: only the way there.)
 fn offers(set: &QuestionSet, t: usize) -> (Vec<Offer>, Vec<Offer>) {
-    if crate::questions::only_there(set) {
+    if super::questions::only_in_session(set).is_some() {
         return (vec![], vec![]);
     }
     let recs = set.recommendations.iter().flatten().filter(|r| r.tab == t).flat_map(|r| &r.options);

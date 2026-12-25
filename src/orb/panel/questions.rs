@@ -22,7 +22,7 @@ use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use serde_json::{Value, json};
 
 use super::keys::Reach as _;
-use super::home::{LINE, SOFT, acts_row, card_box, card_title, cstat, dismiss_mark, kbd, mbtn};
+use super::home::{LINE, SOFT, acts_row, card_box, card_title, cstat, dismiss_mark, kbd, mbtn, verbatim};
 use super::still::{No, Takes};
 use super::{AMBER, NAVY, PALE, Panel, ROSE, glass, message_parts};
 use crate::orb::model::{self, Decision};
@@ -276,7 +276,7 @@ pub(super) fn keys(set: &QuestionSet, step: usize, busy: bool, again: bool) -> V
     if set.status == "failed" && !again {
         return vec![Key::Show, Key::Again];
     }
-    if crate::questions::only_there(set) {
+    if only_in_session(set).is_some() {
         return vec![Key::Show];
     }
     let n = set.tabs.len();
@@ -296,11 +296,24 @@ pub(super) fn keys(set: &QuestionSet, step: usize, busy: bool, again: bool) -> V
     }
 }
 
-/// A dialog the tower can't answer from here (`only_there`): why there is nothing to press but the way to its session,
-/// and every question with its options, to read.
+/// What a card says when not all of a command is known.
+pub(super) const NOT_ALL: &str = "This isn't all of it: the tower can read only a part of what it would run. Answer it in the session.";
+
+/// Why `set` takes its answer in its session only, so that its card has nothing to press but the way there: the tower
+/// doesn't know the dialog, or can't read all of what it would run. (Its reason says so too when the transcript has
+/// another command than the screen: a window isn't told more of that.)
+pub(super) fn only_in_session(set: &QuestionSet) -> Option<&'static str> {
+    use crate::questions::{ONLY_THERE, UNREAD, only_there, unread};
+    if only_there(set) { Some(ONLY_THERE) } else { (unread(set) || set.reason == UNREAD).then_some(NOT_ALL) }
+}
+
+/// Such a one's words: why, and every question with its options, to read; or as much of the command as is known.
 pub(super) fn only_there_words(set: &QuestionSet, headline: AnyElement) -> Vec<AnyElement> {
     let g = glass();
     let one = set.tabs.len() == 1;
+    if !crate::questions::only_there(set) {
+        return vec![headline, verbatim(set.detail.trim_end().to_string()), cstat(NOT_ALL, true)];
+    }
     let mut out = vec![headline, cstat(sentence(crate::questions::ONLY_THERE), false)];
     for (t, tab) in set.tabs.iter().enumerate() {
         let id = format!("there-{}-{t}", set.id);
@@ -907,7 +920,7 @@ impl Panel {
         let key_of = |k: Key| keys.iter().position(|x| *x == k);
         let (tag, rest) = if stopped {
             (tag.to_string(), "stopped".to_string())
-        } else if crate::questions::only_there(set) {
+        } else if only_in_session(set).is_some() {
             (tag.to_string(), format!("{} · {}", d.stake(), d.waited(now_ms)))
         } else if n > 1 && step >= n && all_there(set) {
             ("Review".to_string(), format!("{n} answered in the terminal"))
@@ -942,7 +955,7 @@ impl Panel {
             );
             return card_box(true).children(body).into_any_element();
         }
-        if crate::questions::only_there(set) {
+        if only_in_session(set).is_some() {
             let s = set.clone();
             let words = only_there_words(set, card_title(&set.title));
             body.push(self.room("words", 10.0, words, cx));

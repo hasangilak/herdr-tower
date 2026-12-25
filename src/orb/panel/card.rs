@@ -26,7 +26,7 @@ use super::home::Once as _;
 use super::home::{CARD, LINE, SOFT, cstat, cstat_busy, dismiss_mark, kbd, markdown, mbtn, verbatim};
 use super::keys::Reach as _;
 use super::prchip::{Line, MergeAct, Step};
-use super::questions::{Choice, Key, answered_there_line, sentence, there, unread};
+use super::questions::{Choice, Key, NOT_ALL, answered_there_line, only_in_session, sentence, there, unread};
 use super::still::{No, Takes};
 use super::words::{Text, for_good};
 use super::{AMBER, DONE, NAVY, PALE, Panel, ROSE, glass};
@@ -479,11 +479,11 @@ pub(super) fn pr_facts(l: &Line) -> (Vec<(Tone, String)>, Vec<(Tone, String)>) {
         let whole = crate::prs::is_prod(&pr.base);
         if v.all_passed() {
             good.push((Tone::Good, "tested as planned".into()));
-        } else if whole && failed.len() > 1 {
-            mind.push((Tone::Bad, format!("{} planned tests failed: {}", failed.len(), each(&failed))));
-        } else if let Some(first) = failed.first() {
-            mind.push((Tone::Bad, format!("A planned test failed: {first}")));
-        } else if let Some(first) = open.first() {
+        }
+        if let Some(first) = failed.first() {
+            mind.push((Tone::Bad, if whole && failed.len() > 1 { format!("{} planned tests failed: {}", failed.len(), each(&failed)) } else { format!("A planned test failed: {first}") }));
+        }
+        if let Some(first) = open.first().filter(|_| whole || failed.is_empty()) {
             let rest = if whole { each(&open) } else { format!("{first}, …") };
             mind.push((Tone::Mind, if open.len() == 1 { format!("Not tested yet: {first}") } else { format!("{} of {of} planned tests aren't done: {rest}", open.len()) }));
         }
@@ -686,7 +686,7 @@ impl Panel {
         if d.kind == Kind::Blocked {
             out.says(&crate::decisions::blocked_hint(&d.title), about);
         } else {
-            says_about(&mut out, d, &d.detail);
+            says_about(&mut out, d, None, &d.detail);
         }
         if let Some(who) = d.goes_to() {
             out.minds([who.clone()]);
@@ -742,7 +742,7 @@ impl Panel {
                 out.says(&format!("{}{}", crate::codes::ALSO, tab.also), about);
             }
             if t == 0 {
-                says_about(&mut out, d, if set.detail.trim().is_empty() { &d.detail } else { &set.detail });
+                says_about(&mut out, d, Some(set), if set.detail.trim().is_empty() { &d.detail } else { &set.detail });
             }
             if set.recommendations.is_none() && crate::questions::is_wait(&set.reason) {
                 out.says("It waits for you to do this. Reply when it's done.", about);
@@ -863,6 +863,9 @@ impl Panel {
         if d.kind == Kind::Blocked {
             return super::home::blocked_address(d).map(|a| Answer::new("Show it in Herdr", Press::Show(a)).pick(true)).into_iter().collect();
         }
+        if not_whole(d, None) {
+            return super::home::blocked_address(d).map(|a| Answer::new("Open the session", Press::Show(a)).pick(true)).into_iter().collect();
+        }
         let mut order = shown_order(d);
         // (Where they stood when the card came up, whichever the tower would pick by now.)
         order.sort_by_key(|i| self.held_place(d, *i).unwrap_or(usize::MAX));
@@ -875,7 +878,7 @@ impl Panel {
     pub(super) fn set_answers(&mut self, set: &QuestionSet, cx: &gpui::App) -> Vec<Answer> {
         let t = self.step_of(set);
         let keys = self.ask_keys(set);
-        let recs = set.recommendations.as_ref().and_then(|r| r.iter().find(|r| r.tab == t)).filter(|r| !r.options.is_empty() && !crate::questions::only_there(set));
+        let recs = set.recommendations.as_ref().and_then(|r| r.iter().find(|r| r.tab == t)).filter(|r| !r.options.is_empty() && only_in_session(set).is_none());
         let chosen = self.chosen(&set.id, t);
         let Some(tab) = set.tabs.get(t) else {
             // The review, or a set of one that is over.
@@ -1074,7 +1077,7 @@ impl Panel {
     /// Your own words, and Details.
     fn card_foot(&mut self, d: &Decision, set: Option<(&QuestionSet, usize)>, answers: &[Answer], open: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let g = glass();
-        let there_only = set.is_some_and(|(s, _)| crate::questions::only_there(s));
+        let there_only = set.map_or(not_whole(d, None), |(s, _)| only_in_session(s).is_some());
         let (id, tab) = match set {
             Some((s, t)) => (s.id.clone(), t),
             None => (d.id.clone(), 0),
@@ -1083,7 +1086,7 @@ impl Panel {
         // Where words can be typed at all.
         let words = match set {
             Some((s, t)) => s.status != "failed" && !there_only && t < s.tabs.len() && !there(s, t) && !(unread(s, t) && s.tabs.len() > 1) && (s.tabs[t].allows_other || s.tabs[t].options.is_empty()),
-            None => d.kind != Kind::Blocked,
+            None => d.kind != Kind::Blocked && !there_only,
         };
         let field = self.asks.other_open(&id, tab).filter(|_| words);
         let mut out: Vec<AnyElement> = vec![];
@@ -1204,6 +1207,7 @@ impl Panel {
             row = row.child(
                 div()
                     .id(SharedString::from(format!("other-{id}")))
+                    .debug_selector(|| format!("other-{id}"))
                     .reach_filled(true)
                     .flex_1()
                     .min_w(px(120.0))
@@ -1275,13 +1279,11 @@ impl Panel {
             return out;
         }
         // The whole message, or the command.
-        let whole = whole_of(d, set.map(|s| s.detail.as_str()).filter(|t| !t.trim().is_empty()).unwrap_or(&d.detail)).to_string();
         if d.kind == Kind::Permission {
-            if !whole.is_empty() {
-                out.push(verbatim(whole));
-            }
+            out.extend(command_of(d, set).into_iter().map(|(words, how)| how.draw(&words)));
             return out;
         }
+        let whole = whole_of(d, set.map(|s| s.detail.as_str()).filter(|t| !t.trim().is_empty()).unwrap_or(&d.detail)).to_string();
         let text = as_it_came(d, &whole).into_iter().chain(Some(whole.as_str()).filter(|t| !t.is_empty())).collect::<Vec<_>>().join("\n\n");
         if !text.is_empty() {
             out.push(markdown(&format!("text:{}", d.id), &text));
@@ -1687,16 +1689,64 @@ fn whole_of<'a>(d: &'a Decision, text: &'a str) -> &'a str {
     if full.chars().count() > text.chars().count() { full } else { text }
 }
 
-/// Puts that into `out`. A command that can't be taken back is always there itself, as it is typed: under its summary,
-/// or alone while it has none.
-fn says_about(out: &mut Text, d: &Decision, text: &str) {
-    let command = d.kind == Kind::Permission && for_good(d);
+/// How a part of what a session wants to run is drawn.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Part {
+    /// As it is typed.
+    Command,
+    /// What its prompt says besides.
+    Words,
+    /// That it isn't all there.
+    Gap,
+}
+
+impl Part {
+    fn draw(self, words: &str) -> AnyElement {
+        match self {
+            Part::Command => verbatim(words.to_string()),
+            Part::Words => about(words),
+            Part::Gap => cstat(words.to_string(), true),
+        }
+    }
+}
+
+/// Not all of what `d`'s session wants to run is known here: it is answered there, with nothing to press on the card.
+fn not_whole(d: &Decision, set: Option<&QuestionSet>) -> bool {
+    // (Without its question set there is the tower's text of it, which ends somewhere.)
+    let ends = |t: &str| t.ends_with('…') && t.chars().count() + 40 > crate::decisions::READ;
+    d.kind == Kind::Permission && set.map_or_else(|| d.why == crate::questions::UNREAD || ends(whole_of(d, &d.detail)), |s| only_in_session(s).is_some())
+}
+
+/// What a session wants to run, for its card and its Details: the whole command, as the session's transcript has it, and
+/// what its prompt says besides. The prompt's screen may have its end only; when nothing else is known, that is said.
+fn command_of(d: &Decision, set: Option<&QuestionSet>) -> Vec<(String, Part)> {
+    let (mut out, part) = (vec![], not_whole(d, set));
+    if let Some(set) = set.filter(|s| !part && !s.command.trim().is_empty()) {
+        out.push((set.command.trim_end().to_string(), Part::Command));
+        out.push((crate::calls::beside(&set.detail, &set.command), Part::Words));
+    } else {
+        let whole = whole_of(d, set.map(|s| s.detail.as_str()).filter(|t| !t.trim().is_empty()).unwrap_or(&d.detail));
+        out.push((whole.to_string(), Part::Command));
+        if part {
+            out.push((NOT_ALL.into(), Part::Gap));
+        }
+    }
+    out.retain(|(words, _)| !words.trim().is_empty());
+    out
+}
+
+/// Puts into `out` what `d` is about, `text` when nothing says it shorter. A command that can't be taken back is always
+/// there itself, as it is typed: under its summary, or alone while it has none. So is one of which only a part is known.
+fn says_about(out: &mut Text, d: &Decision, set: Option<&QuestionSet>, text: &str) {
+    let command = d.kind == Kind::Permission && (for_good(d) || not_whole(d, set));
+    let text = set.map(|s| s.command.as_str()).filter(|c| !c.trim().is_empty()).unwrap_or(text);
     if let Some(words) = summary_of(d, text).filter(|_| !command || !d.summary.trim().is_empty()) {
         out.says(&words, about);
     }
-    let whole = whole_of(d, text);
-    if command && !whole.is_empty() && crate::decisions::normalise(whole) != crate::decisions::normalise(&title_of(d)) {
-        out.says(whole, |w| verbatim(w.to_string()));
+    if command {
+        for (words, how) in command_of(d, set).into_iter().filter(|(words, _)| words.trim() != title_of(d).trim()) {
+            out.says(&words, |w| how.draw(w));
+        }
     }
 }
 
@@ -1748,6 +1798,30 @@ mod tests {
         assert_eq!(d(serde_json::json!({ "kind": "question", "title": "Shall I delete the old…", "title_full": "Shall I delete the old lists?" })).headline(), "Shall I delete the old lists?");
     }
 
+    /// A command comes from the session's transcript, not from the screen of its prompt; when only that is known and it
+    /// isn't all there, its card says so.
+    #[test]
+    fn a_command_is_whole_or_says_that_it_isnt() {
+        let d = |full: &str, unread: bool| serde_json::from_value::<Decision>(serde_json::json!({ "kind": "permission", "title": "Clear the lists?", "why": if unread { crate::questions::UNREAD } else { "it deletes data for good" }, "detail": "│ rm -rf 2021", "full": full, "cut": true })).unwrap();
+        let set = |command: &str, cut: bool| serde_json::from_value::<QuestionSet>(serde_json::json!({ "id": "q1", "session": "t5", "kind": "claude-permission", "detail": "│ rm -rf 2021 2022 2023 2024\n⚠ This removes folders for good", "command": command, "cut": cut })).unwrap();
+        let of = |d: &Decision, s: Option<&QuestionSet>| command_of(d, s).into_iter().map(|(w, how)| (how, w)).collect::<Vec<_>>();
+        let command = "cd lists\nrm -rf 2019 2020\nrm -rf 2021 2022 2023 2024";
+        let known = [(Part::Command, command.to_string()), (Part::Words, "⚠ This removes folders for good".to_string())];
+        assert_eq!(of(&d("", false), Some(&set(command, true))), known);
+        // Only the screen is known, and its start is gone.
+        let screen = set("", true);
+        assert_eq!(of(&d("", true), Some(&screen)), [(Part::Command, screen.detail.clone()), (Part::Gap, NOT_ALL.to_string())]);
+        assert_eq!(of(&d("", false), Some(&set("", false))), [(Part::Command, screen.detail.clone())]);
+        // The transcript has another command: what the screen shows counts.
+        let other = QuestionSet { reason: crate::questions::UNREAD.into(), ..set("rm -rf photos", true) };
+        assert_eq!(of(&d("", true), Some(&other)), [(Part::Command, screen.detail.clone()), (Part::Gap, NOT_ALL.to_string())]);
+        assert_eq!(of(&d("", true), None), [(Part::Command, "│ rm -rf 2021".to_string()), (Part::Gap, NOT_ALL.to_string())]);
+        // No set of its own: all the tower keeps of a longer one.
+        let long = format!("{}…", "rm -rf lists; ".repeat(500).chars().take(crate::decisions::READ - 1).collect::<String>());
+        assert_eq!(of(&d(&long, false), None), [(Part::Command, long.clone()), (Part::Gap, NOT_ALL.to_string())]);
+        assert_eq!(of(&d("rm -rf lists and all that is in them…", false), None), [(Part::Command, "rm -rf lists and all that is in them…".to_string())]);
+    }
+
     /// Without a summary a command that can't be taken back is there whole, and each planned test of a merge into production.
     #[test]
     fn what_cant_be_taken_back_is_shown_whole() {
@@ -1768,6 +1842,14 @@ mod tests {
         assert_eq!(minds("main", "planned"), ["2 of 2 planned tests aren't done: The page opens; The list is empty"]);
         assert_eq!(minds("main", crate::prscore::FAILED), ["2 planned tests failed: The page opens; The list is empty"]);
         assert_eq!(minds("dev", "planned"), ["2 of 2 planned tests aren't done: The page opens., …"]);
+        // One failed, and others are open: both are said there.
+        let both = |base: &str| {
+            let mut l = line(57, base, "passing", Step::Idle);
+            l.pr.validation = Some(crate::prscore::Validation { checks: vec![check("The page opens", crate::prscore::FAILED), check("The list is empty", "planned"), check("The old page stays.", "planned")], ..Default::default() });
+            pr_facts(&l).1.into_iter().map(|(_, w)| w).collect::<Vec<_>>()
+        };
+        assert_eq!(both("main"), ["A planned test failed: The page opens", "2 of 3 planned tests aren't done: The list is empty; The old page stays"]);
+        assert_eq!(both("dev"), ["A planned test failed: The page opens"]);
     }
 
     /// What the headline leaves out of a question is said under Details.

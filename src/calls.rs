@@ -473,6 +473,26 @@ pub fn notes(detail: &str) -> String {
     all[end..].iter().map(|l| ungutter(l)).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")
 }
 
+/// What a prompt says besides the `command` it is for: who asks and what for, over it, and Claude Code's own words
+/// under it (not its countdown, nor what stands on each prompt). All of it when its screen shows another command, or too
+/// little of this one to tell.
+pub fn beside(detail: &str, command: &str) -> String {
+    let detail = steady(detail);
+    let all: Vec<&str> = detail.lines().collect();
+    let gutter = |l: &str| l.trim_start().starts_with('│');
+    let kept = if shows_all(&detail, command) {
+        let from = all.iter().position(|l| gutter(l)).unwrap_or(all.len());
+        // (Its notices can stand in the gutter too.)
+        let own = all.iter().position(|l| claude_notice(l) || sensitive_line(l)).unwrap_or(all.len());
+        let to = all.iter().rposition(|l| gutter(l)).map_or(0, |i| i + 1).min(own);
+        [&all[..from.min(to)], &all[to..]].concat()
+    } else {
+        all
+    };
+    let on_each = |l: &str| l == "Bash command" || l == "This command requires approval" || l.starts_with("Tip:");
+    kept.into_iter().map(ungutter).filter(|l| !l.is_empty() && !on_each(l)).collect::<Vec<_>>().join("\n")
+}
+
 /// Claude Code asks because somebody wants to be asked about such a command
 /// (a permission rule, an organization's policy, a guard, a hook), or because it
 /// writes to a place it guards itself: never the tower's to wave through.
@@ -586,6 +606,21 @@ mod tests {
         ] {
             assert_eq!(answered_in(&lines.join("\n"), at), said, "{what}");
         }
+    }
+
+    /// The words round the command on a prompt's screen: all but the command, whole or with its start gone.
+    #[test]
+    fn what_a_prompt_says_besides_its_command() {
+        let command = "cd lists\nrm -rf 2019 2020 2021 2022\nrm -rf 2023 2024 # the last of them";
+        let gutter = |from: usize| command.lines().skip(from).map(|l| format!("│ {l}")).collect::<Vec<_>>().join("\n");
+        let warns = "⚠ This removes folders for good";
+        let whole = format!("Bash command · from the \"rows\" workflow\nTip: there is a mode for this\nClear the old lists\n{}\n{warns}\nThis command requires approval", gutter(0));
+        assert_eq!(beside(&whole, command), format!("Bash command · from the \"rows\" workflow\nClear the old lists\n{warns}"));
+        assert_eq!(beside(&format!("Bash command\n{}", gutter(0)), command), "");
+        assert_eq!(beside(&format!("{}\n{warns}", gutter(1)), command), warns);
+        assert_eq!(beside(&format!("{}\n│ {warns}", gutter(1)), command), warns, "in the gutter");
+        // Another command than the transcript's: what the screen shows is there too.
+        assert_eq!(beside(&format!("Bash command\n│ rm -rf photos\n{warns}"), command), format!("rm -rf photos\n{warns}"));
     }
 
     #[test]

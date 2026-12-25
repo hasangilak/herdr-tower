@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use super::super::clicks::{EVERY, READ, Win, merge, pr, question, set, wait};
 use super::super::held::News;
 use super::super::prchip::Step;
+use super::super::questions::NOT_ALL;
 use super::super::{H, W};
 use super::*;
 use crate::orb::look::Choice;
@@ -802,6 +803,105 @@ fn page_down_goes_on_through_the_answers(cx: &mut TestAppContext) {
             assert!(there || at(&mut w).0 == was, "{full}: the text goes by out of view");
         }
         assert!(at(&mut w).0 == 0.0 && (w.at("words").expect("the text").top() - top).abs() < px(0.6), "{full}");
+    }
+}
+
+/// The card and the question set of a prompt for `command` that is the user's for `why`, as the tower writes them for its
+/// windows. Its screen shows `screen`, with the start gone.
+fn prompted(command: &str, screen: &str, why: &str) -> (Value, Value) {
+    let mut s = set("d1", "claude-permission", 1, false);
+    (s["title"], s["detail"], s["command"], s["reason"], s["cut"]) = (json!("Allow: Clear the old lists?"), json!(screen), json!(command), json!(why), json!(true));
+    s["tabs"][0]["question"] = json!("Allow: Clear the old lists?");
+    let mut s: crate::questions::QuestionSet = serde_json::from_value(s).unwrap();
+    crate::daemon::card::apply(&mut s, &crate::daemon::card::Ev::Escalate).unwrap();
+    let mut book = crate::decisions::Book::default();
+    let id = book.sync_questions(&[crate::decisions::asked(&s).expect("a card")], &|_| crate::decisions::State::Stopped, crate::history::now_ms()).fresh[0].clone();
+    (book.find(&id).unwrap().view(false), serde_json::to_value(&s).unwrap())
+}
+
+/// A command of `n` characters that removes one list after the other, and what a low terminal shows of it: its end.
+fn removes(n: usize) -> (String, String) {
+    let all = (1001..).map(|i| format!("rm -rf lists/{i}\n")).take(n / 17 + 1).collect::<String>();
+    // (Cut anywhere; a line of its own at the end, so that it is no blank.)
+    let command = format!("{}#", &all[..n - 1]);
+    let lines: Vec<&str> = command.lines().collect();
+    let screen = lines[lines.len() - 8..].iter().map(|l| format!("│ {l}")).collect::<Vec<_>>().join("\n");
+    (command, format!("{screen}\n{WARNS}"))
+}
+
+const WARNS: &str = "⚠ This removes folders for good";
+
+/// The lengths at which the tower cuts a text (`DETAIL`, `READ`), and longer ones.
+const LENGTHS: [usize; 6] = [360, 600, 601, 6000, 6001, 9000];
+
+fn sent(w: &mut Win) -> bool {
+    !w.panel.read_with(w.cx, |p, cx| p.tower.read(cx).acts.sent.is_empty())
+}
+
+/// In a low terminal a prompt shows the end of its command only. Its card has all of it, at any length, with what Claude
+/// Code says under it, and it is read before it runs.
+#[gpui::test]
+fn a_prompts_whole_command_is_on_its_card(cx: &mut TestAppContext) {
+    for (look, full) in NEW {
+        for (n, summary) in LENGTHS.into_iter().map(|n| (n, "")).chain([(360, "It clears the lists of the old shop.")]) {
+            let (command, screen) = removes(n);
+            assert_eq!(command.chars().count(), n);
+            let (mut d, s) = prompted(&command, &screen, GONE);
+            if !summary.is_empty() {
+                d["summary"] = json!(summary);
+            }
+            let what = format!("{full} {n} {summary:?}");
+            let mut w = open(cx, "lowprompt", look, full, vec![question("d0")], vec![]);
+            w.asks(d, s);
+            settle(&mut w);
+            let says = text(&mut w);
+            assert_eq!((says.matches(&command).count(), says.matches(command.lines().last().unwrap()).count()), (1, 1), "{what}: not all of it, or some of it twice");
+            assert!(says.contains(WARNS) && says.contains(summary) && !says.contains(NOT_ALL), "{what}");
+            // (The press that doesn't count shows the next part of it: of a short one the last.)
+            assert!(!read(&mut w), "{what}: it counts as read");
+            w.key_1();
+            assert!(!sent(&mut w) && told(&mut w) == Some(No::Unread), "{what}: {:?}", told(&mut w));
+            if n < 700 {
+                read_all(&mut w);
+                w.key_1();
+                assert!(sent(&mut w), "{what}: {:?}", told(&mut w));
+            }
+        }
+    }
+}
+
+/// Where the tower knows only a part of a command, its card says so, and nothing on it can say yes: no answer, no number
+/// key, no words. It is answered in the session. Once all of it is known the card is one like any other.
+#[gpui::test]
+fn a_command_known_in_part_is_answered_in_the_session(cx: &mut TestAppContext) {
+    use crate::questions::UNREAD;
+    for (look, full) in NEW.into_iter().chain([(Choice::Before, true)]) {
+        // (The transcript has none, or another one.)
+        for (n, other) in LENGTHS.into_iter().map(|n| (n, "")).chain([(600, "rm -rf photos")]) {
+            let (command, screen) = removes(n);
+            let what = format!("{look:?} {full} {n} {other:?}");
+            let (d, s) = prompted(other, &screen, UNREAD);
+            let mut w = open(cx, "partprompt", look, full, vec![question("d0")], vec![]);
+            w.asks(d, s);
+            settle(&mut w);
+            let labels = |w: &mut Win| w.panel.update(w.cx, |p, cx| p.drawn_card(cx).map(|d| p.card_answers(&d, cx).into_iter().map(|a| a.label).collect::<Vec<_>>())).unwrap();
+            assert_eq!(labels(&mut w), ["Open the session"], "{what}");
+            let set_id = "q-d1";
+            assert!(["pick", "own"].iter().all(|b| w.at(&format!("{b}-{set_id}-0-0")).is_none()) && w.at(&format!("other-{set_id}")).is_none(), "{what}: more to press");
+            if look != Choice::Before {
+                let says = text(&mut w);
+                assert!(says.contains(NOT_ALL) && says.contains(command.lines().last().unwrap()) && !says.contains("photos"), "{what}: {says}");
+            }
+            // Number keys and Enter: nothing of it says yes.
+            w.number(2);
+            assert!(!sent(&mut w), "{what}");
+            // The transcript has it now.
+            let (d, s) = prompted(&command, &screen, GONE);
+            w.asks(d, s);
+            settle(&mut w);
+            assert_eq!(labels(&mut w), ["Yes", "No"], "{what}");
+            assert!(w.at(&format!("other-{set_id}")).is_some() || look == Choice::Before, "{what}: no words can be typed");
+        }
     }
 }
 
