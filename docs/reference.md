@@ -861,6 +861,34 @@ and puts its finding in line, last, with why, its finder told to carry on,
 as if it had been full: a publish never falls back to a draft. After three
 such tries it waits for the user (`bump`), and the others go ahead of it.
 
+**What is learned later stays with its finding.** A report of a bug found
+before (`"filed": "again"`) opens nothing, and what it says is kept with the
+finding there is: its title, what, places, repro and evidence, with when, by
+whom and from which space, also when the same session reports it again. Words
+that stand there already, word for word, are kept once. What a session learns
+about a filed bug without finding it again goes there with `tower finding
+add`: it is judged by nothing and opens nothing. Both stand in the write-up
+under "Learned since", in the order they were seen ("Seen again …", "Learned
+…"), in its file (written anew) and in what the session of its bug space is
+asked first. A bug space at work on it already gets one line in its session's
+queue, with the words and the file that has all of them; a ready, quiet or
+closed one gets none (a turn there is bug work again), and the answer says who
+was told, or why nobody was. What didn't reach that session (the daemon was
+away, the space was ready) stays to be told (`untold`), and goes out once, with
+what is learned next or when the same command is run again. A space's name can
+be given again once the space is gone: then only the last finding of that name
+has it. In `findings.json` they are the finding's `later`.
+
+An artifact can be changed only from the account that published it, and
+nothing publishes one by itself. So a finding remembers that its artifact may
+be older than its write-up (`artifact_older`), and the ticket says so. Whoever
+published it can publish the file there once more, under the same link, and
+run `tower finding published <id> --url <link>` again: that takes the mark
+away, and opens nothing and tells nobody, whether the finding waits in line,
+has its space or was dropped. When words came in between the filing of a bug
+and its first publish, the mark stays (that page may be from before them), and
+the answer says what to do.
+
 **A launch that opens no session keeps nothing.** When none of a launch's
 sessions opens (Herdr's window hung, say), the space it made is taken back:
 its mission and goal (a goal it had before comes back), its request, and
@@ -892,6 +920,8 @@ removed and kept; the record says it (`fixed`). Its place in the line goes
 to the next finding.
 
 ```
+tower finding add f12 --what "…" --place src/a.rs:40 --evidence "…"  # learned since: kept with it, opens nothing
+tower finding add f12 --what "…" --from "api (t9)" --space shop --at "2026-11-16 19:40"  # from another day
 tower finding merged         # each bug space: does it close (its fix is merged), or what holds it
 tower finding queue          # or `tower findings`: the room, and what waits, numbered
 tower finding bump f12       # first in line (a dropped one comes back in)
