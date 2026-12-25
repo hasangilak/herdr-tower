@@ -67,6 +67,9 @@ const MSG_CHARS: usize = 4_000;
 /// A chat thread, at most this many messages (the oldest go).
 const THREAD_MAX: usize = 200;
 
+/// How long an answer may take from the plan into its planner's queue.
+pub const WORD_COMES_MS: u64 = 60_000;
+
 /// The planner is a terminal of this name: a `tower-…` terminal that is no
 /// space's brain.
 pub fn is_planner(name: &str) -> bool {
@@ -922,6 +925,12 @@ impl Plan {
     /// A change or a question of its planner's waits for the user: what they say is for it.
     pub fn waits_for_word(&self) -> bool {
         self.revisions.iter().any(|r| r.status == "proposed") || !self.open_questions().is_empty()
+    }
+
+    /// The user (or the tower) said something to it just now: that is in the
+    /// plan first, and a moment later in its planner's queue.
+    pub fn has_word(&self, now: u64) -> bool {
+        self.word_ms > 0 && now.saturating_sub(self.word_ms) < WORD_COMES_MS
     }
 
     /// The findings in a change that waits for the user's word.

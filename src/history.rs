@@ -391,9 +391,14 @@ pub fn record_space(kind: &str, space: &str, session: Option<&str>, text: &str) 
 /// files attached to it (see `compose`). What was asked of a space's own
 /// brain (`space`) is that space's request, answered there.
 pub fn record_request(message: &str, source: &str, space: Option<String>) {
+    record_request_at(0, message, source, space);
+}
+
+/// `record_request`, of what was said at `at` (0: now).
+pub fn record_request_at(at: u64, message: &str, source: &str, space: Option<String>) {
     let (text, attachments) = split(message);
     let source = (!source.is_empty()).then(|| source.to_string());
-    append(Entry { kind: "request".into(), text, attachments, source, space, ..Default::default() });
+    append(Entry { at, kind: "request".into(), text, attachments, source, space, ..Default::default() });
 }
 
 /// No answer will come to the request at `reply_to`: the brain's turn

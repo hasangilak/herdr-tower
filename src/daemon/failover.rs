@@ -551,6 +551,8 @@ impl Failover {
             .or_else(|| t["foreground"]["pid"].as_u64().map(|p| p as u32))
             .context("no claude runs there")?;
         let was_kept = t["keep"].as_bool() == Some(true);
+        // A tower's own: nobody else starts it in the shell that stands there meanwhile (`tower up`, the brains' round).
+        let _alone = crate::brain::brain_of(&t).map(crate::brain::start::alone).transpose()?;
         end_for_a_shell(h.as_ref(), address, pid)?;
         // The tower's own folders when they aren't the usual ones, and the planner's plan (it runs with it in its environment).
         let mut env = crate::plans::tower_env();
@@ -1137,7 +1139,7 @@ impl Hands for Real {
             }
             thread::sleep(Duration::from_millis(500));
         }
-        crate::brain::note_to(&to, text, false)
+        super::brains::note_or_keep(&to, text)
     }
 
     fn tell(&self, entry: crate::history::Entry) {

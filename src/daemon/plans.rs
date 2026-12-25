@@ -77,10 +77,20 @@ pub struct World {
     pub look: Arc<dyn Fn(&str) -> hc::Lookup + Send + Sync>,
     pub stop: Arc<dyn Fn(&str) + Send + Sync>,
     pub tell: Arc<dyn Fn(&str, &str) -> Result<()> + Send + Sync>,
+    /// Starts a plan's planner again in the terminal it had, where Herdr kept only a shell.
+    /// Whether it goes on in its own conversation (else: as a new one).
+    pub back: Arc<dyn Fn(&Plan, &str) -> Result<bool> + Send + Sync>,
+    /// Something waits in the queue for a terminal (an answer of the user's, say).
+    pub waits: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    /// What the user runs in a terminal a planner had.
+    pub users: Arc<dyn Fn(&str) -> Option<String> + Send + Sync>,
+    /// What stands on the screen of one that doesn't get through its start, for the user.
+    pub stuck: Arc<dyn Fn(&str) -> String + Send + Sync>,
 }
 
 impl World {
     fn real(sendq: SendQueue) -> World {
+        let (first, queue) = (sendq.clone(), sendq.clone());
         World {
             facts: Arc::new(facts_of),
             space: Arc::new(|p| rules::space_facts(&crate::spaces::load(), space_of(p))),
@@ -90,12 +100,22 @@ impl World {
                 brain::stop(a);
             }),
             tell: Arc::new(move |a: &str, note: &str| sendq.add_note(a, note).map(|_| ())),
+            back: Arc::new(move |p: &Plan, a: &str| {
+                let own = planner_back(p, a)?;
+                if let Some(note) = goes_on(p).filter(|_| own) {
+                    first.add_note_first(a, &note)?;
+                }
+                Ok(own)
+            }),
+            waits: Arc::new(move |a: &str| queue.items().iter().any(|i| i.session == a && !matches!(i.state(), super::sendq::ItemState::Parked(_)))),
+            users: Arc::new(|a: &str| brain::start::users_program(&brain::start::Real { make: &|| bail!("not made here") }, a)),
+            stuck: Arc::new(brain::stuck_at),
         }
     }
 
     /// Tests start no planner in the user's Herdr, and end none.
     fn none() -> World {
-        World { facts: Arc::new(|_| Facts::default()), space: Arc::new(|_| Facts::default()), start: Arc::new(|_| bail!("no planner runs in a test")), look: Arc::new(hc::lookup), stop: Arc::new(|_| ()), tell: Arc::new(|_, _| bail!("no planner runs in a test")) }
+        World { facts: Arc::new(|_| Facts::default()), space: Arc::new(|_| Facts::default()), start: Arc::new(|_| bail!("no planner runs in a test")), look: Arc::new(hc::lookup), stop: Arc::new(|_| ()), tell: Arc::new(|_, _| bail!("no planner runs in a test")), back: Arc::new(|_, _| bail!("no planner runs in a test")), waits: Arc::new(|_| false), users: Arc::new(|_| None), stuck: Arc::new(|a| format!("something in {a}")) }
     }
 }
 
@@ -159,8 +179,38 @@ pub struct Plans {
     world: World,
     /// The plans a planner is being started for.
     starting: Arc<Mutex<std::collections::BTreeSet<String>>>,
+    /// The plans whose planner is started again where a shell was left (`comes_back`).
+    back: Arc<Mutex<std::collections::BTreeMap<String, Back>>>,
     /// The urgent findings on their way to the tower (`p1/f3`).
     saying: Arc<Mutex<std::collections::BTreeSet<String>>>,
+}
+
+/// How starting a planner again went so far: tries that came to nothing, not
+/// before when the next one is, whether one is under way, and since when it
+/// was started, if that went well.
+#[derive(Default)]
+struct Back {
+    failed: u32,
+    next_ms: u64,
+    busy: bool,
+    since_ms: u64,
+    /// Since when its shell isn't at its prompt (`brain::start::NotYet`).
+    waits_ms: Option<u64>,
+}
+
+impl Back {
+    /// The user is told that nothing is typed for it since `since`: after
+    /// minutes, or at once when they were told of it already, for a program
+    /// there that is over by now.
+    fn tells(&self, since: u64, now: u64) -> bool {
+        self.failed >= crate::brains::TELL_AFTER || now.saturating_sub(since) >= crate::brains::STARTING_MS
+    }
+
+    /// Whether it runs, by what it says (`word`; at a question of Claude Code's
+    /// it is on its way still), and whether it was started minutes ago.
+    fn stands(&self, word: Option<&str>, now: u64) -> (bool, bool) {
+        (word.is_some_and(|w| w != "blocked"), now.saturating_sub(self.since_ms) >= crate::brains::STARTING_MS)
+    }
 }
 
 static RUNNING: std::sync::OnceLock<Plans> = std::sync::OnceLock::new();
@@ -181,6 +231,18 @@ struct Not {
 
 /// Findings the user is about to be told of: (the plan, the findings).
 pub type Waiting = Vec<(String, Vec<String>)>;
+
+/// The planner whose shell stands in `address` is started at the next look
+/// (`brains::start_here`). False: no plan misses one there.
+pub fn start_now(address: &str) -> bool {
+    let Some(me) = RUNNING.get() else { return false };
+    let Some(id) = lock(&me.book).plans.iter().find(|p| p.is_open() && p.address.as_deref() == Some(address)).map(|p| p.id.clone()) else { return false };
+    let known = lock(&me.back).get_mut(&id).map(|b| (b.next_ms, b.waits_ms) = (0, None)).is_some();
+    if known {
+        super::brains::planner_down(&plans::planner_name(&id), None, None);
+    }
+    known
+}
 
 /// What waits for the user of the plans' findings, for the line that goes
 /// with their request (asked in `space`, or of the tower): `Plans::waiting`.
@@ -220,7 +282,7 @@ impl Plans {
             p.stands_ms = now();
         }
         let world = if cfg!(test) { World::none() } else { World::real(sendq.clone()) };
-        let plans = Plans { book: Arc::new(Mutex::new(book)), path, shared, sendq, hands: Arc::default(), decisions: None, pr_checks: None, planned_checks: None, pr_door: None, brain: None, brain_ms: BRAIN_MS, critic: None, stage_tasks: None, handoffs: Arc::default(), world, starting: Arc::default(), saying: Arc::default() };
+        let plans = Plans { book: Arc::new(Mutex::new(book)), path, shared, sendq, hands: Arc::default(), decisions: None, pr_checks: None, planned_checks: None, pr_door: None, brain: None, brain_ms: BRAIN_MS, critic: None, stage_tasks: None, handoffs: Arc::default(), world, starting: Arc::default(), back: Arc::default(), saying: Arc::default() };
         plans.publish(&lock(&plans.book));
         plans
     }
@@ -584,6 +646,18 @@ impl Plans {
         for (id, address) in list {
             self.look_at(&id, &address);
         }
+        self.none_missed();
+    }
+
+    /// A plan that is over, or whose planner is gone, misses none any more:
+    /// the card for those that don't start says nothing of it (`planner_down`).
+    fn none_missed(&self) {
+        let has: Vec<String> = lock(&self.book).plans.iter().filter(|p| p.is_open() && p.address.is_some()).map(|p| p.id.clone()).collect();
+        let over: Vec<String> = lock(&self.back).iter().filter(|(id, b)| !b.busy && !has.contains(id)).map(|(id, _)| id.clone()).collect();
+        for id in over {
+            lock(&self.back).remove(&id);
+            super::brains::planner_down(&plans::planner_name(&id), None, None);
+        }
     }
 
     /// Every place is taken, and a plan that may have a planner waits for one.
@@ -598,19 +672,142 @@ impl Plans {
         none.iter().any(|p| rules::waits(p, &(self.world.facts)(p), now()).is_none())
     }
 
+    /// The planner of plan `id` isn't in `address` any more, and the terminal
+    /// is: Herdr kept a shell there, after a restart of the Mac. One that has
+    /// something to do, waits for the user, or has something waiting for it in
+    /// the queue (their answers, say) is started again there. False: it has
+    /// nothing to do, and is gone, as one that rested.
+    fn comes_back(&self, id: &str, address: &str) -> bool {
+        // (The tower is moving it to another account: it uses that shell itself.)
+        if super::brains::held(address) {
+            return true;
+        }
+        let Some(p) = lock(&self.book).get(id).cloned().filter(|p| p.address.as_deref() == Some(address)) else { return true };
+        let wanted = p.status != plans::Status::Live || p.waits_for_word() || p.open_findings().next().is_some() || (self.world.waits)(address) || p.has_word(now());
+        if !wanted || super::watch::test_daemon() {
+            return false;
+        }
+        {
+            let mut back = lock(&self.back);
+            let b = back.entry(id.to_string()).or_default();
+            // It was started again, and is a shell again already: that came to nothing.
+            if !b.busy && std::mem::take(&mut b.since_ms) > 0 {
+                b.failed += 1;
+                b.next_ms = now() + crate::brains::backoff_ms(b.failed);
+                if b.failed >= crate::brains::TELL_AFTER {
+                    super::brains::planner_down(&plans::planner_name(id), Some("it ends again soon after it is started"), None);
+                }
+            }
+            if b.busy || now() < b.next_ms {
+                return true;
+            }
+            (b.busy, b.next_ms) = (true, now() + crate::brains::backoff_ms(b.failed + 1));
+        }
+        eprintln!("[plans] {id}: its planner doesn't run, and its terminal ({address}) is there: starting it again");
+        let (me, id, address) = (self.clone(), id.to_string(), address.to_string());
+        let work = move || {
+            let _hands = lock(&me.hands);
+            let began = now();
+            let r = (me.world.back)(&p, &address);
+            let mut back = lock(&me.back);
+            let b = back.entry(id.clone()).or_default();
+            b.busy = false;
+            let waits = b.waits_ms.take();
+            match r {
+                // Nothing was typed: no try, and again soon.
+                Err(ref e) if let Some(n) = e.downcast_ref::<brain::start::NotYet>() => {
+                    let since = *b.waits_ms.insert(waits.unwrap_or_else(now));
+                    b.next_ms = now() + crate::brains::AGAIN_MS;
+                    eprintln!("[plans] {id}: the planner isn't started yet: {n}");
+                    if b.tells(since, now()) {
+                        super::brains::planner_down(&plans::planner_name(&id), Some(&format!("{}: {n}", crate::brains::NOT_TYPED)), n.left.as_deref());
+                    }
+                }
+                Ok(own) => {
+                    // (`back` waits a minute for it: the user isn't to be told so much later.)
+                    b.since_ms = began;
+                    drop(back);
+                    eprintln!("[plans] {id}: the planner runs again ({address}), {}", if own { "in its own conversation" } else { "as a new one" });
+                    if !own {
+                        me.began_anew(&p, &address);
+                    }
+                }
+                Err(e) => {
+                    b.failed += 1;
+                    // (What the user runs there: looked at again soon after it is over.)
+                    if e.is::<brain::start::Theirs>() {
+                        b.next_ms = now() + crate::brains::look_again_ms(b.failed);
+                    }
+                    eprintln!("[plans] {id}: the planner didn't start again: {e:#}");
+                    if b.failed >= crate::brains::TELL_AFTER {
+                        super::brains::planner_down(&plans::planner_name(&id), Some(&format!("{e:#}")), None);
+                    }
+                }
+            }
+        };
+        if cfg!(test) { work() } else { drop(thread::spawn(work)) }
+        true
+    }
+
+    /// The planner of `p`, started again, has no conversation from before: the
+    /// tower hears so. (Its first task has the findings that wait.)
+    fn began_anew(&self, p: &Plan, address: &str) {
+        let given: Vec<String> = p.open_findings().map(|f| f.id.clone()).collect();
+        if p.status == plans::Status::Live && !given.is_empty() {
+            let _ = self.change(|b| {
+                b.given(&p.id, &given, now());
+                Ok(b.get(&p.id).cloned().unwrap_or_default())
+            });
+        }
+        if let Some(brain) = &self.brain {
+            brain(&anew_note(p, address));
+        }
+    }
+
+    /// A planner that was started again says how it stands (`word`), or nothing
+    /// yet: the card about it goes, or comes once that takes minutes.
+    fn came_up(&self, id: &str, address: &str, word: Option<&str>) {
+        let name = plans::planner_name(id);
+        let (runs, long) = {
+            let mut back = lock(&self.back);
+            let Some(b) = back.get(id).filter(|b| !b.busy) else { return };
+            let (runs, long) = b.stands(word, now());
+            // (It stays known for a while: one that ends again soon isn't started again and again.)
+            if runs && long {
+                back.remove(id);
+            }
+            (runs, long)
+        };
+        if runs {
+            super::brains::planner_down(&name, None, None);
+        } else if long {
+            super::brains::planner_down(&name, Some(&format!("it has been starting for minutes: {}", (self.world.stuck)(address))), None);
+        }
+    }
+
     fn look_at(&self, id: &str, address: &str) {
         let word = match (self.world.look)(address) {
-            hc::Lookup::Found(t) if t["state"].as_str().is_none_or(|s| s == "live") => hc::status_word(&t).unwrap_or_else(|| "starting".into()),
+            // Live, and only a shell (or the user's own program) in it.
+            hc::Lookup::Found(t) if brain::inside::inside(&t).absent() == Some(true) && t["state"].as_str().is_none_or(|s| s == "live") => match self.comes_back(id, address) {
+                true => "starting".into(),
+                false => "gone".into(),
+            },
+            hc::Lookup::Found(t) if t["state"].as_str().is_none_or(|s| s == "live") => {
+                self.came_up(id, address, hc::status_word(&t).as_deref());
+                hc::status_word(&t).unwrap_or_else(|| "starting".into())
+            }
             hc::Lookup::Found(_) | hc::Lookup::Gone => "gone".into(),
             hc::Lookup::Unreachable(_) => return,
         };
         // A live plan's planner that has rested a while goes: a program each, and nothing to do.
-        // (Not while a change or a question of its waits for the user: what they say is for it.)
+        // (Not while a change or a question of its waits for the user: what they say is for it. Nor while
+        // something waits in the queue for it.)
         // One that hangs (at work or at a prompt for an hour, with a finding it doesn't take in) goes too, as failed.
+        let queued = (self.world.waits)(address);
         let (rested, done, hangs) = {
             let b = lock(&self.book);
             b.get(id).map_or((false, false, false), |p| {
-                let rests = p.status == plans::Status::Live && p.planner == word && matches!(word.as_str(), "idle" | "done") && !p.waits_for_word();
+                let rests = p.status == plans::Status::Live && p.planner == word && matches!(word.as_str(), "idle" | "done") && !p.waits_for_word() && !queued;
                 // (Since it stands so, or since the last word it got: that may wait in its queue still.)
                 let long = |ms: u64| rests && now().saturating_sub(p.stands_ms.max(p.word_ms)) >= ms;
                 (long(RESTS_MS), long(MAKES_ROOM_MS) && p.open_findings().next().is_none(), p.status == plans::Status::Live && word != "gone" && rules::hangs(p, now()))
@@ -759,9 +956,18 @@ impl Plans {
             }
         }
         // A planner of this plan left from before (finished, or of a run that stopped) has the new one's name.
-        (self.world.stop)(&plans::planner_name(&p.id));
+        // (Never what the user runs in the shell that was left there.)
+        let name = plans::planner_name(&p.id);
+        let users = (self.world.users)(&name);
+        if users.is_none() {
+            (self.world.stop)(&name);
+        }
         let live = p.status == plans::Status::Live;
-        match (self.world.start)(p) {
+        let started = match users {
+            Some(program) => Err(anyhow::anyhow!("{program} runs in its terminal, {name}: close it there first")),
+            None => (self.world.start)(p),
+        };
+        match started {
             Ok(address) => {
                 eprintln!("[plans] {}: the planner runs ({address})", p.id);
                 let started = self.change(|b| {
@@ -1388,16 +1594,26 @@ mod tests {
         facts: Mutex<Facts>,
         /// Starting a planner fails, with this.
         fails: Mutex<Option<String>>,
+        /// How long `back` waits for a planner, in ms.
+        waits_ms: Mutex<u64>,
         started: Mutex<Vec<String>>,
         stopped: Mutex<Vec<String>>,
         told: Mutex<Vec<(String, String)>>,
-        /// How each terminal stands (none: it is gone).
+        /// The planners started again where a shell was left.
+        back: Mutex<Vec<String>>,
+        /// One started again there begins anew: its conversation is gone.
+        anew: Mutex<bool>,
+        /// The terminals something waits for in the queue.
+        queued: Mutex<Vec<String>>,
+        /// How each terminal stands (none: it is gone; `shell`: Herdr kept only that; `runs x`: the user's).
         stands: Mutex<std::collections::BTreeMap<String, String>>,
+        /// The terminals whose screen was read for the card.
+        read: Mutex<Vec<String>>,
     }
 
     impl Fake {
         fn world(self: &Arc<Self>) -> World {
-            let (a, b, c, d, e, s) = (self.clone(), self.clone(), self.clone(), self.clone(), self.clone(), self.clone());
+            let (k, q, a, b, c, d, e, s, f, u) = (self.clone(), self.clone(), self.clone(), self.clone(), self.clone(), self.clone(), self.clone(), self.clone(), self.clone(), self.clone());
             World {
                 facts: Arc::new(move |_| lock(&a.facts).clone()),
                 space: Arc::new(move |_| Facts { account: None, used: 0.0, out: false, ..lock(&s.facts).clone() }),
@@ -1411,6 +1627,10 @@ mod tests {
                     Ok(address)
                 }),
                 look: Arc::new(move |t| match lock(&c.stands).get(t) {
+                    Some(w) if w == "shell" || w.starts_with("runs ") => {
+                        let (fg, pid) = w.strip_prefix("runs ").map_or((vec!["/bin/zsh", "-l"], 7), |p| (vec![p], 8));
+                        hc::Lookup::Found(json!({ "address": t, "state": "live", "pid": 7, "argv": ["/bin/zsh", "-l"], "foreground": { "argv": fg, "pid": pid }, "status": null }))
+                    }
                     Some(w) => hc::Lookup::Found(json!({ "address": t, "state": "live", "status": { "app": "claude-code", "state": w } })),
                     None => hc::Lookup::Gone,
                 }),
@@ -1425,6 +1645,27 @@ mod tests {
                     }
                     lock(&e.told).push((t.to_string(), note.to_string()));
                     Ok(())
+                }),
+                back: Arc::new(move |p, t| {
+                    lock(&f.back).push(format!("{} in {t}", p.id));
+                    thread::sleep(Duration::from_millis(*lock(&f.waits_ms)));
+                    if let Some(why) = lock(&f.fails).clone() {
+                        if why.contains("is busy") {
+                            return Err(brain::start::NotYet::new(why).into());
+                        }
+                        if why.contains(" runs in ") {
+                            return Err(brain::start::Theirs(why).into());
+                        }
+                        bail!("{why}");
+                    }
+                    lock(&f.stands).insert(t.to_string(), "idle".into());
+                    Ok(!*lock(&f.anew))
+                }),
+                waits: Arc::new(move |t| lock(&q.queued).iter().any(|x| x == t)),
+                users: Arc::new(move |t| lock(&u.stands).get(t).and_then(|w| w.strip_prefix("runs ")).map(String::from)),
+                stuck: Arc::new(move |t| {
+                    lock(&k.read).push(t.to_string());
+                    "it asks something".into()
                 }),
             }
         }
@@ -1471,6 +1712,316 @@ mod tests {
             s.as_object_mut().unwrap().remove("prs");
         }
         v
+    }
+
+    /// The Mac restarted, and Herdr kept only a shell in each planner's terminal.
+    #[test]
+    fn a_planner_whose_terminal_is_only_a_shell_is_started_again_there() {
+        let (plans, fake, _, dir) = live_plans("shells", &["Shop", "Docs"]);
+        let draft_id = plans.change(|b| Ok(b.add(Form::Page, "Another", draft(), |id| dir.join(id), 5).0)).unwrap().id;
+        let at = |id: &str| format!("planner-of-{id}");
+        for id in ["p1", "p2", &draft_id] {
+            plans.change(|b| b.started(id, &at(id), 6)).unwrap();
+            lock(&plans.book).seen(id, "idle", 7);
+            lock(&fake.stands).insert(at(id), "shell".into());
+        }
+        // The first has a finding it didn't take in; the second has nothing to do; the third is a draft of the user's.
+        plans.change(|b| b.finding("p1", "other", "the export has no limit", "", "", "t5", 8).map(|_| b.get("p1").cloned().unwrap())).unwrap();
+        let word = |id: &str| lock(&plans.book).get(id).map(|p| (p.planner.clone(), p.address.is_some())).unwrap();
+        for id in ["p1", "p2", &draft_id] {
+            plans.look_at(id, &at(id));
+        }
+        assert_eq!(*lock(&fake.back), [format!("p1 in {}", at("p1")), format!("{draft_id} in {}", at(&draft_id))]);
+        assert!(lock(&fake.stopped).is_empty() && fake.started().is_empty(), "in its own terminal, and none beside it");
+        assert_eq!(word("p1"), ("starting".into(), true));
+        assert_eq!(word("p2"), ("gone".into(), false), "as one that rested");
+        plans.look_at("p1", &at("p1"));
+        assert_eq!((word("p1"), lock(&fake.back).len()), (("idle".into(), true), 2), "it runs, and isn't started twice");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_planner_that_does_not_start_again_is_tried_with_pauses() {
+        let (plans, fake, _, dir) = live_plans("shell-fails", &["Shop"]);
+        plans.change(|b| b.started("p1", "tw-pl", 6)).unwrap();
+        plans.change(|b| b.finding("p1", "other", "the export has no limit", "", "", "t5", 8).map(|_| b.get("p1").cloned().unwrap())).unwrap();
+        lock(&fake.stands).insert("tw-pl".into(), "shell".into());
+        *lock(&fake.fails) = Some("no program".into());
+        for _ in 0..3 {
+            plans.look_at("p1", "tw-pl");
+        }
+        assert_eq!(lock(&fake.back).len(), 1, "not at every look");
+        lock(&plans.back).get_mut("p1").unwrap().next_ms = 0;
+        plans.look_at("p1", "tw-pl");
+        assert_eq!((lock(&fake.back).len(), lock(&plans.back)["p1"].failed), (2, 2));
+        assert_eq!(lock(&plans.book).get("p1").unwrap().address.as_deref(), Some("tw-pl"), "not given up");
+        plans.look(true);
+        assert!(lock(&plans.back).contains_key("p1"));
+        // The plan is over: its planner isn't missed any more, and no card says so.
+        plans.change(|b| b.close("p1", None, 9)).unwrap();
+        plans.look(true);
+        assert!(lock(&plans.back).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The user answered every question of a live plan, and the Mac restarted before its planner had the answers:
+    /// nothing else is open there, and still they are for it.
+    #[test]
+    fn a_planner_with_answers_in_its_queue_comes_back_for_them() {
+        let (plans, fake, notes, dir) = live_plans("queued", &["Shop"]);
+        plans.change(|b| b.started("p1", "tw-pl", 6)).unwrap();
+        let stands = |w: &str| drop(lock(&fake.stands).insert("tw-pl".into(), w.into()));
+        lock(&plans.book).seen("p1", "idle", 7);
+        assert!(!plan_of(&plans, "p1").waits_for_word() && plan_of(&plans, "p1").open_findings().next().is_none());
+        *lock(&fake.queued) = vec!["tw-pl".into()];
+        stands("shell");
+        plans.look_at("p1", "tw-pl");
+        assert_eq!((lock(&fake.back).len(), plan_of(&plans, "p1").address.as_deref()), (1, Some("tw-pl")));
+        assert!(notes.lock().unwrap().is_empty(), "it goes on in its own conversation: nothing to say");
+        // An answer just given is in the plan a moment before it is in the queue.
+        let (just, _, _, other) = live_plans("just-answered", &["Shop"]);
+        just.change(|b| b.started("p1", "tw-pl", 6)).unwrap();
+        lock(&just.book).plans[0].word_ms = now();
+        assert!(just.comes_back("p1", "tw-pl"));
+        lock(&just.book).plans[0].word_ms = now() - plans::WORD_COMES_MS;
+        assert!(!just.comes_back("p1", "tw-pl"));
+        let _ = std::fs::remove_dir_all(other);
+        // At rest for hours, it isn't ended as long as they wait; then it is.
+        plans.look_at("p1", "tw-pl");
+        later(&plans, 10 * RESTS_MS);
+        plans.look_at("p1", "tw-pl");
+        assert!(lock(&fake.stopped).is_empty());
+        lock(&fake.queued).clear();
+        plans.look_at("p1", "tw-pl");
+        assert_eq!(*lock(&fake.stopped), ["tw-pl"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_planner_that_begins_anew_is_told_of_once_and_has_its_findings() {
+        let (plans, fake, notes, dir) = live_plans("anew", &["Shop"]);
+        plans.change(|b| b.started("p1", "tw-pl", 6)).unwrap();
+        plans.change(|b| b.finding("p1", "other", "the export has no limit", "", "", "t5", 8).map(|_| b.get("p1").cloned().unwrap())).unwrap();
+        lock(&fake.stands).insert("tw-pl".into(), "shell".into());
+        *lock(&fake.anew) = true;
+        for _ in 0..3 {
+            plans.look_at("p1", "tw-pl");
+        }
+        let said = notes.lock().unwrap().clone();
+        assert!(said.len() == 1 && said[0].starts_with("[plan p1] ") && said[0].contains("(tw-pl)"), "{said:?}");
+        assert!(plan_of(&plans, "p1").open_findings().all(|f| f.planner_ms.is_some()), "its first task lists them: not told again");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_planner_that_ends_again_soon_is_not_started_over_and_over() {
+        let (plans, fake, _, dir) = live_plans("ends-again", &["Shop"]);
+        plans.change(|b| b.started("p1", "tw-pl", 6)).unwrap();
+        *lock(&fake.queued) = vec!["tw-pl".into()];
+        let stands = |w: &str| drop(lock(&fake.stands).insert("tw-pl".into(), w.into()));
+        for n in 1..=3 {
+            stands("shell");
+            plans.look_at("p1", "tw-pl");
+            assert_eq!(lock(&fake.back).len(), n);
+            // It says that it is there, and ends.
+            plans.look_at("p1", "tw-pl");
+            stands("shell");
+            plans.look_at("p1", "tw-pl");
+            assert_eq!(lock(&fake.back).len(), n, "after a pause only");
+            assert_eq!(lock(&plans.back)["p1"].failed, n as u32);
+            lock(&plans.back).get_mut("p1").unwrap().next_ms = 0;
+        }
+        // (Nothing yet, or a question that only its start brings up: on its way, and told of after minutes.)
+        let b = Back { since_ms: 1_000, ..Default::default() };
+        assert_eq!([None, Some("blocked"), Some("idle")].map(|w| b.stands(w, 2_000)), [(false, false), (false, false), (true, false)]);
+        assert_eq!(b.stands(Some("blocked"), 1_000 + crate::brains::STARTING_MS), (false, true));
+        // At one for minutes: its screen is read for what that is.
+        plans.look_at("p1", "tw-pl");
+        stands("blocked");
+        plans.look_at("p1", "tw-pl");
+        assert!(lock(&fake.read).is_empty(), "it was only just started");
+        lock(&plans.back).get_mut("p1").unwrap().since_ms -= crate::brains::STARTING_MS;
+        plans.look_at("p1", "tw-pl");
+        assert_eq!(*lock(&fake.read), ["tw-pl"]);
+        lock(&plans.back).get_mut("p1").unwrap().since_ms += crate::brains::STARTING_MS;
+        stands("idle");
+        // One that stays is no longer watched for it.
+        plans.look_at("p1", "tw-pl");
+        lock(&plans.back).get_mut("p1").unwrap().since_ms -= crate::brains::STARTING_MS;
+        plans.look_at("p1", "tw-pl");
+        assert!(lock(&plans.back).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// After a restart of the Mac every kept shell runs its profile at once: that is no start that failed.
+    #[test]
+    fn a_planner_whose_shell_is_busy_is_looked_at_again_and_nothing_counts() {
+        let (plans, fake, _, dir) = live_plans("busy-shell", &["Shop"]);
+        plans.change(|b| b.started("p1", "tw-pl", 6)).unwrap();
+        *lock(&fake.queued) = vec!["tw-pl".into()];
+        lock(&fake.stands).insert("tw-pl".into(), "shell".into());
+        *lock(&fake.fails) = Some("the shell in tw-pl is busy".into());
+        let mut since: Option<u64> = None;
+        for n in 1..=5 {
+            let before = now();
+            plans.look_at("p1", "tw-pl");
+            let mut back = lock(&plans.back);
+            let b = back.get_mut("p1").unwrap();
+            assert_eq!((lock(&fake.back).len(), b.failed), (n, 0));
+            assert!(b.next_ms >= before + crate::brains::AGAIN_MS && b.next_ms <= now() + crate::brains::AGAIN_MS);
+            assert!(b.waits_ms.is_some() && since.is_none_or(|s| b.waits_ms == Some(s)), "since the first look");
+            // (That was a minute ago.)
+            since = Some(before - 60_000);
+            b.waits_ms = since;
+            b.next_ms = 0;
+        }
+        let told = |failed: u32, since: u64| Back { failed, ..Default::default() }.tells(since, crate::brains::STARTING_MS + 5);
+        assert!(told(0, 5) && !told(0, 6) && told(crate::brains::TELL_AFTER, 6) && !told(crate::brains::TELL_AFTER - 1, 6));
+        // The user runs something there: looked at again within a minute for as long as it runs, however long.
+        for (why, longest) in [("vim runs in tw-pl", 60_000), ("it didn't start", crate::brains::BACKOFF_MAX_MS)] {
+            *lock(&fake.fails) = Some(why.into());
+            (lock(&plans.back).get_mut("p1").unwrap().failed, lock(&plans.back).get_mut("p1").unwrap().next_ms) = (20, 0);
+            let before = now();
+            plans.look_at("p1", "tw-pl");
+            let (failed, next) = { let b = &lock(&plans.back)["p1"]; (b.failed, b.next_ms) };
+            assert!(failed == 21 && next >= before + longest && next <= now() + longest, "{why}: {}", next - before);
+        }
+        *lock(&plans.back) = Default::default();
+        // At its prompt: started, and nothing is left of it. (The three minutes until the user is told count from then
+        // on, not from the end of the minute that it is waited for.)
+        (*lock(&fake.fails), *lock(&fake.waits_ms)) = (None, 40);
+        let before = now();
+        plans.look_at("p1", "tw-pl");
+        let since = lock(&plans.back)["p1"].since_ms;
+        assert!(lock(&plans.back)["p1"].waits_ms.is_none() && lock(&plans.back)["p1"].failed == 0);
+        assert!(since >= before && now() - since >= 40, "since it was begun");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The terminal of a planner that comes up: what each look finds (the last one stays), and the keys pressed there.
+    struct Comes {
+        looks: std::cell::RefCell<Vec<(Value, String)>>,
+        keys: std::cell::RefCell<Vec<&'static str>>,
+        waited: std::cell::Cell<u64>,
+    }
+
+    impl Comes {
+        fn new(looks: &[(Value, &str)]) -> Comes {
+            Comes { looks: std::cell::RefCell::new(looks.iter().map(|(t, s)| (t.clone(), s.to_string())).collect()), keys: Default::default(), waited: Default::default() }
+        }
+    }
+
+    impl Sees for Comes {
+        fn get(&self, _: &str) -> hc::Lookup {
+            hc::Lookup::Found(self.looks.borrow()[0].0.clone())
+        }
+        fn screen(&self, _: &str) -> String {
+            self.looks.borrow()[0].1.clone()
+        }
+        fn press(&self, a: &str, due: &dyn Fn(&str) -> Option<Vec<&'static str>>) {
+            self.keys.borrow_mut().extend(due(&self.screen(a)).unwrap_or_default());
+        }
+        fn sleep(&self, ms: u64) {
+            self.waited.set(self.waited.get() + ms);
+            if self.looks.borrow().len() > 1 {
+                self.looks.borrow_mut().remove(0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_conversation_goes_on_whole_and_nothing_waits_for_the_user() {
+        use brain::inside::tests::{brain, shell, starting};
+        let asks = |on: &str| {
+            let at = |l: &str| if l == on { "❯" } else { " " };
+            format!("  This session is 5d old and 240k tokens.\n\n  {} 1. Resume from summary (instant, recommended)\n  {} 2. Resume full session as-is\n", at("summary"), at("full"))
+        };
+        let h = Comes::new(&[(starting(), ""), (brain("blocked"), &asks("summary")), (brain("blocked"), &asks("full")), (brain("idle"), "")]);
+        assert!(comes(&h, "t1", Some("c-1")).unwrap());
+        assert_eq!(*h.keys.borrow(), ["down", "enter"]);
+        // It says nothing for a minute: on its way still, and not started a second time.
+        let h = Comes::new(&[(starting(), "")]);
+        assert!(comes(&h, "t1", Some("c-1")).unwrap() && h.keys.borrow().is_empty() && h.waited.get() >= COMES_MS);
+        // It ended, and doesn't say that its conversation is missing: that is kept.
+        let h = Comes::new(&[(starting(), ""), (shell(), "error: the update is not finished")]);
+        assert!(comes(&h, "t1", Some("c-1")).unwrap_err().to_string().contains("ended as soon as it was started"));
+    }
+
+    #[test]
+    fn a_planner_begins_anew_only_when_its_conversation_is_gone() {
+        use brain::inside::tests::{brain, shell, starting};
+        let tries = |looks: &[(Value, &str)], id: Option<&str>| {
+            let (h, starts) = (Comes::new(looks), std::cell::RefCell::new(vec![]));
+            let r = back_with(&|id| Ok(starts.borrow_mut().push(id.map(String::from))), &h, "t1", id).map_err(|e| e.to_string());
+            (r, starts.into_inner())
+        };
+        let own = Some("c-1".to_string());
+        assert_eq!(tries(&[(starting(), ""), (brain("idle"), "")], Some("c-1")), (Ok(true), vec![own.clone()]));
+        // (Broken by a narrow terminal.)
+        let gone = "No conversation found with ses\nsion ID: c-1\n➜  p1";
+        assert_eq!(tries(&[(shell(), gone), (starting(), gone), (brain("idle"), "")], Some("c-1")).1, [own.clone(), None], "in the same terminal, with its first task");
+        assert_eq!(tries(&[(shell(), "No conversation found with session ID: c-2")], Some("c-1")).1, [own.clone()], "another's");
+        // It says so and ends before anybody saw it run: the start itself comes to nothing.
+        let quick = |screen: &str, e: fn() -> anyhow::Error| {
+            let (h, starts) = (Comes::new(&[(shell(), screen), (brain("idle"), "")]), std::cell::RefCell::new(vec![]));
+            let start = |id: Option<&str>| {
+                starts.borrow_mut().push(id.map(String::from));
+                if id.is_some() { Err(e()) } else { Ok(h.sleep(1)) }
+            };
+            let r = back_with(&start, &h, "t1", Some("c-1"));
+            (r.is_ok_and(|own| !own), starts.into_inner().len())
+        };
+        assert_eq!(quick(gone, || anyhow::anyhow!("it ended as soon as it was started")), (true, 2));
+        assert_eq!(quick("Killed: 9", || anyhow::anyhow!("it ended as soon as it was started")), (false, 1));
+        assert_eq!(quick(gone, || brain::start::NotYet::new("the shell is busy").into()), (false, 1), "nothing was typed: what stands there is from before");
+        assert_eq!(quick(gone, || brain::start::Theirs("vim runs there".into()).into()), (false, 1), "nor over what the user runs");
+        let (r, starts) = tries(&[(shell(), "Killed: 9")], Some("c-1"));
+        assert!(r.is_err() && starts == [own], "for another reason: it is tried again with its conversation");
+        assert_eq!(tries(&[(brain("idle"), "")], None), (Ok(false), vec![None]));
+        let p = Plan { id: "p1".into(), version: 7, ..Default::default() };
+        assert!(anew_note(&p, "t1").starts_with("[plan p1] ") && anew_note(&p, "t1").contains("version 7"));
+    }
+
+    #[test]
+    fn a_new_planner_never_ends_what_the_user_runs_in_its_terminal() {
+        let (plans, fake, _, dir) = live_plans("users", &["Shop"]);
+        let name = plans::planner_name("p1");
+        lock(&fake.stands).insert(name.clone(), "runs vim".into());
+        let p = lock(&plans.book).get("p1").cloned().unwrap();
+        plans.start_planner(&p, &[]);
+        assert!(fake.started().is_empty() && lock(&fake.stopped).is_empty());
+        assert!(lock(&plans.book).get("p1").unwrap().tries.why.contains("vim runs in its terminal"));
+        // A shell only: it makes room, as a planner that has ended does.
+        lock(&fake.stands).insert(name.clone(), "shell".into());
+        plans.start_planner(&p, &[]);
+        assert_eq!((fake.started(), lock(&fake.stopped).clone()), (vec!["p1".to_string()], vec![name]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_planner_started_again_goes_on_with_its_conversation() {
+        let t = |id: &str| json!({ "address": "t1", "labels": { "tower.session": id } });
+        let argv = || ["env", "TOWER_PLAN=p1", "claude", "-n", "x", "Read instructions.md; `it's` all there"].map(String::from).to_vec();
+        assert_eq!(conversation_of(&t("c-1"), None).as_deref(), Some("c-1"));
+        assert_eq!(conversation_of(&t("c-1"), Some("/nonexistent/c-1.jsonl")), None, "its file is gone: a new one");
+        assert_eq!(conversation_of(&json!({ "address": "t1" }), None), None);
+        assert_eq!(with_conversation(argv(), Some("c-1"))[2..], ["claude", "-n", "x", "--resume", "c-1"]);
+        assert_eq!(with_conversation(argv(), None), argv());
+        // Its first task, typed into a shell, is one word there: nothing of it is run.
+        let run = |dir: &str, argv: &[&str]| {
+            let line = planner_line(dir, &argv.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+            let out = std::process::Command::new("/bin/sh").args(["-c", &format!("{line}\nprintf ' (the shell is there)'")]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        assert_eq!(run("/tmp", &["printf", "%s", "two\nlines, `echo ran` $(echo ran) it's"]), "two\nlines, `echo ran` $(echo ran) it's", "and the shell ends with it");
+        // One that fails leaves the shell, and with it what waits for the planner.
+        assert_eq!(run("/tmp", &["false"]), " (the shell is there)");
+        assert_eq!(run("/nonexistent", &["printf", "ran"]), " (the shell is there)");
+        // It is told to go on only when it was at something.
+        let mut p = Plan { id: "p1".into(), status: plans::Status::Ready, ..Default::default() };
+        assert!(goes_on(&p).is_none());
+        p.status = plans::Status::Writing;
+        assert!(goes_on(&p).is_some_and(|n| n.starts_with("[plan p1] ")));
     }
 
     /// Waits for `f`: what runs on a thread of its own.
@@ -3268,14 +3819,164 @@ fn planner_run_args(p: &Plan, argv: &[String], shell: &str) -> Vec<String> {
     crate::brain::hc_run_args(&plans::planner_name(&p.id), &p.dir, argv, &labels, shell)
 }
 
-fn run_planner(p: &Plan) -> Result<String> {
+/// The command line of `p`'s planner, its folder written first; `env`: more
+/// for its environment. Its first task is the last word.
+fn planner_argv(p: &Plan, env: &[(String, String)]) -> Result<Vec<String>> {
     let cfg = config::Config::live();
     let tower = config::tower_bin().display().to_string();
     plans::write_folder(p, &tower)?;
     // Its own account when it was given one, else the first not at its limit.
     let account = planner_account(p, &crate::accounts::list().unwrap_or_default());
     let cca = crate::accounts::cca_bin().map(|c| c.to_string_lossy().into_owned());
-    let argv = plans::argv(p, &cfg, cca.as_deref().filter(|_| account.is_some()), account.as_deref(), &tower, &plans::tower_env())?;
+    plans::argv(p, &cfg, cca.as_deref().filter(|_| account.is_some()), account.as_deref(), &tower, &[plans::tower_env(), env.to_vec()].concat())
+}
+
+/// Starts `p`'s planner again in `address`, where Herdr kept only a shell:
+/// with the conversation it had there, else as a new one with the plan's
+/// first task. Whether it goes on in its own.
+fn planner_back(p: &Plan, address: &str) -> Result<bool> {
+    let hc::Lookup::Found(t) = hc::lookup(address) else { bail!("its terminal ({address}) isn't there") };
+    let _alone = brain::start::alone(hc::name(&t).unwrap_or(address))?;
+    let conversation = conversation_of(&t, super::sessions::registry().get(address).map(|s| s.transcript).as_deref());
+    // (It may go on under another account than it began on.)
+    let (k, v) = crate::accounts::NO_ACCOUNT_DIALOG.split_once('=').unwrap_or_default();
+    let argv = planner_argv(p, &[(k.into(), v.into())])?;
+    let none = || bail!("its terminal ({address}) isn't there");
+    let start = |id: Option<&str>| brain::start::start(&brain::start::Real { make: &none }, address, &planner_line(&p.dir, &with_conversation(argv.clone(), id))).map(|_| ());
+    back_with(&start, &Herdrs, address, conversation.as_deref())
+}
+
+/// What is typed into the shell a planner's terminal was left with. Not in
+/// the shell's place, as a session's is (`failover::resume_line`): Herdr ends
+/// a terminal whose program ends, and one that fails at its start would take
+/// along what waits in the queue for it. Only a planner that ends well ends it.
+fn planner_line(dir: &str, argv: &[String]) -> String {
+    let cmd = argv.iter().map(|a| crate::reopen::quote(a)).collect::<Vec<_>>().join(" ");
+    format!("cd {} && {cmd} && exit", crate::reopen::quote(dir))
+}
+
+/// `start`s a planner with `conversation`, and as a new one when Claude Code
+/// says that there is none: only then, for one that ends for another reason
+/// has its conversation still. Whether it goes on in its own.
+fn back_with(start: &dyn Fn(Option<&str>) -> Result<()>, h: &dyn Sees, address: &str, conversation: Option<&str>) -> Result<bool> {
+    if let Some(id) = conversation {
+        let up = match start(Some(id)) {
+            // (It says so and ends in less than a second: over before anybody saw it run.)
+            Err(e) if !brain::start::not_typed(&e) && no_conversation(&h.screen(address), id) => false,
+            r => r.and_then(|()| comes(h, address, Some(id)))?,
+        };
+        if up {
+            return Ok(true);
+        }
+        eprintln!("[plans] {address}: Claude Code has no conversation {id}: a new one");
+    }
+    start(None)?;
+    comes(h, address, None)?;
+    Ok(false)
+}
+
+/// The terminal of a planner that comes up: Herdr's, or a test's.
+trait Sees {
+    fn get(&self, address: &str) -> hc::Lookup;
+    fn screen(&self, address: &str) -> String;
+    /// Presses what `due` finds on its screen, once nobody else is at it.
+    fn press(&self, address: &str, due: &dyn Fn(&str) -> Option<Vec<&'static str>>);
+    fn sleep(&self, ms: u64);
+}
+
+struct Herdrs;
+
+impl Sees for Herdrs {
+    fn get(&self, address: &str) -> hc::Lookup {
+        hc::lookup(address)
+    }
+
+    fn screen(&self, address: &str) -> String {
+        hc::run(&["read", address]).ok().filter(|o| o.code == 0).map(|o| o.stdout).unwrap_or_default()
+    }
+
+    fn press(&self, address: &str, due: &dyn Fn(&str) -> Option<Vec<&'static str>>) {
+        // (Not free yet: at the next look.)
+        let Ok(_typing) = hc::typing_within(address, hc::SOON) else { return };
+        if let Ok(Some(keys)) = hc::once_free(address, hc::SOON, due) {
+            let _ = hc::run(&[&["keys", address][..], &keys].concat());
+        }
+    }
+
+    fn sleep(&self, ms: u64) {
+        thread::sleep(Duration::from_millis(ms));
+    }
+}
+
+/// How long a planner that is started again is waited for.
+const COMES_MS: u64 = 60_000;
+
+/// Waits for the planner just started in `address` to say how it stands, and
+/// answers what Claude Code asks only because it is started again: the folder
+/// is the tower's own, and a long conversation goes on whole, not from a
+/// summary. (One that takes longer is still on its way: `came_up`.) False:
+/// Claude Code has no conversation `id`. An error: it ended for another reason.
+fn comes(h: &dyn Sees, address: &str, id: Option<&str>) -> Result<bool> {
+    let due = |screen: &str| crate::restart::resume_key(screen).map(|k| vec![k]).or_else(|| brain::trust_keys(screen, true));
+    let mut waited = 0;
+    while waited < COMES_MS {
+        match h.get(address) {
+            hc::Lookup::Found(t) if brain::inside::inside(&t).absent() == Some(true) => {
+                if id.is_some_and(|id| no_conversation(&h.screen(address), id)) {
+                    return Ok(false);
+                }
+                bail!("it ended as soon as it was started (`hc read {address}` shows what it said)");
+            }
+            hc::Lookup::Found(t) if hc::status_word(&t).is_some_and(|w| w != "blocked") => return Ok(true),
+            hc::Lookup::Gone => bail!("its terminal ({address}) ended as it started"),
+            _ => h.press(address, &due),
+        }
+        h.sleep(700);
+        waited += 700;
+    }
+    Ok(true)
+}
+
+/// Claude Code said that it has no conversation `id` (it ends then). A narrow terminal breaks the line anywhere.
+fn no_conversation(screen: &str, id: &str) -> bool {
+    let run = |s: &str| s.split_whitespace().collect::<String>();
+    run(screen).contains(&run(&format!("No conversation found with session ID: {id}")))
+}
+
+/// What the main tower hears of a planner that began anew.
+fn anew_note(p: &Plan, address: &str) -> String {
+    format!(
+        "[plan {}] After a restart its planner ({address}) couldn't go on in its conversation: Claude Code doesn't have that any more. A new one started in the same terminal, with the plan as it stands (version {}); what waited for it goes in still. Nothing for you to do; tell the user if they talked something over with the planner that isn't in the plan.",
+        p.id, p.version
+    )
+}
+
+/// The conversation a planner had in the terminal `t`, when it can be resumed
+/// (`transcript`: its file, when the tower knows it).
+fn conversation_of(t: &Value, transcript: Option<&str>) -> Option<String> {
+    let id = t["labels"][crate::reopen::LABEL_SESSION].as_str().map(str::trim).filter(|s| !s.is_empty())?;
+    transcript.filter(|f| !f.is_empty()).is_none_or(|f| std::path::Path::new(f).exists()).then(|| id.to_string())
+}
+
+/// A planner's command line that goes on with a conversation, instead of its first task.
+fn with_conversation(mut argv: Vec<String>, conversation: Option<&str>) -> Vec<String> {
+    if let Some(id) = conversation {
+        argv.pop();
+        argv.extend(["--resume".into(), id.into()]);
+    }
+    argv
+}
+
+/// What a planner that was in the middle of something hears as it is started
+/// again (None: it only waited).
+fn goes_on(p: &Plan) -> Option<String> {
+    let had = p.findings.iter().any(|f| f.revision.is_none() && f.planner_ms.is_some());
+    (p.status == plans::Status::Writing || had)
+        .then(|| format!("[plan {}] Herdr was restarted, and you were started again in this conversation. Go on where you stopped; if you were done, say so in a line.", p.id))
+}
+
+fn run_planner(p: &Plan) -> Result<String> {
+    let argv = planner_argv(p, &[])?;
     let args = planner_run_args(p, &argv, &crate::accounts::login_shell());
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = hc::run(&args)?;

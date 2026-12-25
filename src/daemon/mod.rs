@@ -210,10 +210,18 @@ pub fn run() -> Result<()> {
         });
     }
     // An answer no session is there for: the tower that raised its card hears so, else its space's.
-    decisions.on_nobody(|name, d, note| name.map_or_else(|| brains::note(d.space.as_deref(), note, true), |name| brains::note_named(name, note)));
+    // (Only one that is there now: "it is yours to act on" waits for none that may never come back. Where no tower
+    // runs at all it is kept for the space's, or the main one.)
+    decisions.on_nobody(|name, d, note| match name {
+        Some(name) => brains::note_now(name, note),
+        None => {
+            let waits = format!("Your answer to \"{}\" waits: no tower runs to act on it. It gets it once it does: start it with tower up.", crate::gist::cut_at_word(d.title.trim(), 100));
+            brains::note_theirs(d.space.as_deref(), note, true, &waits)
+        }
+    });
     decisions.start();
     // Words that were being read when the daemon stopped: nobody reads them on, so their cards stay open.
-    askback::resume(&decisions, |space, text| brains::note(space, text, true));
+    askback::resume(&decisions, |space, text| brains::note_theirs(space, text, true, askback::WAITS));
 
     let listener = UnixListener::bind(&sock).with_context(|| format!("listening on {}", sock.display()))?;
     eprintln!("[tower] ready on {} (mode {})", sock.display(), cfg.mode);
@@ -1176,8 +1184,11 @@ impl Daemon {
                 }
                 timing::start("asked");
                 // Asked in a space's view: its own brain's, when it has one that can take it.
-                if let Err(e) = stt::deliver_to(&self.shared, &self.mouth, &text, ack_delay(&self.cfg), None, "mac", space.as_deref(), false) {
-                    return Response::err(brain::spoken_error(&format!("{e:#}")));
+                match stt::deliver_to(&self.shared, &self.mouth, &text, ack_delay(&self.cfg), None, "mac", space.as_deref(), false) {
+                    Ok(None) => {}
+                    // No tower runs: it is kept, and whoever asked hears so.
+                    Ok(Some(kept)) => return Response { ok: true, error: None, state: Some(serde_json::json!({ "kept": kept })) },
+                    Err(e) => return Response::err(brain::spoken_error(&format!("{e:#}"))),
                 }
             }
             Request::Withdraw { at } => {
@@ -1988,7 +1999,7 @@ impl Daemon {
         let me = self.clone();
         let hands = askback::Hands {
             reads: askback::model(),
-            ask: Box::new(|space, text| brains::note(space, text, true)),
+            ask: Box::new(|space, text| brains::note_theirs(space, text, true, askback::WAITS)),
             carry: Arc::new(move |id, body| me.decide_now(id, body, submit)),
         };
         askback::given(&self.decisions, &self.asks, target, body, submit, hands)

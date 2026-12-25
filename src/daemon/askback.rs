@@ -237,6 +237,9 @@ pub fn instead<T>(d: &Decisions, id: &str, body: &Value, submit: bool, answer: i
     done
 }
 
+/// What the user hears when no tower comes for a question of theirs.
+pub const WAITS: &str = "What you asked on a card waits: no tower runs to answer it. It gets it once it does: start it with tower up.";
+
 /// Asks the tower of the card's space what was typed on `card` at `at`. If it can't be reached, the card says so.
 fn hand_on(d: &Decisions, card: &Decision, at: u64, ask: &Asks) {
     let Some(asked) = card.asked_back.iter().find(|a| a.at_ms == at) else { return };

@@ -752,6 +752,16 @@ pub fn transcript_questions(jsonl: &str) -> Option<Vec<Tab>> {
 /// The transcript file of the `claude` running as `pid` (its config
 /// folder's `sessions/<pid>.json` names it).
 pub fn transcript_path_of(pid: u32) -> Option<std::path::PathBuf> {
+    transcript_of_process(pid, false)
+}
+
+/// `transcript_path_of`, or where it will be: a conversation has none before
+/// its first prompt.
+pub fn transcript_path_to_be(pid: u32) -> Option<std::path::PathBuf> {
+    transcript_of_process(pid, true)
+}
+
+fn transcript_of_process(pid: u32, to_be: bool) -> Option<std::path::PathBuf> {
     let home = dirs::home_dir()?;
     let mut roots = vec![home.join(".claude")];
     if let Some(dir) = config_dir_of(pid) {
@@ -765,12 +775,15 @@ pub fn transcript_path_of(pid: u32) -> Option<std::path::PathBuf> {
         let escaped: String = cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
         let direct = root.join("projects").join(&escaped).join(format!("{sid}.jsonl"));
         let path = if direct.exists() {
-            Some(direct)
+            Some(direct.clone())
         } else {
             std::fs::read_dir(root.join("projects")).ok()?.flatten().map(|d| d.path().join(format!("{sid}.jsonl"))).find(|p| p.exists())
         };
         if path.is_some() {
             return path;
+        }
+        if to_be {
+            return Some(direct);
         }
     }
     None

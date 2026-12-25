@@ -608,7 +608,7 @@ pub fn cmd_model(model: Option<String>, effort: Option<String>, restart: bool, a
         if restart {
             // The voice isn't running: the main brain here and now; the spaces' own when it starts.
             let stopped = stop_space_brains();
-            let main = crate::hc::is_live(brain::NAME);
+            let main = brain::is_up(brain::NAME);
             if main {
                 brain::stop(brain::NAME);
                 brain::launch(&cfg, &cfg.brain)?;
@@ -660,6 +660,13 @@ pub fn backoff_ms(tries: u32) -> u64 {
     (15_000u64 << tries.saturating_sub(1).min(10)).min(BACKOFF_MAX_MS)
 }
 
+/// How long until a terminal is looked at again where the user runs something
+/// (`brain::start::Theirs`), after `looks` at it. A look types nothing, and the
+/// brain is to be back soon after that is over: a minute at most.
+pub fn look_again_ms(looks: u32) -> u64 {
+    backoff_ms(looks).min(60_000)
+}
+
 /// What the tower keeps about a space's brain between looks.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Life {
@@ -696,6 +703,30 @@ pub struct SpaceNow {
 pub enum Do {
     Start(String),
     Stop { space: String, why: &'static str },
+}
+
+/// A terminal of a space's own brain that is only a shell (Herdr kept it).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Shell {
+    pub name: String,
+    /// Its space has a live session, and is due a brain: it is started there again.
+    pub wanted: bool,
+    /// Its space is closed, or no space has one.
+    pub over: bool,
+}
+
+/// The shells no brain is started in again: they end as a brain there would
+/// have (`step`). `since`: since when each has stood without need.
+pub fn leftovers(since: &mut BTreeMap<String, u64>, shells: &[Shell], now: u64) -> Vec<String> {
+    since.retain(|n, _| shells.iter().any(|s| s.name == *n && !s.wanted));
+    let mut out = vec![];
+    for s in shells.iter().filter(|s| !s.wanted) {
+        let from = *since.entry(s.name.clone()).or_insert(now);
+        if s.over || now.saturating_sub(from) >= IDLE_GRACE_MS {
+            out.push(s.name.clone());
+        }
+    }
+    out
 }
 
 /// One look at every space: which brains to start and which to stop.
@@ -776,6 +807,120 @@ pub struct Known {
     /// What its terminal was started with (`hc get`'s `argv`, not its
     /// agent's own): in the user's login shell, or not (`old_start`).
     pub launched: Vec<String>,
+    /// Its terminal stands, and no agent of it runs there: a shell that Herdr
+    /// kept, or what the user runs in one (`brain::inside`). Not `live` then.
+    pub empty: bool,
+    /// Its terminal's own process, and the shell its agent was last seen to
+    /// run under, when it was started in one by hand.
+    pub pid: Option<u64>,
+    pub under: Option<u64>,
+}
+
+impl Known {
+    /// Somebody started it by hand in the shell that stands there, and ended
+    /// it: nothing was lost, and it isn't started again by itself.
+    pub fn left(&self) -> bool {
+        self.empty && self.pid.is_some() && self.under == self.pid
+    }
+}
+
+/// Whether the main brain is started again now: its terminal stands without
+/// it. One that was never started here, or was stopped, has no terminal, and
+/// stays off (`tower up --no-brain`, `tower down`).
+pub fn main_due(life: &mut Life, main: Option<&Known>, now: u64) -> bool {
+    let Some(k) = main else {
+        *life = Life::default();
+        return false;
+    };
+    if k.live {
+        if now.saturating_sub(*life.up_since_ms.get_or_insert(now)) >= STEADY_MS {
+            (life.tries, life.next_try_ms) = (0, 0);
+        }
+        return false;
+    }
+    life.up_since_ms = None;
+    if !k.empty || k.left() || now < life.next_try_ms {
+        return false;
+    }
+    life.tries += 1;
+    life.next_try_ms = now + backoff_ms(life.tries);
+    true
+}
+
+/// After how many tries in a row that came to nothing the user is told.
+pub const TELL_AFTER: u32 = 3;
+/// When a shell that was busy is looked at again.
+pub const AGAIN_MS: u64 = 5_000;
+/// How long a brain may be on its way up before the user is told.
+pub const STARTING_MS: u64 = 3 * 60_000;
+
+/// A brain that should run and doesn't.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Down {
+    pub name: String,
+    pub space: Option<String>,
+    pub why: String,
+    /// The terminal where something waits for an answer: the card says what
+    /// (`brain::stuck_at`).
+    pub at: Option<String>,
+    /// The terminal where something of the user's may stand at the prompt:
+    /// it is started there on their word (`START`).
+    pub left: Option<String>,
+}
+
+/// What the user hears of a shell that isn't at its empty prompt, before why (`NotYet`).
+pub const NOT_TYPED: &str = "nothing is typed there";
+
+/// What the card's button says that has one started, before its terminal:
+/// `daemon::brains::start_here`.
+pub const START: &str = "brains:start:";
+
+/// The one card about all of them.
+pub fn down_card(all: &[Down]) -> Option<crate::failover::Card> {
+    let who = |d: &Down| match (&d.space, crate::plans::is_planner(&d.name)) {
+        (_, true) => format!("the planner {}", d.name),
+        (Some(s), _) => format!("{s}'s own tower ({})", d.name),
+        (None, _) => format!("the main tower ({})", d.name),
+    };
+    let title = match all {
+        [] => return None,
+        [one] => {
+            let w = who(one);
+            format!("{}{} doesn't start", w[..1].to_uppercase(), &w[1..])
+        }
+        _ => format!("{} of the tower's own agents don't start", all.len()),
+    };
+    let list: Vec<String> = all.iter().map(|d| format!("- {}: {}", who(d), d.why)).collect();
+    let detail = format!(
+        "{}\n\nWhat is meant for them is kept, and goes in once they run. The tower goes on trying, less and less often. `tower up` starts the main one at once, and `hc read <name>` shows what stands in its terminal.",
+        list.join("\n")
+    );
+    let starts = all.iter().filter_map(|d| {
+        let terminal = d.left.as_ref()?;
+        Some((format!("Start {} there", who(d)), format!("a line that stands at the prompt in {terminal} is thrown away, not run"), format!("{START}{terminal}"), false))
+    });
+    let noted = ("Noted".into(), "nothing is sent; this card goes by itself once they run".into(), "brains:noted".into(), false);
+    Some(crate::failover::Card { title, detail, options: starts.chain([noted]).collect() })
+}
+
+/// What the buttons say of words of the user's that may be in already, before
+/// when they said them: send them again, or leave it.
+pub const AGAIN: &str = "brains:again:";
+pub const LEAVE: &str = "brains:leave:";
+
+/// The card for words of the user's (`said`, `when`) that were being handed
+/// to `brain` as the daemon stopped, where nobody can tell whether it has
+/// them: sent twice they may be done twice.
+pub fn unsure_card(brain: &str, said: &str, when: &str, at_ms: u64) -> crate::failover::Card {
+    let who = if brain == crate::brain::name() { "The main tower".to_string() } else { format!("The tower {brain}") };
+    crate::failover::Card {
+        title: format!("{who} may not have what you said {when}"),
+        detail: format!("The tower's daemon stopped as this was handed over, and nobody can tell whether it went in:\n\n{said}\n\nIt isn't sent again by itself: if it did go in, it may be done twice."),
+        options: vec![
+            ("Send it again".into(), "it goes in once more, with a remark that it may be there already".into(), format!("{AGAIN}{at_ms}"), false),
+            ("Leave it".into(), "it isn't sent again".into(), format!("{LEAVE}{at_ms}"), false),
+        ],
+    }
 }
 
 impl Known {
@@ -1164,6 +1309,64 @@ mod tests {
     }
 
     #[test]
+    fn the_main_brain_is_started_again_where_only_its_terminal_is_left() {
+        let k = |live: bool, empty: bool| Known { name: "tower".into(), address: "t1".into(), live, empty, pid: Some(7), ..Default::default() };
+        let (mut life, t0) = (Life::default(), 1_000_000);
+        // Never started, or stopped: it has no terminal, and stays off.
+        assert!(!main_due(&mut life, None, t0));
+        // It runs, or is on its way up.
+        assert!(!main_due(&mut life, Some(&k(true, false)), t0));
+        // A shell stands there: at once, then with longer and longer pauses.
+        let shell = k(false, true);
+        assert!(main_due(&mut life, Some(&shell), t0 + 1));
+        assert!(!main_due(&mut life, Some(&shell), t0 + 2), "one try at a time");
+        assert!(main_due(&mut life, Some(&shell), t0 + 1 + backoff_ms(1)));
+        assert!(!main_due(&mut life, Some(&shell), t0 + 1 + backoff_ms(1) + backoff_ms(1)));
+        assert_eq!(life.tries, 2);
+        // Up, but not for long: the next pause isn't the first again. Once it has lasted, it is.
+        let up = t0 + 100_000;
+        assert!(!main_due(&mut life, Some(&k(true, false)), up) && life.tries == 2);
+        assert!(!main_due(&mut life, Some(&k(true, false)), up + STEADY_MS) && life.tries == 0);
+        // Its terminal ended with it: as it was ended.
+        assert!(!main_due(&mut life, Some(&k(false, false)), up + STEADY_MS + 1));
+        // Started by hand in that very shell, and ended there: the user's doing.
+        let left = Known { under: Some(7), ..shell.clone() };
+        assert!(left.left() && !main_due(&mut life, Some(&left), up + STEADY_MS + 2));
+        // Herdr lost that shell too, and put another there.
+        assert!(main_due(&mut life, Some(&Known { pid: Some(8), ..left }), up + STEADY_MS + 3));
+    }
+
+    #[test]
+    fn a_shell_of_a_space_that_needs_no_tower_ends_as_its_tower_would() {
+        let s = |wanted: bool, over: bool| [Shell { name: "tower-shop".into(), wanted, over }];
+        let (mut since, none) = (BTreeMap::new(), Vec::<String>::new());
+        // Its space has sessions: the brain is started there. None yet: a while.
+        assert_eq!(leftovers(&mut since, &s(true, false), 5), none);
+        assert_eq!(leftovers(&mut since, &s(false, false), 10), none);
+        assert_eq!(leftovers(&mut since, &s(false, false), 9 + IDLE_GRACE_MS), none);
+        // A session came back meanwhile: counted anew.
+        assert_eq!(leftovers(&mut since, &s(true, false), 10 + IDLE_GRACE_MS), none);
+        assert_eq!(leftovers(&mut since, &s(false, false), 11 + IDLE_GRACE_MS), none);
+        assert_eq!(leftovers(&mut since, &s(false, false), 11 + 2 * IDLE_GRACE_MS), ["tower-shop"]);
+        // Closed: at once.
+        assert_eq!(leftovers(&mut BTreeMap::new(), &s(false, true), 5), ["tower-shop"]);
+        assert!(leftovers(&mut since, &[], 6).is_empty() && since.is_empty());
+    }
+
+    #[test]
+    fn one_card_names_every_tower_that_does_not_start() {
+        let d = |name: &str, space: Option<&str>, why: &str| Down { name: name.into(), space: space.map(String::from), why: why.into(), at: None, left: None };
+        assert!(down_card(&[]).is_none());
+        let one = down_card(&[d("tower", None, "vim runs in its terminal (t1)")]).unwrap();
+        assert_eq!(one.title, "The main tower (tower) doesn't start");
+        assert!(one.detail.contains("vim runs in its terminal (t1)") && one.detail.contains("is kept"));
+        let more = down_card(&[d("tower", None, "a"), d("tower-shop", Some("Shop"), "b"), d("tower-planner-p3", None, "c")]).unwrap();
+        assert_eq!(more.title, "3 of the tower's own agents don't start");
+        assert!(more.detail.contains("Shop's own tower (tower-shop): b") && more.detail.contains("the planner tower-planner-p3: c"));
+        assert_eq!(more.options.len(), 1);
+    }
+
+    #[test]
     fn a_closed_archived_or_vanished_space_loses_its_brain_at_once() {
         let mut lives = BTreeMap::new();
         let t0 = 1_000_000;
@@ -1217,6 +1420,7 @@ mod tests {
 
     #[test]
     fn a_brain_that_keeps_dying_is_started_later_each_time() {
+        assert_eq!([1, 2, 3, 4, 5, 20].map(look_again_ms), [15_000, 30_000, 60_000, 60_000, 60_000, 60_000]);
         assert_eq!([1, 2, 3, 4, 5, 6, 7, 20].map(backoff_ms), [15_000, 30_000, 60_000, 120_000, 240_000, 480_000, BACKOFF_MAX_MS, BACKOFF_MAX_MS]);
         let mut lives = BTreeMap::new();
         let shop = [("Shop", space(1))];
