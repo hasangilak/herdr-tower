@@ -34,6 +34,8 @@ screen (`hc read`) and finds the dialog at the bottom:
 |---|---|---|
 | Claude Code questions | the tab bar `←  ☐ Database  ☒ Features  ✔ Submit  →` (one question: ` ☐ Color`) | `claude-ask` |
 | … its review tab | `Review your answers` | `claude-ask`, `submit_state: review` |
+| … since 2.1.355 | the tabs in one line under a rule, `Ask  Database ✔   Features   Submit` (one question: `Ask · Color`) | `claude-ask` |
+| … its review tab | `Database:  Postgres` for each tab over `Submit answers` and `Cancel` | `claude-ask`, `submit_state: review` |
 | Claude Code permission | `Do you want to …?` with options right under it: `Do you want to proceed?` (a command), `Do you want to make this edit to x.md?`, `Do you want to create x.md?` (a file) | `claude-permission`, with `target` (Herdr's line in full: `Update: /path`) |
 | Claude Code plan | `Would you like to proceed?` under the plan | `claude-plan` |
 | Codex approval | `Would you like to run the following command?` | `codex-menu` |
@@ -45,7 +47,42 @@ reads the session's **transcript** (`~/.claude/sessions/<pid>.json` names it;
 the account's config folder for other accounts): the last `AskUserQuestion`
 call without an answer has every question, option and the multi-choice flag
 exactly (`exact: true`). Without it, the other tabs are known only by title
-until visited.
+until visited. A call is open until its answer is there, or until its session
+went on without one (its next message, its next prompt).
+
+**That it is a question** is known before a word of the screen is read
+(`claudes_dialog`): from that open call, and from Herdr's `kind: question`
+(its hook heard Claude Code ask for `AskUserQuestion`). The screen only says
+where the dialog stands, and that it is still that one (`asked_on`): the
+question and options it shows must be those of one tab, the titles over them
+those of the call. So a question never becomes a permission, however its dialog
+looks:
+
+| Open call | On the screen | The set |
+|---|---|---|
+| yes | the call's dialog, in a look the tower knows | all tabs, answered from here |
+| yes | anything else | all tabs with `cut`, the user's, `why`: it can only be answered in the session. Nothing is typed |
+| yes | a permission's or plan's prompt with other words than its questions, and Herdr doesn't say `question` | that prompt |
+| yes, and a command of its message waits too | a prompt in any look, and Herdr says `permission` | that prompt: the command comes first |
+| yes | a side question's panel | none, as for any prompt behind one |
+| no, and Herdr says `question` | a dialog of Claude's questions | what shows of it, until the transcript has the call |
+| no, and Herdr says `question` | anything else | none: looked at again, and the `blocked` card says what it asks |
+
+A dialog that just came up is looked at up to ten times (about eight seconds)
+before it counts as one that can only be answered in the session, so a slow
+screen doesn't take a question from the brain. One that could be matched once
+stays as it was when a later look misses it, and an answer looks again before
+it gives up. On the Mac a card of that kind shows every question with its
+options as text and one button, "Open the session"; as soon as the screen can
+be matched, it is a card like any other.
+
+The look since 2.1.355 (`src/questions/dialog.rs`) wraps its tabs and its
+footer in a narrow window. In a low one it hides options (`↓ 2.`, `+2 more
+options`) and, over a long question, its start with the tabs (`↑ 3 more
+lines`): the question is found by its end and its options then, and which other
+tabs are answered stays as it was known. A choice made before has a `✔` behind
+it. Fixtures: `claude-dialog-*`, from sealed runs of Claude Code 2.1.358 with
+made-up questions.
 
 A dialog it doesn't know by its question is a question set too, when the
 screen ends on a menu: numbered options, one under the cursor, and `Esc to
@@ -183,7 +220,7 @@ prompt once more before they go in.
   "status": "open",                // open | answering | answered | failed
   "error": null,                   // why answering stopped
   "exact": true,
-  "cut": true,                     // only a part of the prompt is on its screen; left out otherwise
+  "cut": true,                     // only a part of the prompt is on its screen; of a claude-ask: it is answered in the session only; left out otherwise
   "at_ms": 1794171202515
 }
 ```
@@ -817,6 +854,23 @@ key:
 4. Submit: to the review tab; it must not warn that a question is
    unanswered, and must show every answer given; then "Submit answers".
    Never blind: anything else stops it.
+
+   The look since 2.1.355 takes keys in another way. On the row for own words
+   ("Type something else") every key but Up, Down and Enter is typed, also while
+   it is empty, and neither from there nor from `Next` do Left and Right go to
+   another tab: the cursor goes up to an option first. Words that stand there
+   already may be the user's: nothing is typed behind them, also when they came
+   there while the tower was on its way to that row. The pasted words are
+   ticked at once. On the review tab a number sends at once, so it takes Enter,
+   with the cursor on "Submit answers", after each tab's own line was held
+   against its answer: every option that was chosen, all of the user's own words,
+   and nothing else (`just_that`; emoji and such are left out of it, a terminal
+   may draw them in another way; among several choices one with a comma or a
+   quotation mark stands there as a JSON string). Else nothing is sent, and the card says what
+   the review shows. One question of several choices has no review tab: `Submit`
+   under its options, once the ticks and the words that are in sight are as
+   wanted. In a low window the cursor walks to an option that is out of sight
+   before it is chosen.
 5. Menus (permission, plan, Codex): the option's number, and Enter if the
    number only moved the cursor; done when the prompt is gone. Claude Code's
    permission prompt takes the number at once, so one that still shows is
@@ -831,6 +885,16 @@ answered there, `"answers": []` with `submit` only submits. The tower never
 answers a dialog itself (`auto`) once the user is in it (a tab answered
 there, or the dialog on another tab than it opened on): it becomes the
 user's card, without a word.
+
+Nothing is pressed for a question while its session has something else open
+beside it: another call of the same message, or one of a helper agent's
+(`calls::open_beside_question`, from the transcripts). Its prompt would come up
+in the moment the question is over, and no screen says so before. The card says
+that it is to be answered in the session, or again in a moment: a helper that
+only works looks the same until its call is over. How long the question has
+stood there is read from its own line, never from the file's time: Claude Code
+writes to that file meanwhile, too. The same goes where nobody can tell,
+because the session's transcript can't be read here.
 
 On any surprise it stops and says where (`status: failed`, `error`), and
 the user can finish in the terminal. When they do (or answer it there in

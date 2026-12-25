@@ -237,7 +237,11 @@ fn raw(d: &Decision) -> (String, String) {
 type Offer = (String, String);
 
 /// The answers on question `t` of `set`, in their order: the tower's, with what each sends, and the dialog's own, with what it says of each.
+/// (None on one to be answered in its session: only the way there.)
 fn offers(set: &QuestionSet, t: usize) -> (Vec<Offer>, Vec<Offer>) {
+    if crate::questions::only_there(set) {
+        return (vec![], vec![]);
+    }
     let recs = set.recommendations.iter().flatten().filter(|r| r.tab == t).flat_map(|r| &r.options);
     let own = set.tabs.get(t).into_iter().flat_map(|t| &t.options);
     (recs.map(|o| (plainly(&o.label), o.choice.to_string())).collect(), own.map(|o| (plainly(&o.label), plainly(&o.description))).collect())

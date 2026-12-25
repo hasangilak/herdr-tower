@@ -1,0 +1,32 @@
+[
+ {
+  "header": "Pond",
+  "question": "The pond loses water.\n\n1. The liner may be torn.\n2. The pump may leak.\n\n- **Liner**: a day of work\n- `pump`: an hour\n\nWhat should be looked at first?",
+  "multiSelect": false,
+  "options": [
+   {
+    "label": "The liner",
+    "description": "Empty it, then look."
+   },
+   {
+    "label": "The pump",
+    "description": "Quick.\n1. Switch it off\n2. Dry it"
+   }
+  ]
+ },
+ {
+  "header": "A header longer than it may be",
+  "question": "Do you want to proceed?",
+  "multiSelect": false,
+  "options": [
+   {
+    "label": "Yes",
+    "description": "Go on."
+   },
+   {
+    "label": "No",
+    "description": ""
+   }
+  ]
+ }
+]

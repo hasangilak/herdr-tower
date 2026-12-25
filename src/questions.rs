@@ -21,6 +21,11 @@
 //! text (Enter keeps it), and while the cursor is on typed text, numbers and
 //! arrows go into the text: Up leaves it.
 
+mod dialog;
+
+#[cfg(test)]
+pub(crate) use dialog::tests as dialog_tests;
+pub use dialog::{asked_on, one_of_them, unmatched};
 use unicode_width::UnicodeWidthStr;
 use std::time::Duration;
 
@@ -112,9 +117,15 @@ pub struct QuestionSet {
     pub title: String,
     /// More to read: the command, the plan.
     pub detail: String,
-    /// Only a part of the prompt could be read from its screen (`unread`).
+    /// Only a part of the prompt could be read from its screen (`unread`);
+    /// of Claude's questions: their dialog isn't one the tower knows
+    /// (`only_there`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub cut: bool,
+    /// The dialog's tabs are out of sight: which are answered isn't known
+    /// from its screen (`keep_ticks`).
+    #[serde(skip)]
+    pub ticks_unknown: bool,
     /// A message's whole text (kind `text`), when `detail` holds only its
     /// end: what the card shows when the user asks for all of it.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -301,6 +312,8 @@ pub fn answers_still_fit(old: &QuestionSet, new: &QuestionSet, answers: &[Answer
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ScreenOpt {
+    /// Chosen before, on a tab with one choice (`1. Green ✔`; the look since 2.1.355 says it).
+    pub picked: bool,
     pub n: usize,
     pub label: String,
     pub description: String,
@@ -328,6 +341,12 @@ pub struct Screen {
     /// Not all of the dialog is there to read: its start has scrolled away,
     /// or something else stands beside it.
     pub cut: bool,
+    /// Claude's questions in the look they have since 2.1.355 (`dialog`).
+    pub fresh: bool,
+    /// Its tabs are out of sight: nothing says which of them are answered.
+    pub scrolled: bool,
+    /// The cursor is on `Next` or `Submit` under the options.
+    pub on_button: bool,
 }
 
 impl Screen {
@@ -394,7 +413,7 @@ fn options_from(lines: &[&str], from: usize) -> Vec<ScreenOpt> {
             continue;
         }
         match option_line(l) {
-            Some((cursor, n, checked, label)) => out.push(ScreenOpt { n, label, description: String::new(), checked, cursor }),
+            Some((cursor, n, checked, label)) => out.push(ScreenOpt { n, label, checked, cursor, ..Default::default() }),
             None => {
                 let t = l.trim();
                 // The multi tab's own buttons aren't descriptions.
@@ -581,6 +600,9 @@ pub fn has_side(screen: &str) -> bool {
 pub fn parse_screen(screen: &str) -> Option<Screen> {
     let screen = own_side(screen);
     let lines: Vec<&str> = screen.lines().map(|l| l.trim_end()).collect();
+    if let Some(asked) = dialog::read(&lines) {
+        return asked;
+    }
     let bar = last_index(&lines, |l| tab_bar(l).is_some());
     let review = last_index(&lines, |l| l.trim() == "Review your answers");
     // Claude Code's permission prompts: "Do you want to proceed?" (a
@@ -701,27 +723,59 @@ fn bash_block(lines: &[&str]) -> Option<String> {
 
 // ---- the session's transcript ----
 
-/// The questions of the last `AskUserQuestion` call that has no answer yet.
-pub fn transcript_questions(jsonl: &str) -> Option<Vec<Tab>> {
-    let mut pending: Option<(String, Value)> = None;
+/// The questions of a session's open `AskUserQuestion` call.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Asked {
+    pub tabs: Vec<Tab>,
+    /// When it was asked, as its own line says: Claude Code writes to the transcript while a question stands, too.
+    pub at_ms: Option<u64>,
+    /// Its message has another call with no result yet: a command whose prompt can stand in front of the question.
+    pub beside: bool,
+}
+
+/// The questions of the last `AskUserQuestion` call that has no answer yet (of more in one message: the first, which
+/// is the one that shows).
+pub fn transcript_questions(jsonl: &str) -> Option<Asked> {
+    let mut pending: Vec<(String, Value, Option<u64>)> = vec![];
+    let mut others: Vec<(String, Value)> = vec![];
+    let mut by = Value::Null;
     for line in jsonl.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-        let Some(content) = v["message"]["content"].as_array() else { continue };
+        let message = &v["message"];
+        // It waits for its answer: the session's next message, or its next prompt, is after that. (One that was
+        // killed with the question open never wrote an answer.)
+        if !pending.is_empty() && v["isSidechain"] != true {
+            let text = || message["content"].is_string() || message["content"].as_array().is_some_and(|a| a.iter().any(|b| b["type"] == "text"));
+            let next = match v["type"].as_str() {
+                Some("assistant") => !by.is_null() && !message["id"].is_null() && message["id"] != by,
+                Some("user") => v["isMeta"] != true && text() && !own_command(&v),
+                _ => false,
+            };
+            if next {
+                pending.clear();
+            }
+        }
+        let Some(content) = message["content"].as_array() else { continue };
         for c in content {
             match c["type"].as_str() {
                 Some("tool_use") if c["name"] == "AskUserQuestion" => {
-                    pending = Some((c["id"].as_str().unwrap_or("").to_string(), c["input"].clone()));
-                }
-                Some("tool_result") => {
-                    if pending.as_ref().is_some_and(|(id, _)| c["tool_use_id"].as_str() == Some(id)) {
-                        pending = None;
+                    if message["id"].is_null() || message["id"] != by {
+                        pending.clear();
                     }
+                    by = message["id"].clone();
+                    pending.push((c["id"].as_str().unwrap_or("").to_string(), c["input"].clone(), v["timestamp"].as_str().and_then(crate::releases::ms_of_iso)));
+                }
+                Some("tool_use") if v["isSidechain"] != true => others.push((c["id"].as_str().unwrap_or("").to_string(), message["id"].clone())),
+                Some("tool_result") => {
+                    let open = |id: &str| c["tool_use_id"].as_str() != Some(id);
+                    pending.retain(|(id, ..)| open(id));
+                    others.retain(|(id, _)| open(id));
                 }
                 _ => {}
             }
         }
     }
-    let (_, input) = pending?;
+    let (_, input, at_ms) = pending.into_iter().next()?;
     let tabs: Vec<Tab> = input["questions"]
         .as_array()?
         .iter()
@@ -744,7 +798,7 @@ pub fn transcript_questions(jsonl: &str) -> Option<Vec<Tab>> {
             ..Default::default()
         })
         .collect();
-    (!tabs.is_empty()).then_some(tabs)
+    (!tabs.is_empty()).then(|| Asked { tabs, at_ms, beside: others.iter().any(|(_, message)| *message == by) })
 }
 
 /// The transcript of the Claude Code process `pid`: its session file (in
@@ -863,7 +917,8 @@ pub fn build(session: &str, name: &str, codex: bool, screen: &Screen, transcript
         "ask" | "review" => {
             q.kind = "claude-ask".into();
             let answered: Vec<bool> = screen.tabs.iter().map(|(_, a)| *a).collect();
-            match transcript.filter(|t| t.len() == screen.tabs.len().max(1)) {
+            q.ticks_unknown = screen.scrolled;
+            match transcript.filter(|t| screen.scrolled || t.len() == screen.tabs.len().max(1)) {
                 Some(mut tabs) => {
                     q.exact = true;
                     for (i, t) in tabs.iter_mut().enumerate() {
@@ -1036,6 +1091,12 @@ fn command_purpose(detail: &str) -> Option<String> {
 /// each answered question with its answer; a multi-choice tab on screen
 /// shows its ticks (a single choice shows nothing of it).
 fn answers_shown(q: &mut QuestionSet, screen: &Screen) {
+    if screen.kind == "review" && screen.fresh {
+        for (t, answer) in q.tabs.iter_mut().zip(&screen.review).filter(|(t, _)| t.answered) {
+            t.answer = answer.clone();
+        }
+        return;
+    }
     if screen.kind == "review" {
         for (asked, answer) in review_answers(&screen.review) {
             if let Some(t) = q.tabs.iter_mut().find(|t| t.answered && same_question(&asked, &t.question)) {
@@ -1043,6 +1104,14 @@ fn answers_shown(q: &mut QuestionSet, screen: &Screen) {
             }
         }
         return;
+    }
+    // A choice made before has a tick behind it in the newer look (one alone says that it is answered, where the tabs
+    // are out of sight).
+    if let Some(o) = screen.options.iter().find(|o| o.picked)
+        && let Some(t) = q.tabs.get_mut(q.current_tab).filter(|t| !t.multi)
+    {
+        t.answered = true;
+        t.answer = t.options.get(o.n.wrapping_sub(1)).map_or_else(|| dialog::words(o).trim_end_matches('✔').trim().to_string(), |known| known.label.clone());
     }
     let Some(t) = q.tabs.get_mut(q.current_tab).filter(|t| t.answered && t.multi) else { return };
     let ticked: Vec<String> = screen
@@ -1052,6 +1121,7 @@ fn answers_shown(q: &mut QuestionSet, screen: &Screen) {
         .filter_map(|o| match t.options.get(o.n.wrapping_sub(1)) {
             Some(known) => Some(known.label.clone()),
             // The typed answer's row, with what was typed in it.
+            None if screen.fresh => Some(dialog::words(o)).filter(|_| !dialog::empty(o)),
             None if !o.label.trim().is_empty() && !o.label.starts_with("Type something") => Some(o.label.trim().to_string()),
             None => None,
         })
@@ -1094,9 +1164,40 @@ pub fn dialog_moved(set: &QuestionSet, s: &Screen) -> bool {
     if set.kind != "claude-ask" || !matches!(s.kind.as_str(), "ask" | "review") {
         return false;
     }
+    // (It couldn't be matched to its dialog before.)
+    if only_there(set) {
+        return true;
+    }
     let ticked: Vec<bool> = s.tabs.iter().map(|(_, a)| *a).collect();
     let known: Vec<bool> = set.tabs.iter().map(|t| t.answered).collect();
     (!ticked.is_empty() && ticked != known) || tab_index(s, set) != Some(set.current_tab)
+}
+
+/// The screen of `set`'s session as a dialog: one of Claude's questions by
+/// what they ask (`asked_on`), wherever the transcript has said that.
+pub fn shown(set: &QuestionSet, text: &str) -> Option<Screen> {
+    if set.kind == "claude-ask" && set.exact { asked_on(text, &set.tabs) } else { parse_screen(text) }
+}
+
+/// `dialog_moved`, by what its session's terminal shows (`text`).
+pub fn moved_on(set: &QuestionSet, text: &str) -> bool {
+    shown(set, text).is_some_and(|s| dialog_moved(set, &s))
+}
+
+/// Which tabs `now` has answered, where its screen doesn't say: as `was`, the
+/// same dialog, had it. One that was on the screen before isn't "only there"
+/// for a look that doesn't show it (half drawn, something in front of it):
+/// each key looks for itself.
+pub fn keep_ticks(now: &mut QuestionSet, was: &QuestionSet) {
+    if !now.ticks_unknown {
+        return;
+    }
+    if only_there(now) && was.kind == now.kind && !was.cut {
+        (now.cut, now.current_tab) = (false, was.current_tab);
+    }
+    for (t, was) in now.tabs.iter_mut().zip(&was.tabs).filter(|(t, was)| !t.answered && was.answered) {
+        (t.answered, t.answer) = (true, was.answer.clone());
+    }
 }
 
 /// The tabs of a set answered in the dialog already (the user did it in the terminal).
@@ -1384,6 +1485,9 @@ impl Term for Hc {
 /// Why no key goes in: this prompt may be another one than the answer is for.
 const SHOWS_MORE: &str = "more of its start shows now, and it may be another one; nothing pressed: read it and press again";
 
+/// Why no words of the card's go in: somebody types into their row at this moment.
+const ROW_TAKEN: &str = "somebody typed there just now; the words weren't added to that";
+
 /// Where the driver stopped, and why.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stopped {
@@ -1398,11 +1502,11 @@ impl std::fmt::Display for Stopped {
 }
 
 /// Reads until `ok` holds (a few tries: the dialog redraws), else stops.
-fn expect(term: &mut dyn Term, step: &str, what: &str, ok: impl Fn(&Screen) -> bool) -> Result<Screen, Stopped> {
+fn expect(term: &mut dyn Term, set: &QuestionSet, step: &str, what: &str, ok: impl Fn(&Screen) -> bool) -> Result<Screen, Stopped> {
     for _ in 0..8 {
         term.settle();
         let text = term.read();
-        if let Some(s) = parse_screen(&text)
+        if let Some(s) = shown(set, &text)
             && ok(&s)
         {
             return Ok(s);
@@ -1411,8 +1515,12 @@ fn expect(term: &mut dyn Term, step: &str, what: &str, ok: impl Fn(&Screen) -> b
     Err(Stopped { step: step.into(), message: format!("expected {what}, but the screen shows something else; stopped there") })
 }
 
-fn now(term: &mut dyn Term, step: &str) -> Result<Screen, Stopped> {
-    expect(term, step, "the question dialog", |_| true)
+fn now(term: &mut dyn Term, set: &QuestionSet, step: &str) -> Result<Screen, Stopped> {
+    expect(term, set, step, "the question dialog", |_| true)
+}
+
+fn press(term: &mut dyn Term, key: &str, step: &str) -> Result<(), Stopped> {
+    term.keys(&[key]).map_err(|e| Stopped { step: step.into(), message: e.to_string() })
 }
 
 /// The tab a screen shows (`tabs.len()`: the review).
@@ -1433,12 +1541,34 @@ fn tab_index_at(s: &Screen, set: &QuestionSet, guess: Option<usize>) -> Option<u
     })
 }
 
+/// The row for words of one's own on the tab `s` shows: the one after its options.
+fn own_row(s: &Screen, set: &QuestionSet) -> usize {
+    let known = tab_index(s, set).and_then(|t| set.tabs.get(t)).filter(|t| !t.options.is_empty());
+    known.map(|t| t.options.len() + 1).or_else(|| s.options.iter().map(|o| o.n).max()).unwrap_or(0)
+}
+
 /// The cursor is on typed text (keys would go into it): Up leaves it.
-fn leave_text(term: &mut dyn Term, s: &Screen, step: &str) -> Result<Screen, Stopped> {
+/// In the look since 2.1.355 every key but Up, Down and Enter goes into that
+/// row, also while it is empty, and Left and Right go nowhere from the button
+/// under it: up to an option from both.
+fn leave_text(term: &mut dyn Term, set: &QuestionSet, s: &Screen, step: &str) -> Result<Screen, Stopped> {
+    if s.fresh {
+        let mut s = s.clone();
+        let stuck = |x: &Screen| x.kind == "ask" && (x.on_button || x.cursor() == Some(own_row(x, set)));
+        for _ in 0..3 {
+            if !stuck(&s) {
+                return Ok(s);
+            }
+            let was = (s.on_button, s.cursor());
+            press(term, "up", step)?;
+            s = expect(term, set, step, "the cursor further up", |x| (x.on_button, x.cursor()) != was)?;
+        }
+        return if stuck(&s) { Err(Stopped { step: step.into(), message: "the cursor stays where words are typed; stopped there".into() }) } else { Ok(s) };
+    }
     let last = s.options.iter().map(|o| o.n).max().unwrap_or(0);
     if s.cursor() == Some(last) && s.option(last).is_some_and(|o| !o.label.starts_with("Type something")) {
         term.keys(&["up"]).map_err(|e| Stopped { step: step.into(), message: e.to_string() })?;
-        return expect(term, step, "the cursor off the typed answer", |x| x.cursor() != Some(last));
+        return expect(term, set, step, "the cursor off the typed answer", |x| x.cursor() != Some(last));
     }
     Ok(s.clone())
 }
@@ -1446,11 +1576,11 @@ fn leave_text(term: &mut dyn Term, s: &Screen, step: &str) -> Result<Screen, Sto
 /// Moves the dialog to tab `target`; `at`: the tab it should be on now.
 fn go_to(term: &mut dyn Term, set: &QuestionSet, target: usize, at: usize) -> Result<Screen, Stopped> {
     let step = if target == set.tabs.len() { "the review tab".to_string() } else { format!("tab {target} ({})", set.tabs[target].title) };
-    let mut s = now(term, &step)?;
+    let mut s = now(term, set, &step)?;
     // Where the dialog should be, then one step at a time.
     let mut guess = Some(at);
     for _ in 0..(2 * set.tabs.len() + 4) {
-        s = leave_text(term, &s, &step)?;
+        s = leave_text(term, set, &s, &step)?;
         let Some(cur) = tab_index_at(&s, set, guess) else {
             return Err(Stopped { step, message: "the dialog shows a question that isn't in this set".into() });
         };
@@ -1460,10 +1590,57 @@ fn go_to(term: &mut dyn Term, set: &QuestionSet, target: usize, at: usize) -> Re
         let key = if cur < target { "right" } else { "left" };
         let next = if cur < target { cur + 1 } else { cur - 1 };
         term.keys(&[key]).map_err(|e| Stopped { step: step.clone(), message: e.to_string() })?;
-        s = expect(term, &step, "the next tab", |x| tab_index_at(x, set, Some(next)) != Some(cur))?;
+        s = expect(term, set, &step, "the next tab", |x| tab_index_at(x, set, Some(next)) != Some(cur))?;
         guess = Some(next);
     }
     Err(Stopped { step, message: "couldn't reach it with the arrow keys".into() })
+}
+
+/// Option `n` in sight, with its own words, in a window too low for all of them (the cursor takes the others along).
+fn in_view(term: &mut dyn Term, set: &QuestionSet, s: Screen, n: usize, step: &str) -> Result<Screen, Stopped> {
+    let mut s = s;
+    for _ in 0..12 {
+        if !s.fresh || s.option(n).is_some() {
+            return Ok(s);
+        }
+        let was = (s.on_button, s.cursor());
+        let key = if s.options.iter().all(|o| o.n < n) { "down" } else { "up" };
+        press(term, key, step)?;
+        s = expect(term, set, step, "the cursor on the next option", |x| (x.on_button, x.cursor()) != was)?;
+    }
+    Err(Stopped { step: step.into(), message: format!("option {n} isn't in sight; nothing chosen") })
+}
+
+/// One question of several choices has no review: its `Submit` stands under its options.
+fn send_one(term: &mut dyn Term, set: &QuestionSet, pick: Option<&Pick>) -> Result<(), Stopped> {
+    let step = "Submit".to_string();
+    let mut s = now(term, set, &step)?;
+    for _ in 0..set.tabs[0].options.len() + 2 {
+        if s.on_button {
+            break;
+        }
+        let was = s.cursor();
+        press(term, "down", &step)?;
+        s = expect(term, set, &step, "the cursor further down", |x| x.on_button || x.cursor() != was)?;
+    }
+    // (Rows out of sight, in a low window, were looked at as they were ticked.)
+    let wrong = |o: &ScreenOpt| {
+        pick.is_some_and(|p| match (o.n > set.tabs[0].options.len(), &p.other) {
+            (true, Some(text)) => o.checked != Some(true) || drawn(&dialog::words(o)) != drawn(&clean_text(text)),
+            (own, _) => o.checked != Some(!own && p.options.contains(&(o.n - 1))),
+        })
+    };
+    if !s.on_button || tab_index(&s, set) != Some(0) || s.options.iter().any(wrong) {
+        return Err(Stopped { step, message: "the dialog doesn't show what was chosen, with the cursor on Submit; nothing sent".into() });
+    }
+    press(term, "enter", &step)?;
+    for _ in 0..8 {
+        term.settle();
+        if shown(set, &term.read()).is_none_or(|x| x.kind != "ask" || tab_index(&x, set).is_none()) {
+            return Ok(());
+        }
+    }
+    Err(Stopped { step, message: "the dialog is still up after Submit".into() })
 }
 
 fn first_line(t: &str) -> String {
@@ -1477,32 +1654,48 @@ fn answer_tab(term: &mut dyn Term, set: &QuestionSet, t: usize, pick: &Pick, at:
     let err = |m: String| Stopped { step: step.clone(), message: m };
     let s = go_to(term, set, t, at)?;
     let other_n = tab.options.len() + 1;
+    if s.fresh {
+        // (Which are answered wasn't in sight when it was read.)
+        if set.ticks_unknown && !tab.answered && (s.tabs.get(t).is_some_and(|(_, a)| *a) || s.options.iter().any(|o| o.picked)) {
+            return Err(err("it was answered in the terminal already; nothing typed there".into()));
+        }
+    }
     if !tab.multi {
         let n = match &pick.other {
             Some(_) => other_n,
             None => pick.options[0] + 1,
         };
+        let s = in_view(term, set, s, n, &step)?;
+        if pick.other.is_some() && s.fresh && !s.option(n).is_some_and(dialog::empty) {
+            return Err(err("other words stand there already; nothing typed".into()));
+        }
         let single = set.submit_state == "single";
         // Picked: the tab is ticked and the dialog moved on (or, for one question, went away).
         let moved_on = |x: &Screen| tab_index(x, set) != Some(t) || x.tabs.get(t).is_some_and(|(_, a)| *a) && !same_question(&x.question, &tab.question);
-        term.keys(&[&n.to_string()]).map_err(|e| err(e.to_string()))?;
+        // (In a low window the cursor went to that row to see it: a number would be typed there.)
+        if !(s.fresh && pick.other.is_some() && s.cursor() == Some(n)) {
+            term.keys(&[&n.to_string()]).map_err(|e| err(e.to_string()))?;
+        }
         match &pick.other {
             Some(text) => {
                 // The number moves to "Type something"; the pasted text (and its Enter) answers.
-                expect(term, &step, &format!("the cursor on option {n}"), |x| x.cursor() == Some(n) && same_question(&x.question, &tab.question))?;
+                let s = expect(term, set, &step, &format!("the cursor on option {n}"), |x| x.cursor() == Some(n) && same_question(&x.question, &tab.question))?;
+                if s.fresh && !s.option(n).is_some_and(dialog::empty) {
+                    return Err(err(ROW_TAKEN.into()));
+                }
                 term.paste(text).map_err(|e| err(e.to_string()))?;
             }
             None => {
                 // An option's number picks it at once on Claude's dialog; if it only
                 // moved the cursor there, Enter picks it.
                 if !single {
-                    let s = expect(term, &step, &format!("option {n} picked, or the cursor on it"), |x| moved_on(x) || x.cursor() == Some(n))?;
+                    let s = expect(term, set, &step, &format!("option {n} picked, or the cursor on it"), |x| moved_on(x) || x.cursor() == Some(n))?;
                     if !moved_on(&s) {
                         term.keys(&["enter"]).map_err(|e| err(e.to_string()))?;
                     }
                 } else {
                     term.settle();
-                    let still = parse_screen(&term.read()).filter(|x| x.kind == "ask" && same_question(&x.question, &tab.question));
+                    let still = shown(set, &term.read()).filter(|x| x.kind == "ask" && same_question(&x.question, &tab.question));
                     if still.as_ref().is_some_and(|x| x.cursor() == Some(n)) {
                         term.keys(&["enter"]).map_err(|e| err(e.to_string()))?;
                     }
@@ -1514,13 +1707,13 @@ fn answer_tab(term: &mut dyn Term, set: &QuestionSet, t: usize, pick: &Pick, at:
             for _ in 0..8 {
                 term.settle();
                 let text = term.read();
-                if parse_screen(&text).is_none_or(|x| x.kind != "ask" || !same_question(&x.question, &tab.question)) {
+                if shown(set, &text).is_none_or(|x| x.kind != "ask" || !same_question(&x.question, &tab.question)) {
                     return Ok(());
                 }
             }
             return Err(err("the answer didn't go through: the question is still there".into()));
         }
-        expect(term, &step, "the tab answered", moved_on)?;
+        expect(term, set, &step, "the tab answered", moved_on)?;
         return Ok(());
     }
     // Several choices: tick what's wanted, untick the rest, then the typed answer.
@@ -1528,12 +1721,16 @@ fn answer_tab(term: &mut dyn Term, set: &QuestionSet, t: usize, pick: &Pick, at:
     for i in 0..tab.options.len() {
         let n = i + 1;
         let want = pick.options.contains(&i);
+        s = in_view(term, set, s, n, &step)?;
         if s.option(n).and_then(|o| o.checked) != Some(want) {
             term.keys(&[&n.to_string()]).map_err(|e| err(e.to_string()))?;
-            s = expect(term, &step, &format!("option {n} {}", if want { "ticked" } else { "unticked" }), |x| {
+            s = expect(term, set, &step, &format!("option {n} {}", if want { "ticked" } else { "unticked" }), |x| {
                 x.option(n).and_then(|o| o.checked) == Some(want)
             })?;
         }
+    }
+    if s.fresh {
+        return own_words(term, set, t, s, pick.other.as_deref(), &step);
     }
     let other_on = s.option(other_n).and_then(|o| o.checked).unwrap_or(false);
     match &pick.other {
@@ -1542,7 +1739,7 @@ fn answer_tab(term: &mut dyn Term, set: &QuestionSet, t: usize, pick: &Pick, at:
             let mut guard = 0;
             while s.cursor() != Some(other_n) {
                 term.keys(&["down"]).map_err(|e| err(e.to_string()))?;
-                s = now(term, &step)?;
+                s = now(term, set, &step)?;
                 guard += 1;
                 if guard > tab.options.len() + 2 {
                     return Err(err("couldn't reach the typed answer's row".into()));
@@ -1550,20 +1747,97 @@ fn answer_tab(term: &mut dyn Term, set: &QuestionSet, t: usize, pick: &Pick, at:
             }
             term.paste(text).map_err(|e| err(e.to_string()))?;
             let head = first_line(text);
-            s = expect(term, &step, "the typed answer in its row", |x| x.option(other_n).is_some_and(|o| o.label.starts_with(&head)))?;
-            s = leave_text(term, &s, &step)?;
+            s = expect(term, set, &step, "the typed answer in its row", |x| x.option(other_n).is_some_and(|o| o.label.starts_with(&head)))?;
+            s = leave_text(term, set, &s, &step)?;
             if s.option(other_n).and_then(|o| o.checked) != Some(true) {
                 term.keys(&[&other_n.to_string()]).map_err(|e| err(e.to_string()))?;
-                expect(term, &step, "the typed answer ticked", |x| x.option(other_n).and_then(|o| o.checked) == Some(true))?;
+                expect(term, set, &step, "the typed answer ticked", |x| x.option(other_n).and_then(|o| o.checked) == Some(true))?;
             }
         }
         None if other_on => {
             term.keys(&[&other_n.to_string()]).map_err(|e| err(e.to_string()))?;
-            expect(term, &step, "the typed answer unticked", |x| x.option(other_n).and_then(|o| o.checked) == Some(false))?;
+            expect(term, set, &step, "the typed answer unticked", |x| x.option(other_n).and_then(|o| o.checked) == Some(false))?;
         }
         None => {}
     }
     Ok(())
+}
+
+/// The row for words of one's own on tab `t`, several choices, in the look since 2.1.355: `text` typed there and ticked,
+/// or its tick taken away. Its number does that only from another row (on it, it is typed), and a low window shows
+/// either that row or the others: its tick is read while it is in sight.
+fn own_words(term: &mut dyn Term, set: &QuestionSet, t: usize, s: Screen, text: Option<&str>, step: &str) -> Result<(), Stopped> {
+    let err = |m: &str| Stopped { step: step.into(), message: m.into() };
+    let n = set.tabs[t].options.len() + 1;
+    let ticked = |s: &Screen| s.option(n).is_some_and(|o| o.checked == Some(true));
+    let mut s = in_view(term, set, s, n, step)?;
+    if let Some(text) = text {
+        if !s.option(n).is_some_and(dialog::empty) {
+            return Err(err("other words stand there already; nothing typed"));
+        }
+        for _ in 0..n {
+            if s.cursor() == Some(n) {
+                break;
+            }
+            let was = s.cursor();
+            press(term, "down", step)?;
+            s = expect(term, set, step, "the cursor further down", |x| x.on_button || x.cursor() != was)?;
+        }
+        if s.cursor() != Some(n) {
+            return Err(err("couldn't reach the typed answer's row"));
+        }
+        if !s.option(n).is_some_and(dialog::empty) {
+            return Err(err(ROW_TAKEN));
+        }
+        term.paste(text).map_err(|e| err(&e.to_string()))?;
+        let head = drawn(&first_line(text));
+        s = expect(term, set, step, "the typed answer in its row", |x| x.option(n).is_some_and(|o| drawn(&dialog::words(o)).starts_with(&head)))?;
+    }
+    if ticked(&s) != text.is_some() {
+        leave_text(term, set, &s, step)?;
+        press(term, &n.to_string(), step)?;
+        let s = now(term, set, step)?;
+        if ticked(&in_view(term, set, s, n, step)?) != text.is_some() {
+            return Err(err("the typed answer's tick isn't as it should be; stopped there"));
+        }
+    }
+    Ok(())
+}
+
+/// Without its spaces and gutters: a wrap may fall anywhere.
+fn squash(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace() && *c != '│').collect()
+}
+
+/// What of `s` every terminal draws alike: without spaces and gutters (`squash`), marks, and signs such as emoji.
+fn drawn(s: &str) -> String {
+    squash(s).chars().filter(|c| c.is_alphanumeric() || *c < '\u{2190}' && !matches!(*c, '\u{300}'..='\u{36f}' | '\u{200b}'..='\u{200f}')).collect()
+}
+
+/// The same with its signs, for answers that only those tell apart: "5 MB ≤" and "5 MB ≥".
+fn signed(s: &str) -> String {
+    squash(s).chars().filter(|c| !matches!(*c, '\u{300}'..='\u{36f}' | '\u{200b}'..='\u{200f}' | '\u{fe00}'..='\u{fe0f}')).collect()
+}
+
+/// `line`, a tab's answer on the review, is `pick` and nothing else: each option's label once, in any order (they stand
+/// there as they were ticked), and all of the words of one's own. Among several choices one with a comma or a quotation
+/// mark in it stands there as a JSON string. Where two answers differ only in their signs, those count as well: a pick
+/// never passes as its opposite.
+fn just_that(line: &str, tab: &Tab, pick: &Pick) -> bool {
+    let own = pick.other.as_deref().map(clean_text);
+    let all: Vec<&str> = tab.options.iter().map(|o| o.label.as_str()).chain(own.as_deref()).collect();
+    let alike = all.iter().enumerate().any(|(i, a)| all[..i].iter().any(|b| drawn(a) == drawn(b) && signed(a) != signed(b)));
+    let look: fn(&str) -> String = if alike { signed } else { drawn };
+    let mut wants: Vec<String> = pick.options.iter().map(|i| tab.options[*i].label.clone()).chain(own.clone()).collect();
+    // (The longest first: one may be a part of another.)
+    wants.sort_by_key(|w| std::cmp::Reverse(w.len()));
+    let mut rest = look(line);
+    for w in &wants {
+        let forms = [look(&json!(w).to_string()), look(w)];
+        let Some((at, n)) = forms.iter().find_map(|f| rest.find(f.as_str()).map(|at| (at, f.len()))) else { return false };
+        rest.replace_range(at..at + n, "");
+    }
+    rest == ",".repeat(wants.len().saturating_sub(1))
 }
 
 /// What a pick looks like on the review tab.
@@ -1579,6 +1853,9 @@ fn review_text(tab: &Tab, pick: &Pick) -> Vec<String> {
 /// checked on the screen as it goes. The set must be current (just detected).
 pub fn drive(term: &mut dyn Term, set: &QuestionSet, answers: &[Answer], submit: bool) -> Result<(), Stopped> {
     let bad = |m: String| Stopped { step: "the answers".into(), message: m };
+    if only_there(set) {
+        return Err(Stopped { step: "the dialog".into(), message: ONLY_THERE.into() });
+    }
     let mut picks: Vec<(usize, Pick)> = vec![];
     for a in answers {
         let tab = set.tabs.get(a.tab).ok_or_else(|| bad(format!("there is no tab {}", a.tab)))?;
@@ -1590,9 +1867,9 @@ pub fn drive(term: &mut dyn Term, set: &QuestionSet, answers: &[Answer], submit:
     picks.sort_by_key(|(t, _)| *t);
     // A prompt shows: the keys are for the one that does once they go in at once. (Not at Codex's: `takes_f12`. Its
     // screen says so, not the set's kind: "Do you want to …?" is one kind for both.)
-    let shown = term.read();
-    let first = parse_screen(&shown);
-    let claudes = first.is_some() && crate::hc::takes_f12(&shown);
+    let text = term.read();
+    let first = parse_screen(&text);
+    let claudes = (first.is_some() || shown(set, &text).is_some()) && crate::hc::takes_f12(&text);
     if claudes {
         term.free().map_err(|e| Stopped { step: "the prompt".into(), message: format!("{e:#}; nothing pressed") })?;
     }
@@ -1659,6 +1936,9 @@ pub fn drive(term: &mut dyn Term, set: &QuestionSet, answers: &[Answer], submit:
     if set.submit_state == "single" || !submit {
         return Ok(());
     }
+    if set.tabs.len() == 1 && shown(set, &term.read()).is_some_and(|s| s.fresh) {
+        return send_one(term, set, picks.first().map(|(_, p)| p));
+    }
     let s = go_to(term, set, set.tabs.len(), at)?;
     let step = "the review tab".to_string();
     let answered_all = picks.len() == set.tabs.len() || set.tabs.iter().enumerate().all(|(i, t)| t.answered || picks.iter().any(|(j, _)| *j == i));
@@ -1669,9 +1949,16 @@ pub fn drive(term: &mut dyn Term, set: &QuestionSet, answers: &[Answer], submit:
         return Err(Stopped { step, message: "not every question has an answer yet; nothing sent".into() });
     }
     // Wrapped to the terminal's width, maybe behind a gutter: compared without spaces.
-    let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace() && *c != '│').collect::<String>();
     let review = squash(&s.review.join(" "));
     for (t, p) in &picks {
+        // (The newer one says each tab's own.)
+        if s.fresh {
+            let shows = s.review.get(*t).map_or("", String::as_str);
+            if !just_that(shows, &set.tabs[*t], p) {
+                return Err(Stopped { step: step.clone(), message: format!("the review shows \"{}\" for {}, not just your answer; nothing sent", crate::gist::cut_at_word(shows, 120), set.tabs[*t].title) });
+            }
+            continue;
+        }
         for want in review_text(&set.tabs[*t], p) {
             if !review.contains(&squash(&want)) {
                 return Err(Stopped { step: step.clone(), message: format!("the review doesn't show \"{want}\" for tab {t}; nothing sent") });
@@ -1679,13 +1966,14 @@ pub fn drive(term: &mut dyn Term, set: &QuestionSet, answers: &[Answer], submit:
         }
     }
     if s.cursor() != Some(1) {
-        term.keys(&["1"]).map_err(|e| Stopped { step: step.clone(), message: e.to_string() })?;
-        expect(term, &step, "the cursor on Submit answers", |x| x.kind == "review" && x.cursor() == Some(1))?;
+        // (A number sends at once in the newer look.)
+        press(term, if s.fresh { "up" } else { "1" }, &step)?;
+        expect(term, set, &step, "the cursor on Submit answers", |x| x.kind == "review" && x.cursor() == Some(1))?;
     }
     term.keys(&["enter"]).map_err(|e| Stopped { step: step.clone(), message: e.to_string() })?;
     for _ in 0..8 {
         term.settle();
-        if parse_screen(&term.read()).is_none_or(|x| x.kind != "review" && tab_index(&x, set).is_none()) {
+        if shown(set, &term.read()).is_none_or(|x| x.kind != "review" && tab_index(&x, set).is_none()) {
             return Ok(());
         }
     }
@@ -1906,7 +2194,7 @@ pub fn end_of_message(screen: &str) -> Option<String> {
 /// say (a permission granted only shows its command running), or still
 /// shows the dialog.
 pub fn chosen_on_screen(set: &QuestionSet, screen: &str) -> Option<String> {
-    if parse_screen(screen).is_some_and(|s| set.tabs.iter().any(|t| same_question(&s.question, &t.question)) && same_words(&s.detail, &set.detail)) {
+    if shown(set, screen).is_some_and(|s| set.tabs.iter().any(|t| same_question(&s.question, &t.question)) && same_words(&s.detail, &set.detail)) {
         return None;
     }
     let screen = own_side(screen);
@@ -1915,7 +2203,7 @@ pub fn chosen_on_screen(set: &QuestionSet, screen: &str) -> Option<String> {
     let last = |f: &dyn Fn(&str) -> bool| lines.iter().rev().take(80).map(|l| l.trim()).find(|l| f(&l.to_lowercase())).map(str::to_string);
     match set.kind.as_str() {
         "claude-ask" => {
-            let at = lines.iter().rposition(|l| l.contains("User answered Claude's questions"))?;
+            let at = lines.iter().rposition(|l| l.contains("User answered Claude's questions") || l.contains("⏺ Answered Claude's questions"))?;
             let mut pairs: Vec<(String, String)> = vec![];
             for l in &lines[at + 1..] {
                 let t = l.trim().trim_start_matches('⎿').trim();
@@ -2820,9 +3108,9 @@ pub fn compose_reply(set: &QuestionSet, answers: &[Answer]) -> Result<String> {
 /// that only writes Claude's own memory or notes (`memory_yes`) is none of
 /// these.
 pub fn must_escalate(set: &QuestionSet) -> Option<&'static str> {
-    // Before all that: what can't be read whole.
-    if unread(set) {
-        return Some(UNREAD);
+    // Before all that: what can't be read whole, or takes no answer from here.
+    if let Some(why) = out_of_reach(set) {
+        return Some(why);
     }
     if memory_yes(set).is_some() {
         return None;
@@ -2854,13 +3142,27 @@ pub fn unread(set: &QuestionSet) -> bool {
     set.cut && matches!(set.kind.as_str(), "claude-permission" | "codex-menu" | "unknown") && (set.command.is_empty() || set.held == OTHER_COMMAND) && file_write(set).is_none()
 }
 
+/// Why Claude's questions can only be answered in the session: its card says so.
+pub const ONLY_THERE: &str = "the tower doesn't know the look of this dialog, so it presses nothing there: it can only be answered in the session itself";
+
+/// Claude's questions, all of them known from the transcript, in a dialog
+/// that doesn't look like any the tower knows: nothing is typed into it.
+pub fn only_there(set: &QuestionSet) -> bool {
+    set.cut && set.kind == "claude-ask"
+}
+
+/// Why nobody but the user can answer `set`: a part of it can't be read, or it takes no answer from here.
+pub fn out_of_reach(set: &QuestionSet) -> Option<&'static str> {
+    if only_there(set) { Some(ONLY_THERE) } else { unread(set).then_some(UNREAD) }
+}
+
 /// A card's reason after its prompt was read again: `was`, unless what can be
 /// read of it changed.
 pub fn reason_now(set: &QuestionSet, was: &str) -> String {
-    match (unread(set), was == UNREAD) {
+    match (out_of_reach(set), was == UNREAD || was == ONLY_THERE) {
         _ if was.is_empty() => String::new(),
-        (true, _) => UNREAD.into(),
-        (false, true) => must_escalate(set).unwrap_or("it needs your call").into(),
+        (Some(why), _) => why.into(),
+        (None, true) => must_escalate(set).unwrap_or("it needs your call").into(),
         _ => was.into(),
     }
 }
@@ -4958,8 +5260,8 @@ pub fn safe_auto(set: &QuestionSet, answers: &[Answer]) -> Result<(Vec<Answer>, 
 /// brain's first recommendation must be one the tower may give (`safe_auto`),
 /// whatever the policy.
 pub fn decide(set: &QuestionSet, brain: Option<&str>, brain_reason: &str, policy: &str) -> (String, String) {
-    if unread(set) {
-        return ("escalate".into(), UNREAD.into());
+    if let Some(why) = out_of_reach(set) {
+        return ("escalate".into(), why.into());
     }
     if policy == "ask-everything" {
         return ("escalate".into(), "you asked to decide everything yourself".into());
@@ -5864,7 +6166,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_transcript_has_the_whole_set() {
-        let tabs = transcript_questions(&fixture("claude-ask-transcript.jsonl")).unwrap();
+        let tabs = transcript_questions(&fixture("claude-ask-transcript.jsonl")).unwrap().tabs;
         assert_eq!(tabs.len(), 3);
         assert_eq!((tabs[1].title.as_str(), tabs[1].multi, tabs[1].options.len()), ("Features", true, 3));
         assert_eq!(tabs[2].options[1].label, "Fly (containers)");
@@ -7478,7 +7780,7 @@ pub(crate) mod tests {
     /// What the user chose in a dialog they answered in the terminal, as the screen shows it after.
     #[test]
     fn what_was_chosen_in_the_terminal_reads_off_the_screen() {
-        let tabs = transcript_questions(&fixture("claude-ask-transcript.jsonl")).unwrap();
+        let tabs = transcript_questions(&fixture("claude-ask-transcript.jsonl")).unwrap().tabs;
         let screen = parse_screen(&fixture("claude-ask-tab1.txt")).unwrap();
         let ask = build("t1", "qfix ask", false, &screen, Some(tabs), "", "");
         assert_eq!(
@@ -7503,7 +7805,7 @@ pub(crate) mod tests {
     // ---- a dialog answered in the terminal, tab by tab ----
 
     fn four_tabs() -> Vec<Tab> {
-        let mut tabs = transcript_questions(&fixture("claude-ask-transcript.jsonl")).unwrap();
+        let mut tabs = transcript_questions(&fixture("claude-ask-transcript.jsonl")).unwrap().tabs;
         tabs.push(Tab {
             title: "Region".into(),
             question: "Which region should it run in?".into(),
@@ -7557,7 +7859,7 @@ pub(crate) mod tests {
     /// What the screen shows of the answers given in the terminal: the review lists them, a multi-choice tab its ticks.
     #[test]
     fn answers_given_in_the_terminal_read_off_the_dialog() {
-        let tabs = transcript_questions(&fixture("claude-ask-transcript.jsonl")).unwrap();
+        let tabs = transcript_questions(&fixture("claude-ask-transcript.jsonl")).unwrap().tabs;
         let review = build("t1", "web", false, &parse_screen(&fixture("claude-ask-review-tagged.txt")).unwrap(), Some(tabs.clone()), "", "");
         let got: Vec<(bool, &str)> = review.tabs.iter().map(|t| (t.answered, t.answer.as_str())).collect();
         assert_eq!(got, [(false, ""), (true, "Search (full text)"), (true, "Railway, with a staging app and preview deploys per PR")]);

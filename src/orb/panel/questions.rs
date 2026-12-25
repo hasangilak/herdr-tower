@@ -276,6 +276,9 @@ pub(super) fn keys(set: &QuestionSet, step: usize, busy: bool, again: bool) -> V
     if set.status == "failed" && !again {
         return vec![Key::Show, Key::Again];
     }
+    if crate::questions::only_there(set) {
+        return vec![Key::Show];
+    }
     let n = set.tabs.len();
     if n > 1 && step >= n {
         return if all_there(set) { vec![Key::Submit] } else { vec![Key::Submit, Key::Change] };
@@ -291,6 +294,35 @@ pub(super) fn keys(set: &QuestionSet, step: usize, busy: bool, again: bool) -> V
         Some(r) if !r.options.is_empty() => (0..r.options.len().min(3)).map(Key::Rec).collect(),
         _ => (0..tab.options.len().min(9)).map(Key::Opt).collect(),
     }
+}
+
+/// A dialog the tower can't answer from here (`only_there`): why there is nothing to press but the way to its session,
+/// and every question with its options, to read.
+pub(super) fn only_there_words(set: &QuestionSet, headline: AnyElement) -> Vec<AnyElement> {
+    let g = glass();
+    let one = set.tabs.len() == 1;
+    let mut out = vec![headline, cstat(sentence(crate::questions::ONLY_THERE), false)];
+    for (t, tab) in set.tabs.iter().enumerate() {
+        let id = format!("there-{}-{t}", set.id);
+        let options = tab.options.iter().map(|o| {
+            let about = o.description.trim();
+            h_flex().items_start().gap(px(8.0)).child(div().flex_none().child("·")).child(
+                v_flex().flex_1().min_w_0().child(div().text_color(g.text).child(o.label.clone())).when(!about.is_empty(), |el| el.child(div().child(about.to_string()))),
+            )
+        });
+        out.push(
+            v_flex()
+                .debug_selector(move || id)
+                .gap(px(3.0))
+                .text_size(px(13.0))
+                .line_height(px(18.0))
+                .text_color(g.muted)
+                .when(!one, |el| el.child(div().font_weight(FontWeight::SEMIBOLD).text_color(g.text).child(tab.question.clone())))
+                .children(options)
+                .into_any_element(),
+        );
+    }
+    out
 }
 
 /// A tab of a Claude dialog whose question wasn't read yet (only the
@@ -865,6 +897,8 @@ impl Panel {
         let key_of = |k: Key| keys.iter().position(|x| *x == k);
         let (tag, rest) = if stopped {
             (tag.to_string(), "stopped".to_string())
+        } else if crate::questions::only_there(set) {
+            (tag.to_string(), format!("{} · {}", d.stake(), d.waited(now_ms)))
         } else if n > 1 && step >= n && all_there(set) {
             ("Review".to_string(), format!("{n} answered in the terminal"))
         } else if n > 1 && step >= n {
@@ -894,6 +928,17 @@ impl Panel {
                 acts_row()
                     .child(self.stands(mbtn(format!("show-{id}"), "Open the session", true, key_of(Key::Show)), format!("show-{id}"), key_of(Key::Show), "Open the session", cx, move |this, cx| this.ask_key(&s1, Key::Show, cx)))
                     .child(self.stands(mbtn(format!("again-{id}"), "Try again", false, key_of(Key::Again)), format!("again-{id}"), key_of(Key::Again), "Try again", cx, move |this, cx| this.ask_key(&s2, Key::Again, cx)))
+                    .into_any_element(),
+            );
+            return card_box(true).children(body).into_any_element();
+        }
+        if crate::questions::only_there(set) {
+            let s = set.clone();
+            let words = only_there_words(set, card_title(&set.title));
+            body.push(self.room("words", 10.0, words, cx));
+            body.push(
+                acts_row()
+                    .child(self.stands(mbtn(format!("show-{id}"), "Open the session", true, key_of(Key::Show)), format!("show-{id}"), key_of(Key::Show), "Open the session", cx, move |this, cx| this.ask_key(&s, Key::Show, cx)))
                     .into_any_element(),
             );
             return card_box(true).children(body).into_any_element();

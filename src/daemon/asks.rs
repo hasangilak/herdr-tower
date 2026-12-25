@@ -34,6 +34,8 @@ mod landed;
 #[cfg(test)]
 mod stopped;
 mod withdrawn;
+#[cfg(test)]
+mod question_tests;
 
 use landed::Went;
 
@@ -933,6 +935,8 @@ pub struct Asks {
     screen: Screen,
     /// A session's dialog, looked at once; tests give their own.
     looks: Looks,
+    /// Whether something else of a session is open while its question stands (`calls::open_beside_question`).
+    open_beside: Arc<dyn Fn(&str) -> Option<bool> + Send + Sync>,
     /// A reply's way into its session; tests give their own.
     finds: Finds,
     types: Types,
@@ -1077,6 +1081,7 @@ impl Asks {
             decisions: Arc::default(),
             screen: Arc::new(|address: &str| hc::screen(address).ok().filter(|o| o.code == 0).map(|o| o.stdout)),
             looks: Arc::new(look),
+            open_beside: Arc::new(|address: &str| if cfg!(test) { Some(false) } else { open_beside(address) }),
             finds: Arc::new(hc::lookup),
             types: Arc::new(type_into),
             keys: Arc::new(|address: &str| Box::new(questions::Hc { address: address.into() })),
@@ -1744,8 +1749,15 @@ impl Asks {
             // have no question), and the set's id changes once the rest is. It
             // isn't shown, nor given to the brain, until it is whole (or after a
             // few seconds, as much as there is).
+            // (Nor while the screen doesn't show the question there is: half drawn, or a look the tower
+            // doesn't know. That one goes to the user and stays theirs, so it is no rash word.)
             for _ in 0..10 {
-                if !matches!((me.looks)(&address), Shown::Dialog(s) if s.kind == "claude-ask" && !s.exact) {
+                let soon = match (me.looks)(&address) {
+                    Shown::Dialog(s) => s.kind == "claude-ask" && (!s.exact || questions::only_there(&s)),
+                    Shown::Unread(t) => asks_a_question(&t["status"]),
+                    _ => false,
+                };
+                if !soon {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(800));
@@ -1866,8 +1878,7 @@ impl Asks {
         };
         for set in open {
             let Ok(out) = hc::run(&["read", &set.session]) else { continue };
-            let Some(screen) = questions::parse_screen(&out.stdout) else { continue };
-            if questions::dialog_moved(&set, &screen) {
+            if questions::moved_on(&set, &out.stdout) {
                 eprintln!("[questions] {} ({}): its dialog moved on in the terminal; reading it again", set.id, set.session);
                 self.refresh(&set.session);
             }
@@ -2494,6 +2505,7 @@ impl Asks {
                     if set.command.is_empty() {
                         (set.command, set.dir, set.held, set.own) = (o.command.clone(), o.dir.clone(), o.held.clone(), o.own.clone());
                     }
+                    questions::keep_ticks(&mut set, o);
                     set.reason = questions::reason_now(&set, &set.reason);
                     (set.does, set.reading) = (o.does.clone(), o.reading);
                     // What a tab was answered with stays known after the screen stops showing it.
@@ -2602,6 +2614,11 @@ impl Asks {
         if new && set.coming.is_some() {
             self.give_buttons(&set);
             set = self.get(&set.id).unwrap_or(set);
+        }
+        // Its dialog takes no answer from here: the user's at once, with all it asks.
+        if set.state.decision == Decision::Deciding && questions::only_there(&set) {
+            self.escalate(&set.id, questions::ONLY_THERE);
+            return self.get(&set.id).unwrap_or(set);
         }
         // Not all of it can be read: the user's at once, with no recommendation (it would go by a part of it).
         if set.state.decision == Decision::Deciding && questions::unread(&set) {
@@ -3564,7 +3581,7 @@ impl Asks {
     /// The tower's own yes to `set` (`own_yes`), when it has one.
     /// None for one it can't read whole.
     fn own_yes_of(&self, set: &QuestionSet) -> Option<questions::RuleYes> {
-        if questions::unread(set) {
+        if questions::out_of_reach(set).is_some() {
             return None;
         }
         if let Some(yes) = questions::memory_yes(set) {
@@ -3900,9 +3917,10 @@ impl Asks {
         }
         let address = known.as_ref().map(|s| s.session.clone()).unwrap_or_else(|| target.to_string());
         let mut shown = (self.looks)(&address);
-        // (Its command isn't found this time: it may be in the transcript in a moment.)
+        // (Its command isn't found this time: it may be in the transcript in a moment. Or the screen doesn't show the
+        // question it showed before.)
         for _ in 0..FIND_AGAIN {
-            let lost = |k: &QuestionSet| matches!(&shown, Shown::Dialog(n) if questions::command_lost(k, n));
+            let lost = |k: &QuestionSet| matches!(&shown, Shown::Dialog(n) if questions::command_lost(k, n) || questions::only_there(n) && !questions::only_there(k));
             if !known.as_ref().is_some_and(lost) {
                 break;
             }
@@ -3965,6 +3983,16 @@ impl Asks {
                 bail!("the questions changed since they were shown (now {}); the card shows them now: check it and submit again", shown.id);
             }
         }
+        if questions::only_there(&now) {
+            if auto {
+                bail!(Held(questions::ONLY_THERE.into()));
+            }
+            self.upsert(now);
+            bail!("nothing was typed: {}", questions::ONLY_THERE);
+        }
+        if let Some(k) = &known {
+            questions::keep_ticks(&mut now, k);
+        }
         // The user is in the dialog, answering it in the terminal: the tower's own answer stays out.
         let there = questions::answered_there(&now);
         if auto && now.kind == "claude-ask" && now.tabs.len() > 1 && (!there.is_empty() || now.current_tab != 0) {
@@ -3997,6 +4025,10 @@ impl Asks {
             // in), nothing more goes in: not a key, not a word.
             let id = now.id.clone();
             let open = || (!tracked || self.get(&id).is_some()) && self.stands_still(&now, &looked);
+            // A key for its question could land in what comes up behind that: then none goes in.
+            if now.kind == "claude-ask" && let Some(why) = kept_from((self.open_beside)(&address)) {
+                return Err(questions::Stopped { step: "the question".into(), message: why.into() });
+            }
             let mut term = Guarded { term: (self.keys)(&address), open: &open, went_on: &|| self.next_shows(&now), same_one: &|| self.is_still(&now) };
             questions::drive(&mut term, &now, &answers, submit)
         });
@@ -4600,6 +4632,20 @@ fn dialog_on(text: &str, failover: bool) -> Option<questions::Screen> {
     (screen.kind != "menu" || !failover || !super::failover::limit_on_screen(text)).then_some(screen)
 }
 
+/// Whether something else of the session at `address` is open while its question stands. None: nobody can tell.
+pub fn open_beside(address: &str) -> Option<bool> {
+    crate::calls::open_beside_question(&withdrawn::transcript(address, &Value::Null)?)
+}
+
+/// Why no key goes to a question, by `open_beside`. None: they may.
+pub fn kept_from(open: Option<bool>) -> Option<&'static str> {
+    match open {
+        Some(false) => None,
+        Some(true) => Some("a helper or another command of that session is open too, and the answer could land in its prompt: answer in the session, or try again in a moment"),
+        None => Some("whether that session waits for something else too can't be read: answer in the session"),
+    }
+}
+
 /// What a session's terminal shows, looked at once.
 pub enum Shown {
     /// A dialog, read.
@@ -4638,13 +4684,54 @@ fn look(address: &str) -> Shown {
     }
 }
 
+/// Herdr says that the session asks a question of its own: its hook heard Claude Code ask for `AskUserQuestion`.
+fn asks_a_question(status: &Value) -> bool {
+    status["kind"] == "question" || status["msg"].as_str().is_some_and(|m| m.trim_start().starts_with("answer: "))
+}
+
+/// What a blocked Claude Code session shows on its screen (`text`), with the questions of its open `AskUserQuestion`
+/// call, where that is what it shows (`asked` looks for them in its transcript).
+///
+/// Whether it is a question comes from there and from `status` (Herdr's), before any word on the screen: a question
+/// never becomes a permission, however its dialog looks. Matched to the screen, it is answered from here; else it
+/// shows whole, to be answered in the session. `covered`: something of the user's stands in front of it (a side chat).
+/// While the question is open, a permission's prompt is one only if it asks nothing the question does ("Do you want
+/// to …?" with other words: a helper's too), or if its message has a command that waits as well and Herdr says so.
+fn claudes_dialog(
+    text: &str,
+    status: &Value,
+    failover: bool,
+    asked: impl FnOnce() -> Option<questions::Asked>,
+    covered: impl FnOnce() -> bool,
+) -> Option<(questions::Screen, Option<Vec<questions::Tab>>)> {
+    let screen = dialog_on(text, failover);
+    let its = asks_a_question(status);
+    let kind = screen.as_ref().map_or("", |s| s.kind.as_str());
+    let prompt = matches!(kind, "permission" | "plan");
+    let approves = status["kind"] == "permission" || status["msg"].as_str().is_some_and(|m| m.trim_start().starts_with("approve "));
+    match asked() {
+        Some(questions::Asked { tabs, beside, .. }) => match questions::asked_on(text, &tabs) {
+            Some(s) => Some((s, Some(tabs))),
+            None if !its && prompt && screen.as_ref().is_some_and(|s| !questions::one_of_them(&s.question, &tabs)) => screen.map(|s| (s, None)),
+            None if !its && approves && beside => screen.map(|s| (s, None)),
+            None if covered() => None,
+            None => Some((questions::unmatched(&tabs), Some(tabs))),
+        },
+        // Its call isn't in the transcript (yet): a question by its look, or by nothing at all. Or that question is
+        // over, and the prompt after it stands there already, whole.
+        None => screen.filter(|s| !its || matches!(s.kind.as_str(), "ask" | "review") || prompt && !s.cut).map(|s| (s, None)),
+    }
+}
+
 fn read_dialog(address: &str, t: &Value, screen_text: &str, read_ms: u64) -> Option<QuestionSet> {
-    let screen = dialog_on(screen_text, super::failover::get().is_some())?;
+    let failover = super::failover::get().is_some();
     let app = hc::agent_app(t).unwrap_or_default();
-    let transcript = if matches!(screen.kind.as_str(), "ask" | "review") && app == "claude-code" {
-        t["foreground"]["pid"].as_u64().and_then(|p| questions::transcript_of(p as u32)).and_then(|j| questions::transcript_questions(&j))
+    let (screen, transcript) = if app == "claude-code" {
+        let asked = || t["foreground"]["pid"].as_u64().and_then(|p| questions::transcript_of(p as u32)).and_then(|j| questions::transcript_questions(&j));
+        let covered = || super::aside::needs_nobody(address, Some(screen_text)) || behind_a_line(screen_text);
+        claudes_dialog(screen_text, &t["status"], failover, asked, covered)?
     } else {
-        None
+        (dialog_on(screen_text, failover)?, None)
     };
     let addr = t["address"].as_str().unwrap_or(address).to_string();
     let context = crate::history::jobs(&crate::history::load()).into_iter().find(|j| j.session == addr && j.open()).map(|j| j.title).unwrap_or_default();
@@ -10743,7 +10830,7 @@ pub(super) mod tests {
     }
 
     /// Decided for the tower to answer. (`recommend` starts that in a thread of its own.)
-    fn decided_auto(a: &Asks, id: &str, recs: Vec<questions::TabRecs>) -> QuestionSet {
+    pub(super) fn decided_auto(a: &Asks, id: &str, recs: Vec<questions::TabRecs>) -> QuestionSet {
         let mut i = a.inner.lock().unwrap();
         let s = i.sets.iter_mut().find(|s| s.id == id).unwrap();
         s.recommendations = Some(recs);
@@ -11925,7 +12012,7 @@ pub(super) mod tests {
     #[test]
     fn a_dialog_read_again_tab_by_tab_follows_and_keeps_its_answers() {
         let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
-        let tabs = questions::transcript_questions(&fixture("claude-ask-transcript.jsonl")).unwrap();
+        let tabs = questions::transcript_questions(&fixture("claude-ask-transcript.jsonl")).unwrap().tabs;
         let read = |name: &str| {
             let mut s = questions::build("t21", "web", false, &questions::parse_screen(&fixture(name)).unwrap(), Some(tabs.clone()), "", "");
             s.at_ms = crate::history::now_ms();

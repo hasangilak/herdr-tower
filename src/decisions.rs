@@ -678,6 +678,9 @@ pub struct Decision {
     /// Why it is the user's: the rule or reason that sent a question to
     /// them, `merge`, the category `tower raise` gave, how a task failed.
     pub why: String,
+    /// As its question set has it (`QuestionSet::cut`): of a `question`, that it is answered in its session only.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
     pub options: Vec<Opt>,
     /// What a question's answers send beyond their labels (`Asked::sends`); every other card's are read off its press (`sends_now`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1207,7 +1210,7 @@ impl Decision {
         };
         // (What a PR's own button sends stands with what the others do.)
         let prs: Vec<PrRef> = self.prs.iter().map(|p| PrRef { repair: None, ..p.clone() }).collect();
-        json!({
+        let mut v = json!({
             "id": self.id,
             "key": self.key,
             "kind": self.kind.word(),
@@ -1243,7 +1246,12 @@ impl Decision {
             "asked_back": self.asked_back.iter().filter(|a| !a.reading).map(AskedBack::view).collect::<Vec<_>>(),
             "notes": self.notes,
             "too": self.too,
-        })
+        });
+        // (Left out when it isn't so, as in its question set.)
+        if self.cut {
+            v["cut"] = json!(true);
+        }
+        v
     }
 
     /// One line for `tower decisions` on a terminal.
@@ -1541,6 +1549,7 @@ pub struct Asked {
     pub does: Option<crate::command::Says>,
     pub reading: bool,
     pub why: String,
+    pub cut: bool,
     pub options: Vec<Opt>,
     /// What they send beyond their labels (`sends_of`). A permission's has none.
     pub sends: Vec<Sends>,
@@ -1711,6 +1720,7 @@ pub fn asked(set: &QuestionSet) -> Option<Asked> {
         does: set.does.clone(),
         reading: set.reading,
         why: set.reason.clone(),
+        cut: set.cut,
         options: options_of(set),
         sends: sends_of(set),
         tabs: set.tabs.len(),
@@ -3435,6 +3445,7 @@ impl Book {
                     d.gist = Some(crate::gist::Gist { ask: s.ask.clone(), summary: s.summary.clone(), of: crate::gist::hash(d) });
                 }
                 d.why = lead.why.clone();
+                d.cut = lead.cut;
                 d.options = lead.options.clone();
                 d.sends = lead.sends.clone();
                 d.scores = lead.scores.clone();

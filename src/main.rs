@@ -1578,6 +1578,9 @@ fn run(cli: Cli) -> Result<()> {
                 let Some(set) = daemon::asks::detect(&target) else { bail!("{target} isn't blocked on a dialog the tower can read") };
                 let answers: Vec<questions::Answer> = serde_json::from_value(answers)?;
                 let _typing = hc::typing_within(&set.session, hc::HISTORY_ENDS)?;
+                if set.kind == "claude-ask" && let Some(why) = daemon::asks::kept_from(daemon::asks::open_beside(&set.session)) {
+                    bail!("{why}");
+                }
                 let mut term = questions::Hc { address: set.session.clone() };
                 return match questions::drive(&mut term, &set, &answers, !no_submit) {
                     Ok(()) => {

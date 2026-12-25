@@ -1,0 +1,10 @@
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  Paint   Tools   When   Submit
+
+  Which tools go into the shed?
+  ↑ 3. [ ] Ladder
+           It only fits on the wall.
+    4. [ ] Type something else
+  ❯    Next
+  +2 more options
+  ↑/↓ to navigate · enter to confirm · esc to cancel

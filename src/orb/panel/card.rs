@@ -602,7 +602,7 @@ impl Panel {
         if d.count > 1 {
             small.push(format!("asked {} times", d.count));
         }
-        let of = set.filter(|(s, _)| s.tabs.len() > 1).map(|(s, t)| if t >= s.tabs.len() { "Review".to_string() } else { format!("{} of {}", t + 1, s.tabs.len()) });
+        let of = set.filter(|(s, _)| s.tabs.len() > 1 && !crate::questions::only_there(s)).map(|(s, t)| if t >= s.tabs.len() { "Review".to_string() } else { format!("{} of {}", t + 1, s.tabs.len()) });
         let d2 = d.clone();
         // How long it waits, or in its place that there is news, in a room of its own: what comes and
         // goes there never decides how many lines the head has, so the answers below stay put.
@@ -673,6 +673,9 @@ impl Panel {
         if set.status == "failed" && !self.again(&set.id) {
             let why = error.or_else(|| set.error.clone()).unwrap_or_else(|| "It stopped.".into());
             return vec![headline("Your answer didn't go in", open).into_any_element(), about(&format!("{} Nothing more was typed.", sentence(&why)))];
+        }
+        if crate::questions::only_there(set) {
+            return super::questions::only_there_words(set, headline(&plain(&set.title), open).into_any_element());
         }
         if t >= n {
             out.push(headline("Send these answers?", open).into_any_element());
@@ -811,7 +814,7 @@ impl Panel {
     pub(super) fn set_answers(&mut self, set: &QuestionSet, cx: &gpui::App) -> Vec<Answer> {
         let t = self.step_of(set);
         let keys = self.ask_keys(set);
-        let recs = set.recommendations.as_ref().and_then(|r| r.iter().find(|r| r.tab == t)).filter(|r| !r.options.is_empty());
+        let recs = set.recommendations.as_ref().and_then(|r| r.iter().find(|r| r.tab == t)).filter(|r| !r.options.is_empty() && !crate::questions::only_there(set));
         let chosen = self.chosen(&set.id, t);
         let Some(tab) = set.tabs.get(t) else {
             // The review, or a set of one that is over.
@@ -1005,6 +1008,7 @@ impl Panel {
     /// Your own words, and Details.
     fn card_foot(&mut self, d: &Decision, set: Option<(&QuestionSet, usize)>, answers: &[Answer], open: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let g = glass();
+        let there_only = set.is_some_and(|(s, _)| crate::questions::only_there(s));
         let (id, tab) = match set {
             Some((s, t)) => (s.id.clone(), t),
             None => (d.id.clone(), 0),
@@ -1012,7 +1016,7 @@ impl Panel {
         let merge = d.kind == Kind::Merge;
         // Where words can be typed at all.
         let words = match set {
-            Some((s, t)) => s.status != "failed" && t < s.tabs.len() && !there(s, t) && !(unread(s, t) && s.tabs.len() > 1) && (s.tabs[t].allows_other || s.tabs[t].options.is_empty()),
+            Some((s, t)) => s.status != "failed" && !there_only && t < s.tabs.len() && !there(s, t) && !(unread(s, t) && s.tabs.len() > 1) && (s.tabs[t].allows_other || s.tabs[t].options.is_empty()),
             None => d.kind != Kind::Blocked,
         };
         let field = self.asks.other_open(&id, tab).filter(|_| words);
@@ -1082,11 +1086,11 @@ impl Panel {
         }
         let mut row = h_flex().w_full().gap(px(6.0)).items_center();
         // Back to the question before; ticks go with a button.
-        if let Some((s, t)) = set.filter(|(s, t)| s.tabs.len() > 1 && *t > 0) {
+        if let Some((s, t)) = set.filter(|(s, t)| s.tabs.len() > 1 && *t > 0 && !there_only) {
             let id2 = s.id.clone();
             row = row.child(mbtn(format!("back-{id}"), "Back", false, None).on_click(cx.listener(move |this, _, _, cx| this.turn_to(&id2, t - 1, cx))));
         }
-        if let Some((s, t)) = set.filter(|(s, t)| s.tabs.len() > 1 && *t < s.tabs.len() && there(s, *t)) {
+        if let Some((s, t)) = set.filter(|(s, t)| s.tabs.len() > 1 && *t < s.tabs.len() && there(s, *t) && !there_only) {
             let s = s.clone();
             row = row.child(self.stands(mbtn(format!("next-{id}"), "Next", false, None), format!("next-{id}"), None, "Next", cx, move |this, cx| this.commit(&s, t, cx)));
         }
