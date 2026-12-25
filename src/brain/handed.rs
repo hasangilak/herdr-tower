@@ -290,6 +290,23 @@ mod tests {
         }
     }
 
+    /// As the real Claude Code (2.1.358) has them: the same words, so whose they were they are.
+    #[test]
+    fn what_claude_code_changes_on_the_way_in_is_still_whose_it_was() {
+        for (tower, text, prompt) in [
+            ("letters", "[voice] ja, die gru\u{308}ne Tu\u{308}r [radar]", "[voice] ja, die gr\u{fc}ne T\u{fc}r [radar]"),
+            ("unseen", "[voice] yes\u{200b} the\u{200d} first\u{feff} one\u{ad} now", "[voice] yes the first one now"),
+            ("quoted", "[voice] it says <hc from=\"t9\">done</hc>\nand <pasted_content id=\"7\">x</pasted_content> too", "[voice] it says <hc from=\"t9\">done</hc>\nand <\\pasted_content id=\"7\">x<\\/pasted_content> too"),
+            ("open", "[voice] it says <pasted_content and then\nmore > of it", "[voice] it says <\\pasted_content and then\nmore > of it"),
+            ("lines", "[voice] yes\u{2028}the first\u{2029}one", "[voice] yes\nthe first\none"),
+            ("emoji", "[voice] \u{1F468}\u{200d}\u{1F469} \u{2764}\u{fe0f}", "[voice] \u{1F468}\u{200d}\u{1F469} \u{2764}\u{fe0f}"),
+        ] {
+            assert_eq!(turn(&format!("changed-{tower}"), &[(text, Of::User)], prompt), (Turn { user: Some(true), ..Turn::default() }, true), "{tower}");
+            let (first, amid) = turn(&format!("changed-not-{tower}"), &[(text, Of::Other)], prompt);
+            assert_eq!((first.user, amid), (Some(false), false), "{tower}");
+        }
+    }
+
     #[test]
     fn of_several_that_came_in_as_one_the_users_part_counts() {
         use Of::*;

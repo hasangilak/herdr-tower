@@ -265,11 +265,36 @@ pub fn words(text: &str) -> String {
     plain(text).to_lowercase()
 }
 
+/// A sign nobody sees: Claude Code leaves it out of what it takes in (in an emoji it lets some stand).
+pub fn unseen(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fdd0}'..='\u{fdef}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}' | '\u{fffd}'..='\u{ffff}' | '\u{e0000}'..='\u{e0fff}')
+}
+
+/// A text in the one form that is the same before Claude Code took it in and
+/// after: it leaves out the signs nobody sees, makes a letter and its mark
+/// one letter, and puts a backslash into a `<pasted_content …>` that is only
+/// quoted. (For comparing: an emoji can lose its colour here.)
+pub fn one_form(text: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let mut last = ' ';
+    let seen = |c: &char| {
+        let is = !(unseen(*c) || last == '<' && *c == '\\');
+        if is {
+            last = *c;
+        }
+        is
+    };
+    crate::hc::clean(text).chars().filter(seen).nfc().collect()
+}
+
 /// A text without what delivered it (`<hc from=…>`, `<pasted_content …>` and
-/// their ends), without control characters, every run of whitespace one space.
+/// their ends), without control characters, in `one_form`, every run of
+/// whitespace one space.
 pub fn plain(text: &str) -> String {
+    let text = one_form(text);
     let mut out = String::new();
-    let mut rest = text;
+    let mut rest = &*text;
     while let Some(i) = rest.find('<') {
         out.push_str(&rest[..i]);
         let tail = &rest[i..];
@@ -286,7 +311,7 @@ pub fn plain(text: &str) -> String {
         }
     }
     out.push_str(rest);
-    crate::hc::clean(&out).split_whitespace().collect::<Vec<_>>().join(" ")
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The same words: equal, or (for a text long enough to tell) the start of
@@ -538,6 +563,26 @@ mod tests {
         let id = l.note("t8", "run the migrations check please", "queue", T0);
         l.done(id, true, T0 + 100);
         assert_eq!(l.whose("t8", "run the migrations check please", None, T0 + WORDS_MS + 1), Whose::User);
+    }
+
+    /// A text of the tower's that Claude Code changed on its way in is still the tower's, hours later too.
+    #[test]
+    fn a_text_that_came_in_changed_is_the_same_text() {
+        for (n, (typed, came)) in [("Streich die Tu\u{308}r.", "Streich die T\u{fc}r."), ("Paint\u{200b} the boat\u{ad}shed.", "Paint the boatshed."), ("It says <pasted_content id=\"7\">x</pasted_content>", "It says <\\pasted_content id=\"7\">x<\\/pasted_content>")].into_iter().enumerate() {
+            let (mut l, at) = (Log::default(), format!("t{n}"));
+            let id = l.note_as(&at, typed, QUEUE, true, T0);
+            l.done(id, true, T0 + 100);
+            assert_eq!(l.whose(&at, came, None, T0 + 3_600_000), Whose::Tower(QUEUE.into()), "{came}");
+            assert_eq!(l.whose(&at, came, None, T0 + 3_700_000), Whose::User, "once");
+        }
+        // Each sign on its own, as Claude Code 2.1.358 has them: gone, or there still.
+        for c in "\u{ad}\u{34f}\u{115f}\u{1160}\u{17b4}\u{180b}\u{180e}\u{200b}\u{200c}\u{200d}\u{2060}\u{2061}\u{2062}\u{2063}\u{2064}\u{206a}\u{206b}\u{206c}\u{206d}\u{206e}\u{206f}\u{3164}\u{fe00}\u{fe0e}\u{fe0f}\u{feff}\u{ffa0}\u{fff9}\u{fffa}\u{fffb}\u{e0041}".chars() {
+            assert_eq!(plain(&format!("a{c}b")), "ab", "{c:?}");
+        }
+        for c in "\u{600}\u{605}\u{6dd}\u{70f}\u{8e2}\u{2800}\u{20e3}\u{fffc}\u{e000}\\<>".chars() {
+            assert_eq!(plain(&format!("a{c}b")), format!("a{c}b"));
+        }
+        assert_eq!(plain("a\\b < \\c"), "a\\b < \\c");
     }
 
     /// A message from another session is no prompt of the user's, however it

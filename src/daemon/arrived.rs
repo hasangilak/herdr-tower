@@ -310,10 +310,7 @@ fn rewritten(text: &str) -> bool {
         begins.chain([line.len()]).any(|end| picture(&line[..end]))
     };
     let apart = |c| matches!(c, '\u{300}'..='\u{36f}' | '\u{1100}'..='\u{11ff}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{3099}' | '\u{309a}');
-    let unseen = |c| {
-        matches!(c, '\u{ad}' | '\u{61c}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}')
-    };
-    text.lines().any(pictures) || text.chars().any(|c| apart(c) || unseen(c))
+    text.lines().any(pictures) || text.chars().any(|c| apart(c) || typed::unseen(c))
 }
 
 fn written_ms(path: &Path) -> Option<u64> {
@@ -689,16 +686,16 @@ mod tests {
     /// can tell. When it stands there as typed, it is there.
     #[test]
     fn a_text_written_down_in_other_words_may_be_there() {
-        let p = file("words", &[user(1, "[Image #1] Which boat is this?"), user(2, "Paint the T\u{fc}r."), user(3, "Draw it like \u{2600}\u{fe0f}")]);
+        let p = file("words", &[user(1, "[Image #1] Which boat is this?"), user(2, "Paint the T\u{fc}r."), user(3, "Draw it like \u{2600}\u{fe0f}"), user(4, "It says <\\pasted_content id=\"7\">x<\\/pasted_content> there"), user(5, "Paint the boatshed.")]);
         let ask = |text: &str| in_transcripts(&[(p.clone(), true)], text, 0);
         for text in [
             "Which boat is this?\n/tmp/shed/boat.png",
             "  \"/tmp/shed/The old boat.JPG\"  \nWhich boat is this?",
             "/tmp/shed/boat.webp /tmp/shed/oars.txt",
             "/tmp/shed/boat.gif '/tmp/shed/oars.txt'",
-            "Paint the Tu\u{308}r.",
+            "Paint the Tu\u{308}ren.",
             "Paint\u{200b} the shed.",
-            "Paint the boat\u{ad}shed.",
+            "Paint the boat\u{ad}house.",
             "\u{feff}Paint the shed.",
         ] {
             assert_eq!(ask(text), None, "{text:?}");
@@ -706,7 +703,9 @@ mod tests {
         for text in ["Is /tmp/shed/boat.png the old one?", "Save it as boat.png, then stop.", "Paint the \u{fc}ber boat.", "Look at /tmp/shed/oars.txt"] {
             assert_eq!(ask(text), Some(false), "{text:?}");
         }
-        assert_eq!(ask("Draw it like \u{2600}\u{fe0f}"), Some(true));
+        for text in ["Draw it like \u{2600}\u{fe0f}", "Paint the Tu\u{308}r.", "Paint the boat\u{ad}shed.\u{200b}", "It says <pasted_content id=\"7\">x</pasted_content> there"] {
+            assert_eq!(ask(text), Some(true), "{text:?}");
+        }
     }
 
     /// A line from before it stands behind the message, far from it: it is found all the same.

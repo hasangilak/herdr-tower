@@ -113,7 +113,7 @@ pub fn may_unhold(caller: &Caller, word: &Word, held: u64, why: &str) -> Result<
 
 /// The words of `s`, case and signs aside.
 fn plain(s: &str) -> Vec<String> {
-    s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+    typed::one_form(s).split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
 }
 
 /// Whether `words` are one or more whole sentences in a row of what the user
@@ -122,7 +122,7 @@ fn plain(s: &str) -> Vec<String> {
 /// build is green").
 fn says(said: &str, words: &str) -> bool {
     let mut sentences = vec![vec![]];
-    for line in said.lines() {
+    for line in typed::one_form(said).lines() {
         for word in line.split_whitespace() {
             sentences.last_mut().unwrap().extend(plain(word));
             if word.trim_end_matches(['"', '\'', ')', '”', '’', '»']).ends_with(['.', '!', '?', '…']) {
@@ -557,6 +557,12 @@ mod tests {
         // Dictated, without a sign: all of it.
         assert!(says("yes the second one but not today", "Yes, the second one, but not today."));
         assert!(!says("yes the second one but not today", "yes the second one"));
+        // In letters that Claude Code writes otherwise, or with signs nobody sees: theirs as it stands in the transcript.
+        let heard = "Ja, die gru\u{308}ne Tu\u{308}r.\u{200b} Und den Boots\u{ad}schuppen\u{feff} auch.";
+        for given in ["ja, die gr\u{fc}ne T\u{fc}r", "Und den Bootsschuppen auch.", heard] {
+            assert!(says(heard, given) && quotes(heard, given), "{given}");
+        }
+        assert!(!says(heard, "die gr\u{fc}ne T\u{fc}r"));
         // On a note, a question of theirs about something else is no answer in pieces.
         assert!(may(Act::Answer, &tower(false), &word(false, &[(UP + 5, "what is running on the shop?")]), UP, "what is running").is_err());
     }
