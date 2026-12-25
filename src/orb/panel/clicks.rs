@@ -270,6 +270,19 @@ impl Win<'_> {
         self.read_again();
     }
 
+    /// `cards` are the queue from now on: what `look` finds after the very first drawing of them. (Any other way it is drawn twice.)
+    pub(super) fn first_drawn<R>(&mut self, cards: Vec<Value>, look: impl FnOnce(&Panel) -> R) -> R {
+        write(&self.dir, cards, vec![]);
+        let (panel, t) = (self.panel.clone(), self.panel.read_with(self.cx, |p, _| p.tower.clone()));
+        t.update(self.cx, |t, _| {
+            t.read();
+        });
+        self.cx.update(|window, cx| {
+            drop(window.draw(cx));
+            look(panel.read(cx))
+        })
+    }
+
     pub(super) fn read_again(&mut self) {
         let t = self.panel.read_with(self.cx, |p, _| p.tower.clone());
         t.update(self.cx, |t, cx| {

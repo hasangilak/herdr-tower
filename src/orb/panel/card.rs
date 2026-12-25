@@ -28,6 +28,7 @@ use super::keys::Reach as _;
 use super::prchip::{Line, MergeAct, Step};
 use super::questions::{Choice, Key, answered_there_line, sentence, there, unread};
 use super::still::{No, Takes};
+use super::words::{Text, for_good};
 use super::{AMBER, DONE, NAVY, PALE, Panel, ROSE, glass};
 use crate::history;
 use crate::orb::look::{self, fill, rgb, rgba};
@@ -192,9 +193,10 @@ fn merge_send(card: &str, lines: &[Line], keys: Vec<String>, anyway: bool) -> mo
 }
 
 /// How many of a merge card's PRs show whole: a few; of many the first (the
-/// rest under Details), so the buttons stay in view.
-fn shown_lines(lines: &[Line], open: bool) -> usize {
-    if open || lines.len() <= 4 { lines.len() } else { 3 }
+/// rest under Details), so the buttons stay in view. `all`: Details are open,
+/// or it can't be taken back, and nothing it merges is left out.
+fn shown_lines(lines: &[Line], all: bool) -> usize {
+    if all || lines.len() <= 4 { lines.len() } else { 3 }
 }
 
 /// Of the PRs a merge card folds away, those its button merges with
@@ -472,12 +474,18 @@ pub(super) fn pr_facts(l: &Line) -> (Vec<(Tone, String)>, Vec<(Tone, String)>) {
         let of = v.checks.len();
         let failed: Vec<&str> = v.checks.iter().filter(|c| c.status == crate::prscore::FAILED).map(|c| c.what.as_str()).collect();
         let open: Vec<&str> = v.checks.iter().filter(|c| c.status != crate::prscore::FAILED && c.status != crate::prscore::PASSED).map(|c| c.what.as_str()).collect();
+        // (Into production each is named: that can't be taken back.)
+        let each = |what: &[&str]| what.iter().map(|w| w.trim_end_matches('.')).collect::<Vec<_>>().join("; ");
+        let whole = crate::prs::is_prod(&pr.base);
         if v.all_passed() {
             good.push((Tone::Good, "tested as planned".into()));
+        } else if whole && failed.len() > 1 {
+            mind.push((Tone::Bad, format!("{} planned tests failed: {}", failed.len(), each(&failed))));
         } else if let Some(first) = failed.first() {
             mind.push((Tone::Bad, format!("A planned test failed: {first}")));
         } else if let Some(first) = open.first() {
-            mind.push((Tone::Mind, if open.len() == 1 { format!("Not tested yet: {first}") } else { format!("{} of {of} planned tests aren't done: {first}, …", open.len()) }));
+            let rest = if whole { each(&open) } else { format!("{first}, …") };
+            mind.push((Tone::Mind, if open.len() == 1 { format!("Not tested yet: {first}") } else { format!("{} of {of} planned tests aren't done: {rest}", open.len()) }));
         }
     }
     mind.extend(crate::fixes::line(pr).map(|line| (Tone::Bad, line)));
@@ -582,19 +590,18 @@ impl Panel {
         let answers = self.card_answers(d, cx);
 
         let mut body: Vec<AnyElement> = vec![self.card_top(d, set.as_ref().zip(step), here, now, cx)];
-        let words = match (&set, d.kind) {
+        // The text it is about, and what belongs to a press on it: that is never out of view.
+        let (text, said) = match (&set, d.kind) {
             _ if !lines.is_empty() => self.merge_words(d, &lines, open, cx),
             (Some(set), _) => self.ask_words(d, set, step.unwrap_or(0), cx),
-            _ => self.plain_words(d),
+            _ => (self.plain_words(d), vec![]),
         };
-        // (Which text it is: another one is read anew. A countdown that ticks on in it makes no other one.)
-        let steady = crate::questions::steady;
-        let says = {
-            let asks = set.as_ref().map(|s| (step, steady(&s.detail), s.tabs.iter().map(|t| (t.question.as_str(), t.was.as_str(), t.also.as_str())).collect::<Vec<_>>()));
-            let does: Vec<_> = lines.iter().map(|l| (&l.key, &l.pr.head_sha, &l.pr.title, &l.pr.body, &l.pr.described)).collect();
-            format!("{} {} {:?} {:?} {:?} {asks:?} {does:?}", d.id, d.cut, steady(d.headline()), steady(&d.summary), steady(&d.detail))
-        };
-        body.extend(self.words_box((says, open && !lines.is_empty()), words, super::words::for_good(d), cx));
+        // (Another commit is another change to merge, whatever is written about it.)
+        let which = format!("{} {step:?} {:?}", d.id, lines.iter().map(|l| (&l.key, &l.pr.head_sha)).collect::<Vec<_>>());
+        body.extend(self.words_box(which, text, open && !lines.is_empty(), for_good(d), cx));
+        if !said.is_empty() {
+            body.push(v_flex().debug_selector(|| "said".into()).w_full().flex_none().gap(px(10.0)).children(said).into_any_element());
+        }
         if let Some(why) = self.tower.read(cx).deck.trouble(&d.id) {
             let id = format!("trouble-{}", d.id);
             body.push(div().debug_selector(move || id).child(cstat(sentence(why), true)).into_any_element());
@@ -673,41 +680,49 @@ impl Panel {
     }
 
     /// A decision with no dialog and no PR: its question, and what it is about.
-    fn plain_words(&self, d: &Decision) -> Vec<AnyElement> {
-        let mut out = vec![headline(&title_of(d)).into_any_element()];
+    fn plain_words(&self, d: &Decision) -> Text {
+        let mut out = Text::default();
+        out.says(&title_of(d), headline);
         if d.kind == Kind::Blocked {
-            out.push(about(&crate::decisions::blocked_hint(&d.title)));
-        } else if let Some(text) = summary_of(d, &d.detail) {
-            out.push(about(&text));
+            out.says(&crate::decisions::blocked_hint(&d.title), about);
+        } else {
+            says_about(&mut out, d, &d.detail);
         }
         if let Some(who) = d.goes_to() {
-            out.push(cstat(who, false));
+            out.minds([who.clone()]);
+            out.besides(cstat(who, false));
         }
         out
     }
 
-    /// A question set's: the question showing, or the review of them all.
-    fn ask_words(&mut self, d: &Decision, set: &QuestionSet, t: usize, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// A question set's: the question showing, or the review of them all; and what is said to a press on it.
+    fn ask_words(&mut self, d: &Decision, set: &QuestionSet, t: usize, cx: &mut Context<Self>) -> (Text, Vec<AnyElement>) {
         let n = set.tabs.len();
         let (sending, error, note) = self.card_notes(&set.id);
-        let mut out: Vec<AnyElement> = vec![];
+        let mut out = Text::default();
         if set.status == "failed" && !self.again(&set.id) {
             let why = error.or_else(|| set.error.clone()).unwrap_or_else(|| "It stopped.".into());
-            return vec![headline("Your answer didn't go in").into_any_element(), about(&format!("{} Nothing more was typed.", sentence(&why)))];
+            out.says("Your answer didn't go in", headline);
+            out.says(&format!("{} Nothing more was typed.", sentence(&why)), about);
+            return (out, vec![]);
         }
         if crate::questions::only_there(set) {
-            return super::questions::only_there_words(set, headline(&plain(&set.title)).into_any_element());
+            let all: Vec<_> = set.tabs.iter().map(|t| (&t.question, t.options.iter().map(|o| (&o.label, &o.description)).collect::<Vec<_>>())).collect();
+            let title = plain(&set.title);
+            out.says(&format!("{title} {all:?}"), |_| v_flex().gap(px(10.0)).children(super::questions::only_there_words(set, headline(&title).into_any_element())));
+            return (out, vec![]);
         }
         if t >= n {
-            out.push(headline("Send these answers?").into_any_element());
-            out.push(self.review_rows(set, cx));
+            out.says("Send these answers?", headline);
+            let (words, rows) = self.review_rows(set, cx);
+            out.says(&words, |_| rows);
         } else if there(set, t) {
             let tab = &set.tabs[t];
-            out.push(headline(&plain(if tab.question.is_empty() { &tab.title } else { &tab.question })).into_any_element());
-            out.push(about(&answered_there_line(tab)));
+            out.says(&plain(if tab.question.is_empty() { &tab.title } else { &tab.question }), headline);
+            out.says(&answered_there_line(tab), about);
         } else if unread(set, t) && n > 1 {
-            out.push(headline(&plain(&set.tabs[t].title)).into_any_element());
-            out.push(about("The tower hasn't read this question yet. It shows here in a moment; or answer it in the session."));
+            out.says(&plain(&set.tabs[t].title), headline);
+            out.says("The tower hasn't read this question yet. It shows here in a moment; or answer it in the session.", about);
         } else {
             let tab = &set.tabs[t];
             let question = if tab.question.is_empty() { set.title.clone() } else { tab.question.clone() };
@@ -718,38 +733,36 @@ impl Panel {
                 false if d.for_good() => question,
                 false => plain(&question),
             };
-            out.push(headline(&words).into_any_element());
+            out.says(&words, headline);
             // (The first question's are in the summary.)
             if t > 0 && !tab.was.is_empty() {
-                out.push(about(&format!("{}{}", crate::gist::ASKED, tab.was)));
+                out.says(&format!("{}{}", crate::gist::ASKED, tab.was), about);
             }
             if t > 0 && !tab.also.is_empty() {
-                out.push(about(&format!("{}{}", crate::codes::ALSO, tab.also)));
+                out.says(&format!("{}{}", crate::codes::ALSO, tab.also), about);
             }
-            if t == 0
-                && let Some(text) = summary_of(d, if set.detail.trim().is_empty() { &d.detail } else { &set.detail })
-            {
-                out.push(about(&text));
+            if t == 0 {
+                says_about(&mut out, d, if set.detail.trim().is_empty() { &d.detail } else { &set.detail });
             }
             if set.recommendations.is_none() && crate::questions::is_wait(&set.reason) {
-                out.push(about("It waits for you to do this. Reply when it's done."));
+                out.says("It waits for you to do this. Reply when it's done.", about);
             } else if tab.multi {
-                out.push(cstat("Tick what applies, then send.", false));
+                out.besides(cstat("Tick what applies, then send.", false));
             }
         }
-        if sending {
-            out.push(cstat_busy("Sending…"));
-        } else if let Some(e) = error {
-            out.push(cstat(sentence(&e), true));
-        } else if let Some(n) = note {
-            out.push(cstat(n, false));
-        }
-        out
+        let said = if sending {
+            Some(cstat_busy("Sending…"))
+        } else {
+            error.map(|e| cstat(sentence(&e), true)).or(note.map(|n| cstat(n, false)))
+        };
+        (out, said.into_iter().collect())
     }
 
-    /// A merge card's: what its PRs do and how each stands.
-    fn merge_words(&mut self, d: &Decision, lines: &[Line], open: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut out: Vec<AnyElement> = vec![];
+    /// A merge card's: what its PRs do and how each stands; and where its merge does, with what is asked once more.
+    fn merge_words(&mut self, d: &Decision, lines: &[Line], open: bool, cx: &mut Context<Self>) -> (Text, Vec<AnyElement>) {
+        let mut out = Text::default();
+        let into = |l: &Line| format!("#{} into {}", l.pr.number, l.pr.base);
+        let minds = |l: &Line| pr_facts(l).1.into_iter().map(|(_, w)| format!("#{} {w}", l.pr.number)).collect::<Vec<_>>();
         let does = |l: &Line| match crate::describe::about(&l.pr) {
             crate::describe::About::Summary(s) | crate::describe::About::Opening(s) if !s.trim().is_empty() => Some(s),
             crate::describe::About::Missing { asked: true } => Some("It has no description on GitHub. The tower asked its session to write one.".into()),
@@ -757,31 +770,45 @@ impl Panel {
             _ => None,
         };
         if let [l] = lines {
-            out.push(headline(&pr_title(&l.pr.title)).into_any_element());
-            out.extend(does(l).map(|s| about(&s)));
-            out.push(v_flex().gap(px(3.0)).children(facts(l)).into_any_element());
-        } else {
-            out.push(headline(&merge_headline(lines)).into_any_element());
-            let show = shown_lines(lines, open);
-            let some_go = lines.iter().any(Line::clean);
-            for l in &lines[..show] {
-                let out_of = l.held_back().filter(|_| some_go);
-                out.push(
-                    v_flex()
-                        .gap(px(3.0))
-                        .pl(px(10.0))
-                        .border_l_2()
-                        .border_color(rgba(LINE))
-                        .child(div().text_size(px(14.0)).line_height(px(19.0)).font_weight(FontWeight::MEDIUM).child(pr_title(&l.pr.title)))
-                        .when(lines.len() == 2 || open, |el| el.children(does(l).map(|s| div().text_size(px(13.0)).line_height(px(18.0)).text_color(glass().muted).child(s))))
-                        .children(facts(l))
-                        .children(out_of.map(|why| cstat(format!("Not in this merge: {why}."), false)))
-                        .into_any_element(),
-                );
+            out.says(&pr_title(&l.pr.title), headline);
+            if let Some(s) = does(l) {
+                out.says(&s, about);
             }
-            let minds = folded_minds(lines, show);
-            for l in &minds {
-                out.push(
+            out.says(&into(l), |_| v_flex().gap(px(3.0)).children(facts(l)));
+            out.minds(minds(l));
+        } else {
+            // (How many are ready changes with their checks.)
+            let head = merge_headline(lines);
+            out.besides(headline(&head).into_any_element());
+            out.minds([head]);
+            let (always, show) = (shown_lines(lines, for_good(d)), shown_lines(lines, open || for_good(d)));
+            let some_go = lines.iter().any(Line::clean);
+            for (i, l) in lines[..show].iter().enumerate() {
+                let title = pr_title(&l.pr.title);
+                let does = does(l).filter(|_| lines.len() == 2 || open);
+                let out_of = l.held_back().filter(|_| some_go).map(|why| format!("Not in this merge: {why}."));
+                let el = v_flex()
+                    .gap(px(3.0))
+                    .pl(px(10.0))
+                    .border_l_2()
+                    .border_color(rgba(LINE))
+                    .child(div().text_size(px(14.0)).line_height(px(19.0)).font_weight(FontWeight::MEDIUM).child(title.clone()))
+                    .children(does.clone().map(|s| div().text_size(px(13.0)).line_height(px(18.0)).text_color(glass().muted).child(s)))
+                    .children(facts(l))
+                    .children(out_of.clone().map(|why| cstat(why, false)));
+                if i < always {
+                    // (What only Details add isn't asked for.)
+                    let does = does.filter(|_| lines.len() == 2).unwrap_or_default();
+                    out.says(&format!("{title}\n{does}\n{}", into(l)), |_| el);
+                    out.minds(minds(l).into_iter().chain(out_of.map(|why| format!("#{} {why}", l.pr.number))));
+                } else {
+                    out.besides(el.into_any_element());
+                }
+            }
+            // (None are folded away where it can't be taken back.)
+            let folded = folded_minds(lines, show);
+            for l in &folded {
+                out.besides(
                     v_flex()
                         .gap(px(2.0))
                         .pl(px(10.0))
@@ -792,35 +819,36 @@ impl Panel {
                         .into_any_element(),
                 );
             }
-            match lines.len() - show - minds.len() {
+            match lines.len() - show - folded.len() {
                 0 => {}
-                n => out.push(cstat(format!("and {n} more, under Details"), false)),
+                n => out.besides(cstat(format!("and {n} more, under Details"), false)),
             }
         }
-        // Where its merge stands: under way, stopped, or asked once more.
+        for n in d.notes.iter().rev().take(2).rev() {
+            let to = if n.to.is_empty() { String::new() } else { format!(", sent to {}", n.to.join(", ")) };
+            out.besides(cstat(format!("You asked: “{}”{to}", n.text.split_whitespace().collect::<Vec<_>>().join(" ")), false));
+        }
+        // Where its merge stands: under way, stopped, or asked once more. Right over the buttons, whatever the text is scrolled to.
+        let mut said: Vec<AnyElement> = vec![];
         let run = self.run_of(d, cx);
         let running = run.as_ref().filter(|r| !r.over);
         let active = lines.iter().find(|l| l.step != Step::Idle).filter(|_| running.is_none());
         if let Some(r) = running {
             let now = r.links.iter().find(|(_, l)| l != "merged" && !l.starts_with("passed over")).or(r.links.last());
-            out.push(cstat_busy(now.map(|(k, l)| format!("#{}: {l}", k.rsplit('#').next().unwrap_or(""))).unwrap_or_else(|| "Merging…".into())));
+            said.push(cstat_busy(now.map(|(k, l)| format!("#{}: {l}", k.rsplit('#').next().unwrap_or(""))).unwrap_or_else(|| "Merging…".into())));
         } else if let Some(why) = run.as_ref().and_then(|r| r.back.clone()).filter(|_| active.is_none()) {
-            out.push(cstat(format!("Merging stopped: {why}."), true));
+            said.push(cstat(format!("Merging stopped: {why}."), true));
         }
         match active.map(|l| (l, &l.step)) {
-            Some((l, Step::Merging)) => out.push(cstat_busy(format!("Merging #{}…", l.pr.number))),
-            Some((_, Step::Failed(e))) => out.push(cstat(super::prchip::not_merged(e), true)),
+            Some((l, Step::Merging)) => said.push(cstat_busy(format!("Merging #{}…", l.pr.number))),
+            Some((_, Step::Failed(e))) => said.push(cstat(super::prchip::not_merged(e), true)),
             Some((l, _)) => {
                 let asked = again(if self.acts(cx).chain.contains(&d.id) { lines.iter().filter(|l| l.clean()).collect() } else { vec![l] });
-                out.push(div().text_size(px(14.0)).line_height(px(20.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(AMBER)).child(asked).into_any_element());
+                said.push(div().text_size(px(14.0)).line_height(px(20.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(AMBER)).child(asked).into_any_element());
             }
             None => {}
         }
-        for n in d.notes.iter().rev().take(2).rev() {
-            let to = if n.to.is_empty() { String::new() } else { format!(", sent to {}", n.to.join(", ")) };
-            out.push(cstat(format!("You asked: “{}”{to}", n.text.split_whitespace().collect::<Vec<_>>().join(" ")), false));
-        }
-        out
+        (out, said)
     }
 
     /// The answers the card offers as it stands, key 1 first.
@@ -933,13 +961,21 @@ impl Panel {
             // Never the second click of a double one, however late it is handled (macOS counts them by when they were made); ticks take each.
             let what = format!("{}\u{1e}{:?}", a.label, a.press);
             // Of a merge only the first click of a series: the second half of a double one never merges, though its first came too early.
-            let takes = if matches!(a.press, Press::Show(_) | Press::Ask(Key::Show | Key::Change)) { Takes::Away } else if ticks { Takes::Each } else if matches!(a.press, Press::Merge(_)) { Takes::First } else { Takes::Once };
+            // (Only what gives the answer waits for the reading: never the way back, nor what asks once more.)
+            let takes = match a.press {
+                Press::Show(_) | Press::Ask(Key::Show | Key::Change | Key::Again) => Takes::Away,
+                _ if ticks => Takes::Each,
+                Press::Merge(MergeAct::GoAll(_) | MergeAct::Go(..)) => Takes::First,
+                Press::Merge(_) => Takes::Asks,
+                _ => Takes::Once,
+            };
             let el = self.stands_for(takes, el, format!("answer-{}-{i}", d.id), (i < 9).then_some(i), what, cx, move |this, cx| this.press_answer(&d2, i, press.clone(), cx));
             if row {
                 col = col.child(el.w_full());
             } else {
                 shorts += 1;
-                short = short.child(el.flex_auto());
+                // (A long one wraps: it is never wider than the card.)
+                short = short.child(el.flex_auto().max_w_full());
             }
         }
         col.when(shorts > 0, |c| c.child(short)).into_any_element()
@@ -1239,11 +1275,7 @@ impl Panel {
             return out;
         }
         // The whole message, or the command.
-        let text = match set {
-            Some(set) if !set.detail.trim().is_empty() => set.detail.clone(),
-            _ => d.detail.clone(),
-        };
-        let whole = if d.full.trim().chars().count() > text.trim().chars().count() { d.full.trim().to_string() } else { text.trim().to_string() };
+        let whole = whole_of(d, set.map(|s| s.detail.as_str()).filter(|t| !t.trim().is_empty()).unwrap_or(&d.detail)).to_string();
         if d.kind == Kind::Permission {
             if !whole.is_empty() {
                 out.push(verbatim(whole));
@@ -1257,12 +1289,15 @@ impl Panel {
         out
     }
 
-    /// Every answer of a set, each one tap from changing it.
-    fn review_rows(&mut self, set: &QuestionSet, cx: &mut Context<Self>) -> AnyElement {
+    /// Every answer of a set, each one tap from changing it; and that in words.
+    fn review_rows(&mut self, set: &QuestionSet, cx: &mut Context<Self>) -> (String, AnyElement) {
         let g = glass();
+        let mut words = String::new();
         let mut rows = v_flex().gap(px(6.0));
         for (t, tab) in set.tabs.iter().enumerate() {
             let answer = if there(set, t) { Some(answered_there_line(tab)) } else { self.answer_summary(set, t, cx) };
+            let asked = plain(if tab.question.is_empty() { &tab.title } else { &tab.question });
+            words.push_str(&format!("{asked}\n{answer:?}\n"));
             let id = set.id.clone();
             rows = rows.child(
                 v_flex()
@@ -1276,7 +1311,7 @@ impl Panel {
                     .hover(|s| s.bg(rgba(LINE)))
                     .text_size(px(13.0))
                     .line_height(px(18.0))
-                    .child(div().text_color(g.muted).child(plain(if tab.question.is_empty() { &tab.title } else { &tab.question })))
+                    .child(div().text_color(g.muted).child(asked))
                     .child(match answer {
                         Some(a) => div().font_weight(FontWeight::SEMIBOLD).child(a),
                         None => div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(ROSE)).child("Not answered yet"),
@@ -1284,7 +1319,7 @@ impl Panel {
                     .on_click(cx.listener(move |this, _, _, cx| this.turn_to(&id, t, cx))),
             );
         }
-        rows.into_any_element()
+        (words, rows.into_any_element())
     }
 
     /// The queue: the card showing, and the rest a line each. `here`: the
@@ -1621,11 +1656,18 @@ impl Panel {
 /// What a card is about when nothing else says it: its summary; a text's
 /// opening while there is none (all of it is under Details); nothing when
 /// that is only the question again.
+/// What can't be taken back is shown whole then: the command, not its first line.
 fn summary_of(d: &Decision, text: &str) -> Option<String> {
     if !d.summary.trim().is_empty() {
         // (With what was asked first in it, the tower's words for that, or an answer's first words: word for word.)
         let first = !d.asked.is_empty() || !d.also.is_empty() || d.options.iter().any(|o| o.why.starts_with(crate::codes::WAS));
         return Some(if first { d.summary.trim().to_string() } else { plain(&d.summary) });
+    }
+    if for_good(d) {
+        let whole = whole_of(d, text);
+        // (Its headline can be shorter than what was asked.)
+        let said = whole.is_empty() || crate::decisions::normalise(whole) == crate::decisions::normalise(&title_of(d));
+        return (!said).then(|| if d.kind == Kind::Permission { whole.to_string() } else { whole.lines().map(crate::describe::plain).collect::<Vec<_>>().join("\n") });
     }
     // A command or a plan isn't prose: "Details" has it.
     if text.trim().is_empty() || crate::decisions::normalise(text) == crate::decisions::normalise(&d.title_full) {
@@ -1637,6 +1679,25 @@ fn summary_of(d: &Decision, text: &str) -> Option<String> {
     }
     let opening = crate::describe::opening(text);
     Some(if opening.trim().is_empty() { crate::gist::cut_at_word(text.trim(), 200) } else { opening })
+}
+
+/// The whole of what `d` is about: its message or command, `text` when that has no more of it.
+fn whole_of<'a>(d: &'a Decision, text: &'a str) -> &'a str {
+    let (full, text) = (d.full.trim(), text.trim());
+    if full.chars().count() > text.chars().count() { full } else { text }
+}
+
+/// Puts that into `out`. A command that can't be taken back is always there itself, as it is typed: under its summary,
+/// or alone while it has none.
+fn says_about(out: &mut Text, d: &Decision, text: &str) {
+    let command = d.kind == Kind::Permission && for_good(d);
+    if let Some(words) = summary_of(d, text).filter(|_| !command || !d.summary.trim().is_empty()) {
+        out.says(&words, about);
+    }
+    let whole = whole_of(d, text);
+    if command && !whole.is_empty() && crate::decisions::normalise(whole) != crate::decisions::normalise(&title_of(d)) {
+        out.says(whole, |w| verbatim(w.to_string()));
+    }
 }
 
 /// Whether what is typed for the question showing is kept, for its closed field.
@@ -1685,6 +1746,28 @@ mod tests {
         let cut = serde_json::json!({ "kind": "question", "title": "Shall I delete the old…", "title_full": "Shall I delete the old lists?", "asked": "Shall I delete the old lists?", "full": "All of it." });
         assert_eq!((d(cut.clone()).headline(), d(cut).unshown()), ("Shall I delete the old…", Some(("", "All of it."))));
         assert_eq!(d(serde_json::json!({ "kind": "question", "title": "Shall I delete the old…", "title_full": "Shall I delete the old lists?" })).headline(), "Shall I delete the old lists?");
+    }
+
+    /// Without a summary a command that can't be taken back is there whole, and each planned test of a merge into production.
+    #[test]
+    fn what_cant_be_taken_back_is_shown_whole() {
+        let command = "cd lists\nrm -rf 2019 2020\nrm -rf 2021 # the last of them, which nobody has opened since the shop moved to its new address in the spring of that year";
+        let d = |why: &str| serde_json::from_value::<Decision>(serde_json::json!({ "kind": "permission", "title": "Clear the lists?", "why": why, "detail": command })).unwrap();
+        assert_eq!(summary_of(&d("it deletes data for good"), command).as_deref(), Some(command));
+        assert_eq!(summary_of(&d("design"), command).as_deref(), Some("cd lists"));
+        // All of it, when the card itself has only a part.
+        let mut part = d("it deletes data for good");
+        (part.full, part.detail) = (command.into(), "cd lists".into());
+        assert_eq!(summary_of(&part, "cd lists").as_deref(), Some(command));
+        let check = |what: &str, status: &str| crate::prscore::Check { what: what.into(), status: status.into(), ..Default::default() };
+        let minds = |base: &str, status: &str| {
+            let mut l = line(57, base, "passing", Step::Idle);
+            l.pr.validation = Some(crate::prscore::Validation { checks: vec![check("The page opens.", status), check("The list is empty", status)], ..Default::default() });
+            pr_facts(&l).1.into_iter().map(|(_, w)| w).collect::<Vec<_>>()
+        };
+        assert_eq!(minds("main", "planned"), ["2 of 2 planned tests aren't done: The page opens; The list is empty"]);
+        assert_eq!(minds("main", crate::prscore::FAILED), ["2 planned tests failed: The page opens; The list is empty"]);
+        assert_eq!(minds("dev", "planned"), ["2 of 2 planned tests aren't done: The page opens., …"]);
     }
 
     /// What the headline leaves out of a question is said under Details.

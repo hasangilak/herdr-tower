@@ -89,6 +89,8 @@ pub(super) enum Takes {
     /// The first click of a series only, whatever became of it (a merge):
     /// the second half of a double click never merges.
     First,
+    /// As `First`, for a merge's step that merges nothing yet: it asks once more, goes back, or stops.
+    Asks,
     /// As `Once`, for a button beside the card: what the card asks is none of its business.
     Beside,
     /// As `Once`, for one that answers nothing: it puts the card away, or shows more of it.
@@ -260,7 +262,7 @@ impl Places {
         let again = self.refused.take().is_some_and(|had| had == *id);
         self.stood = None;
         let down = self.down.marks.remove(id);
-        if count > 1 && takes != Takes::Each && (!again || takes == Takes::First) {
+        if count > 1 && takes != Takes::Each && (!again || matches!(takes, Takes::First | Takes::Asks)) {
             return Err(None);
         }
         let no = match (down, self.there(id)) {
@@ -384,6 +386,13 @@ impl Still {
     pub(super) fn turns(&self) {
         let mut p = self.0.borrow_mut();
         p.turned = true;
+        p.touch(Instant::now());
+    }
+
+    /// The list went on by a key, between two drawings: the next one takes it as the wheel's.
+    pub(super) fn turned_by_key(&self) {
+        let mut p = self.0.borrow_mut();
+        p.wheel = true;
         p.touch(Instant::now());
     }
 
@@ -607,7 +616,7 @@ impl Panel {
             Takes::Once | Takes::First => true,
             // (What is typed on a merge card is a change for its session.)
             Takes::Typed => self.held_open().is_some_and(|d| d.kind != Kind::Merge),
-            Takes::Each | Takes::Beside | Takes::Away | Takes::Reason => false,
+            Takes::Each | Takes::Asks | Takes::Beside | Takes::Away | Takes::Reason => false,
         }
     }
 

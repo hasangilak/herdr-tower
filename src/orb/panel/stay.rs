@@ -103,6 +103,12 @@ impl Kept {
         self.0.borrow().view
     }
 
+    /// How far the list went for the fields of the open card.
+    #[cfg(test)]
+    pub(super) fn went(&self) -> f32 {
+        self.0.borrow().went
+    }
+
     #[cfg(test)]
     pub(super) fn list_bounds(&self) -> Option<Bounds<Pixels>> {
         self.0.borrow().list.as_ref().map(|l| l.bounds())
@@ -150,13 +156,21 @@ impl Kept {
         true
     }
 
-    /// The list goes on by a page, or back.
-    pub(super) fn by_page(&self, on: bool) {
-        if let Some(list) = &self.0.borrow().list {
-            let (at, page) = (list.offset(), list.bounds().size.height - px(40.0));
-            let to = if on { (at.y - page).max(-list.max_offset().y) } else { (at.y + page).min(px(0.0)) };
-            list.set_offset(point(at.x, to));
+    /// The list goes on by a page, or back, as far as its open card is out of view there: one that is all in view stays put,
+    /// with its answers. Whether it did: the card goes along only when that is told (`Still::turned_by_key`).
+    pub(super) fn by_page(&self, on: bool) -> bool {
+        let kept = self.0.borrow();
+        let (Some(list), Some((_, stood, _))) = (&kept.list, &kept.at) else { return false };
+        let (at, view) = (list.offset(), list.bounds());
+        let out = if on { stood + kept.high - f32::from(view.bottom()) } else { f32::from(view.top()) - stood };
+        if out <= 0.5 {
+            return false;
         }
+        // (Back with a little of what is above it.)
+        let by = (f32::from(view.size.height) - 40.0).min(if on { out } else { out + 40.0 });
+        let to = (at.y + px(if on { -by } else { by })).clamp(-list.max_offset().y, px(0.0));
+        list.set_offset(point(at.x, to));
+        (to - at.y).abs() > px(0.5)
     }
 
     /// The list goes to the first line of its open card.
@@ -281,6 +295,10 @@ impl Element for Stay {
             }
             kept.view = kept.view.max(f32::from(self.scroll.bounds().size.height));
             kept.list = Some(self.scroll.clone());
+            // (How far the list went for the fields of another card is none of this one's business.)
+            if kept.at.as_ref().map(|(had, ..)| had) != self.card.as_ref() {
+                kept.went = 0.0;
+            }
             // (Closed since: opened again it comes up again.)
             kept.fields.retain(|_, f| std::mem::take(&mut f.drawn));
             // (The wheel took it elsewhere since: there it stays.)

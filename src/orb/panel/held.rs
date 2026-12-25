@@ -723,7 +723,7 @@ impl Panel {
 
     /// The gate (`other_by_now`) for words typed on card or question set `id`, and for going to another question of it: which card that is.
     pub(super) fn stale_at(&mut self, id: &str, cx: &mut Context<Self>) -> Option<String> {
-        let card = self.held.as_ref().filter(|h| h.d.id == id || h.set_id.as_deref() == Some(id)).map(|h| h.d.id.clone());
+        let card = self.held_at(id).map(|d| d.id.clone());
         match &self.held {
             Some(_) => card.filter(|_| self.other_by_now(cx)),
             // Refused just now, and what it is now isn't drawn yet: one press of Enter comes twice in a question set.
@@ -809,6 +809,11 @@ impl Panel {
     /// The card that is open, as it is drawn.
     pub(super) fn held_open(&self) -> Option<&Decision> {
         self.held.as_ref().map(|h| &h.d)
+    }
+
+    /// The same, when `id` is its own or its question set's, as the tower calls that now: read again, it has another.
+    pub(super) fn held_at(&self, id: &str) -> Option<&Decision> {
+        self.held.as_ref().filter(|h| h.d.id == id || h.set_id.as_deref() == Some(id)).map(|h| &h.d)
     }
 
     /// `tells`: what has no room there is news.

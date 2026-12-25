@@ -10,7 +10,13 @@
 //! On a card whose answer can't be taken back (`for_good`) a press counts only
 //! when all of the text has been on screen: until then it shows the next part
 //! of it instead, so the number keys alone get there too. Putting a card away,
-//! holding it and ticking send nothing: they don't ask for it.
+//! holding it, ticking, a merge's first step and the way back send nothing:
+//! they don't ask for it.
+//!
+//! What has to be read is what is drawn: each part of the box is put there
+//! with its words (`Text`). What belongs to a press (a merge's second
+//! question, why an answer stopped) stands under the box, over the answers:
+//! never where one would have to scroll for it.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -26,6 +32,7 @@ use super::still::{No, STOOD_MS};
 use super::{Panel, glass};
 use crate::orb::look;
 use crate::orb::model::{Decision, Kind};
+use crate::questions::steady;
 
 /// The part of the window a scrolling text has at least,
 const LEAST: f32 = 0.45;
@@ -52,11 +59,41 @@ enum Fit {
     Box(f32),
 }
 
+/// What stands in the box of the open card, each part with its words: it is another text when, and only when,
+/// something else is drawn there.
+#[derive(Default)]
+pub(super) struct Text {
+    parts: Vec<AnyElement>,
+    says: Vec<String>,
+    minds: Vec<String>,
+}
+
+impl Text {
+    /// `words`, drawn by `draw`.
+    pub(super) fn says<E: IntoElement>(&mut self, words: &str, draw: impl FnOnce(&str) -> E) {
+        // (A countdown that ticks on in it makes it no other text.)
+        self.says.push(steady(words));
+        self.parts.push(draw(words).into_any_element());
+    }
+
+    /// What its parts say of how things stand by now, which changes while one reads: a new line of that is read too.
+    pub(super) fn minds(&mut self, words: impl IntoIterator<Item = String>) {
+        self.minds.extend(words);
+    }
+
+    /// `el`, which nobody has to have read: what Details adds, the user's own words.
+    pub(super) fn besides(&mut self, el: AnyElement) {
+        self.parts.push(el);
+    }
+}
+
 /// The words of the open card.
 #[derive(Default)]
 pub(super) struct Words {
     /// What they say: other words are read anew.
     text: String,
+    /// The lines on how things stand (`Text::minds`).
+    minds: Vec<String>,
     /// With what Details adds to them.
     more: bool,
     scroll: ScrollHandle,
@@ -161,17 +198,31 @@ impl Panel {
         (view > 0.0 && matches!(self.words.seen.borrow().fit, Fit::New | Fit::Tight)).then_some(view)
     }
 
-    /// `parts`, the text of card `d`, which says `text`: over its answers, in their box.
+    /// `text` of card `which`, over its answers, in its box.
     /// `more`: its Details are open, and a merge card's text has more of the same then.
-    pub(super) fn words_box(&mut self, (text, more): (String, bool), parts: Vec<AnyElement>, for_good: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn words_box(&mut self, which: String, text: Text, more: bool, for_good: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Text { parts, says, minds } = text;
+        let text = format!("{which}\u{1e}{}", says.join("\u{1e}"));
         if self.words.text != text {
-            self.words = Words { text, more, ..Default::default() };
-        } else if self.words.more != more {
-            // It lies anew. What was read to its end stays read; else its parts are elsewhere by now.
-            self.words.more = more;
-            let mut seen = self.words.seen.borrow_mut();
-            seen.fit = Fit::New;
-            if seen.all.is_none() {
+            self.words = Words { text, minds, more, ..Default::default() };
+        } else {
+            let seen = self.words.seen.clone();
+            let mut seen = seen.borrow_mut();
+            // A new line to mind among them: all of it is to be read again, and stays where it is under the eyes of whoever reads.
+            let news = minds.iter().any(|m| !self.words.minds.contains(m));
+            self.words.minds = minds;
+            if news {
+                seen.all = None;
+                seen.was.clear();
+            }
+            // Its Details open or close, or the card takes its height anew (`Held`: something was done on it, or what came
+            // since shows now): the rest of it may need other room. What was read to its end stays read.
+            let other = std::mem::replace(&mut self.words.more, more) != more;
+            if other || self.held_open().is_some() && self.room_high("words").is_none() {
+                seen.fit = Fit::New;
+            }
+            if other && seen.all.is_none() {
+                // (Its parts are elsewhere by now.)
                 seen.was.clear();
             }
         }
@@ -331,18 +382,30 @@ impl Panel {
         moves
     }
 
-    /// Page Down and Page Up: through the open card's text, then through its
-    /// list. Not while a message or an answer is being written.
+    /// Page Down and Page Up: through the open card's text, then to its answers
+    /// that are out of view. Not while a message or an answer is being written.
     pub(super) fn page_key(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.shown_open.is_none() || !self.text.read(cx).value().is_empty() || self.asks.other_focused(window, cx).is_some() || self.editing_goal(window, cx) {
+        if self.on_screen().is_none() || !self.text.read(cx).value().is_empty() || self.asks.other_focused(window, cx).is_some() || self.editing_goal(window, cx) {
             return;
         }
         cx.stop_propagation();
         self.still.touch();
-        if !self.words_by(on, cx) {
-            self.kept.by_page(on);
+        // (Back from the list's end the card comes first: a text out of view would go by unseen.)
+        let list_first = !on && self.kept.cuts(self.words.scroll.bounds());
+        let moved = list_first && self.list_by(on, cx) || self.words_by(on, cx);
+        if !moved && !list_first {
+            self.list_by(on, cx);
+        }
+    }
+
+    /// The list goes on by a page, or back, as if by the wheel. `false`: the open card is all in view there.
+    fn list_by(&mut self, on: bool, cx: &mut Context<Self>) -> bool {
+        let moves = self.kept.by_page(on);
+        if moves {
+            self.still.turned_by_key();
             cx.notify();
         }
+        moves
     }
 
     /// Why an answer to the open card doesn't count yet: its text hasn't been on screen to its end.
@@ -359,10 +422,9 @@ impl Panel {
 
     /// The same for words typed on card or question set `id`: which card that is.
     pub(super) fn unread_at(&self, id: &str) -> Option<(String, No)> {
-        let d = self.held_open()?;
         // (What is typed on a merge card is a change for its session: it merges nothing.)
-        let mine = d.kind != Kind::Merge && (d.id == id || d.question_id.as_deref() == Some(id));
-        self.unread().filter(|_| mine).map(|no| (d.id.clone(), no))
+        let d = self.held_at(id).filter(|d| d.kind != Kind::Merge)?;
+        self.unread().map(|no| (d.id.clone(), no))
     }
 
     /// An answer was refused because there is more to read: that is shown.

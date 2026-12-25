@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use super::super::clicks::{EVERY, READ, Win, merge, pr, question, set, wait};
 use super::super::held::News;
+use super::super::prchip::Step;
 use super::super::{H, W};
 use super::*;
 use crate::orb::look::Choice;
@@ -456,12 +457,398 @@ fn details_dont_start_the_reading_again(cx: &mut TestAppContext) {
             }
             assert!(at(&mut w).1 > 1.0, "{full}: with its Details the text has room for all");
             assert_eq!(read(&mut w), had, "{full} {reads}");
-            wait(READ);
-            w.draw();
-            w.key_1();
-            let refused = told(&mut w);
-            assert_eq!(refused, if had { None } else { Some(No::Unread) }, "{full} {reads}");
+            // (Its first press only asks once more.)
+            for _ in 0..2 {
+                wait(READ);
+                w.draw();
+                w.key_1();
+            }
+            assert_eq!(told(&mut w), if had { None } else { Some(No::Unread) }, "{full} {reads}");
+            assert_eq!(w.merges(), had, "{full} {reads}");
         }
+    }
+}
+
+/// Merge card `m1` for `ns`, all into `base`, each with a long title and a description.
+fn long_merge(ns: &[u64], base: &str) -> (Value, Vec<Value>) {
+    let mut m = merge(ns);
+    for p in m["prs"].as_array_mut().unwrap() {
+        p["base"] = json!(base);
+    }
+    let list = ns.iter().map(|n| {
+        let mut p = pr(*n, base, "passing");
+        p["title"] = json!(format!("Page {n} for all saved cards{}", ", with a list that shows the newest first and the old page left where it was".repeat(if ns.len() > 2 { 1 } else { 6 })));
+        p["body"] = json!("The page for saved cards, with one list for all of them. It stays off until the switch is turned on, and the old page is as it was.");
+        p
+    });
+    (m, list.collect())
+}
+
+/// Reads the open card's text to its end, and lets that stand for a moment.
+fn read_all(w: &mut Win) {
+    assert!(at(w).1 > 20.0, "it is all there");
+    for _ in 0..40 {
+        if read(w) {
+            break;
+        }
+        wheel(w, -80.0);
+    }
+    assert!(read(w), "there is no end to it");
+    settle(w);
+}
+
+fn settle(w: &mut Win) {
+    for _ in 0..4 {
+        w.draw();
+    }
+    wait(READ);
+    w.draw();
+}
+
+fn text(w: &mut Win) -> String {
+    w.panel.read_with(w.cx, |p, _| p.words.text.clone())
+}
+
+/// What is said to a press stands under the text and over the answers, and the last of these is in view.
+fn said_in_view(w: &mut Win, last: &str, what: &str) {
+    let list = w.panel.read_with(w.cx, |p, _| p.kept.list_bounds()).expect("the list");
+    let (words, said) = (w.at("words").expect("the text"), w.at("said").unwrap_or_else(|| panic!("{what}: nothing is said")));
+    let (first, last) = (w.at(&format!("{}0", &last[..last.len() - 1])).expect("the first answer"), w.at(last).expect("the last answer"));
+    assert!(said.top() >= words.bottom() && said.bottom() <= first.top(), "{what}: {said:?} between {words:?} and {first:?}");
+    assert!(last.bottom() <= list.bottom() + px(0.5), "{what}: {last:?} in {list:?}");
+    assert!(first.right() <= said.right() + px(0.5), "{what}: {first:?} sticks out of the card, {said:?}");
+}
+
+/// The second question of a merge into production is right over its buttons, wherever the text is.
+#[gpui::test]
+fn what_a_merge_asks_once_more_is_in_view(cx: &mut TestAppContext) {
+    for (look, full) in NEW {
+        let (m, list) = long_merge(&[57, 58], "main");
+        let mut w = open(cx, "oncemore", look, full, vec![m], list);
+        read_all(&mut w);
+        w.key_1();
+        settle(&mut w);
+        assert_eq!(w.step(57), Step::Confirm, "{full}");
+        said_in_view(&mut w, "answer-m1-1", &format!("{full}"));
+        assert!(read(&mut w), "{full}: it is no other text");
+        w.key_1();
+        assert!(w.merges(), "{full}: {:?}", told(&mut w));
+        drop(w);
+        // Also where the answer is longer than its card is wide. (Here by a window narrower than it ever gets.)
+        if full {
+            let (m, list) = long_merge(&[57, 58], "main");
+            let mut w = open(cx, "oncemorenarrow", look, full, vec![m], list);
+            w.cx.simulate_resize(gpui::size(px(760.0), px(620.0)));
+            settle(&mut w);
+            w.key_1();
+            settle(&mut w);
+            assert_eq!(w.step(57), Step::Confirm);
+            said_in_view(&mut w, "answer-m1-1", "narrow");
+        }
+    }
+}
+
+/// So is why a press on a question did nothing.
+#[gpui::test]
+fn why_a_press_did_nothing_is_in_view(cx: &mut TestAppContext) {
+    for (look, full) in NEW {
+        let mut d = long("d1", 24, GONE);
+        (d["question_id"], d["options"]) = (json!("q-d1"), json!([]));
+        let mut w = open(cx, "nothingtyped", look, full, vec![question("d0")], vec![]);
+        w.asks(d, set("d1", "claude-ask", 1, false));
+        settle(&mut w);
+        read_all(&mut w);
+        w.panel.update(w.cx, |p, cx| {
+            let set = p.open_sets(cx).remove(0);
+            p.commit_words(&set, 0, cx);
+        });
+        settle(&mut w);
+        said_in_view(&mut w, "answer-d1-1", &format!("{full}"));
+        assert!(read(&mut w), "{full}: it is no other text");
+    }
+}
+
+/// A warning that comes after the reading is read too, before the merge goes; the text stays where it was.
+#[gpui::test]
+fn a_new_warning_is_read_too(cx: &mut TestAppContext) {
+    for (look, full) in NEW {
+        let (m, mut list) = long_merge(&[57, 58], "main");
+        let mut w = open(cx, "warned", look, full, vec![m.clone()], list.clone());
+        read_all(&mut w);
+        w.key_1();
+        settle(&mut w);
+        let was = at(&mut w).0;
+        assert!(read(&mut w) && was > 20.0, "{full}: {was}");
+        list[0]["validation"] = json!({ "checks": [{ "id": "c1", "what": "The page opens", "status": "planned" }] });
+        w.now_has(vec![m], list);
+        assert!(!read(&mut w), "{full}: it counts as read");
+        assert!((at(&mut w).0 - was).abs() < 0.6, "{full}: the text jumped");
+        for n in 0.. {
+            assert!(n < 20, "{full}: there is no end to it");
+            settle(&mut w);
+            let done = read(&mut w);
+            w.key_1();
+            if w.merges() {
+                assert!(done && n > 0, "{full}: merged unread");
+                break;
+            }
+            assert!(matches!(told(&mut w), Some(No::Changed | No::Unread)), "{full} {n}: {:?}", told(&mut w));
+        }
+    }
+}
+
+/// The way back, and what only asks once more, never wait for the reading.
+#[gpui::test]
+fn the_way_back_never_waits(cx: &mut TestAppContext) {
+    for (look, full) in NEW {
+        let (m, list) = long_merge(&[57, 58], "main");
+        let mut w = open(cx, "wayback", look, full, vec![m], list);
+        settle(&mut w);
+        assert!(!read(&mut w), "{full}: it is all there");
+        w.key_1();
+        assert_eq!((w.step(57), told(&mut w)), (Step::Confirm, None), "{full}");
+        settle(&mut w);
+        w.key_1();
+        assert!(!w.merges() && told(&mut w) == Some(No::Unread), "{full}: {:?}", told(&mut w));
+        settle(&mut w);
+        assert!(!read(&mut w), "{full}: read by now");
+        let cancel = w.at("answer-m1-1").expect("Cancel").center();
+        w.click(cancel, 1, 0);
+        assert_eq!(w.step(57), Step::Idle, "{full}: {:?}", told(&mut w));
+        drop(w);
+        // "Try again", under a long reason why it didn't go in.
+        let mut d = long("d1", 24, GONE);
+        (d["question_id"], d["options"]) = (json!("q-d1"), json!([]));
+        let mut s = set("d1", "claude-ask", 1, false);
+        (s["status"], s["error"]) = (json!("failed"), json!("The dialog was gone, and nobody knows since when. ".repeat(60)));
+        let mut w = open(cx, "waybackagain", look, full, vec![question("d0")], vec![]);
+        w.asks(d, s);
+        settle(&mut w);
+        assert!(!read(&mut w), "{full}: the reason is all there");
+        let again = w.at("answer-d1-1").expect("Try again").center();
+        w.click(again, 1, 0);
+        assert!(text(&mut w).contains("Remove the old orders"), "{full}: {:?}", told(&mut w));
+    }
+}
+
+/// Every PR that goes into production is on its card, also one of many; into dev the rest is under Details.
+#[gpui::test]
+fn a_merge_into_main_leaves_none_out(cx: &mut TestAppContext) {
+    for (look, full) in NEW {
+        for (base, all) in [("main", true), ("dev", false)] {
+            let (m, list) = long_merge(&[57, 58, 59, 60, 61, 62], base);
+            let mut w = open(cx, "allofthem", look, full, vec![m], list);
+            assert_eq!(text(&mut w).contains("Page 62 for all saved cards"), all, "{full} {base}");
+        }
+    }
+}
+
+/// A command that deletes is there to its last line, also under a summary of it, and read before it runs. One that can be
+/// taken back stays under Details.
+#[gpui::test]
+fn a_whole_command_is_read_first(cx: &mut TestAppContext) {
+    let command = (1..60).map(|n| format!("rm -rf lists/{}", 1900 + n)).collect::<Vec<_>>().join("\n");
+    for (look, full) in NEW {
+        for summary in ["", "It clears the lists of the old shop."] {
+            let card = |why: &str| {
+                let mut d = question("d1");
+                (d["kind"], d["title"], d["why"]) = (json!("permission"), json!("Clear the old lists?"), json!(why));
+                (d["summary"], d["detail"]) = (json!(summary), json!(command));
+                d
+            };
+            let what = format!("{full} {summary:?}");
+            let mut w = open(cx, "command", look, full, vec![card(GONE)], vec![]);
+            settle(&mut w);
+            let says = text(&mut w);
+            assert!(says.contains(summary) && says.matches("lists/1959").count() == 1 && !read(&mut w), "{what}: {says}");
+            w.key_1();
+            assert!(!w.answered("d1") && told(&mut w) == Some(No::Unread), "{what}: {:?}", told(&mut w));
+            read_all(&mut w);
+            w.key_1();
+            assert!(w.answered("d1"), "{what}: {:?}", told(&mut w));
+            drop(w);
+            let mut w = open(cx, "command", look, full, vec![card("design")], vec![]);
+            assert!(!text(&mut w).contains("lists/1959"), "{what}: one that can be taken back");
+        }
+    }
+}
+
+/// The question that "Try again" brings back wasn't on the card that said its answer didn't go in.
+#[gpui::test]
+fn try_again_is_read_first(cx: &mut TestAppContext) {
+    for (look, full) in NEW {
+        let mut d = long("d1", 24, GONE);
+        (d["question_id"], d["options"]) = (json!("q-d1"), json!([]));
+        let mut s = set("d1", "claude-ask", 1, false);
+        (s["status"], s["error"]) = (json!("failed"), json!("The dialog was gone."));
+        let mut w = open(cx, "tryagain", look, full, vec![question("d0")], vec![]);
+        w.asks(d, s);
+        settle(&mut w);
+        assert!(read(&mut w) && !text(&mut w).contains("Remove the old orders"), "{full}");
+        w.panel.update(w.cx, |p, cx| {
+            let set = p.open_sets(cx).remove(0);
+            p.ask_key(&set, super::super::questions::Key::Again, cx);
+        });
+        settle(&mut w);
+        assert!(!read(&mut w) && at(&mut w).1 > 20.0, "{full}: it counts as read");
+        let list = w.panel.read_with(w.cx, |p, _| p.kept.list_bounds()).expect("the list");
+        assert!(w.at("answer-d1-1").expect("the second answer").bottom() <= list.bottom(), "{full}: out of view");
+        w.key_1();
+        assert!(w.panel.read_with(w.cx, |p, cx| p.tower.read(cx).acts.sent.is_empty()), "{full}: sent unread");
+        assert_eq!(told(&mut w), Some(No::Unread), "{full}");
+    }
+}
+
+/// Its dialog read again has another id, and the open field goes with it: Enter waits for the end there too.
+#[gpui::test]
+fn enter_waits_when_a_dialog_was_read_again(cx: &mut TestAppContext) {
+    for (look, full) in NEW {
+        let mut d = long("d1", 24, GONE);
+        // (An id of its own: what is typed is kept for all tests of a run.)
+        let (was, now) = (format!("q-reread{full}"), format!("q-reread{full}-b"));
+        (d["question_id"], d["options"]) = (json!(was), json!([]));
+        let mut s = set("d1", "claude-ask", 1, false);
+        s["id"] = json!(was);
+        let mut w = open(cx, "rereadenter", look, full, vec![question("d0")], vec![]);
+        w.asks(d.clone(), s.clone());
+        let panel = w.panel.clone();
+        w.cx.update(|window, cx| panel.update(cx, |p, cx| p.open_other(&was, 0, "", window, cx)));
+        w.draw();
+        let field = w.panel.read_with(w.cx, |p, _| p.asks.other_of_card(&was)).expect("the field");
+        w.cx.update(|window, cx| field.update(cx, |t, cx| t.set_value("Keep those of this year", window, cx)));
+        (d["question_id"], s["id"], s["replaces"]) = (json!(now), json!(now), json!(was));
+        w.asks(d, s);
+        settle(&mut w);
+        assert!(w.panel.read_with(w.cx, |p, _| p.asks.other_of_card(&now).is_some()), "{full}: the field stayed behind");
+        assert!(!read(&mut w), "{full}: it is all there");
+        w.cx.simulate_keystrokes("enter");
+        w.draw();
+        let kept = w.panel.read_with(w.cx, |p, cx| (p.tower.read(cx).acts.sent.is_empty(), p.asks.seen(&now).1, field.read(cx).value().trim().to_string()));
+        assert_eq!((told(&mut w), kept), (Some(No::Unread), (true, false, "Keep those of this year".to_string())), "{full}");
+    }
+}
+
+/// Another question of the same dialog, read only now, isn't the one that shows.
+#[gpui::test]
+fn another_question_doesnt_start_the_reading_again(cx: &mut TestAppContext) {
+    for (look, full) in NEW {
+        let mut d = long("d1", 0, GONE);
+        (d["question_id"], d["options"]) = (json!("q-d1"), json!([]));
+        let mut s = set("d1", "claude-ask", 2, false);
+        s["tabs"][0]["question"] = json!("They are in the archive, and nobody asked for them since the sale. ".repeat(24));
+        let whole = s.clone();
+        (s["tabs"][1]["question"], s["tabs"][1]["options"]) = (json!(""), json!([]));
+        let mut w = open(cx, "othertab", look, full, vec![question("d0")], vec![]);
+        w.asks(d.clone(), s);
+        settle(&mut w);
+        read_all(&mut w);
+        let was = at(&mut w).0;
+        w.asks(d, whole);
+        settle(&mut w);
+        assert!(read(&mut w) && (at(&mut w).0 - was).abs() < 0.6, "{full}: {} after {was}", at(&mut w).0);
+    }
+}
+
+/// Answers that come after the card get their room from the text: the last of them is in view.
+#[gpui::test]
+fn answers_that_come_later_are_in_view(cx: &mut TestAppContext) {
+    for (look, full) in NEW {
+        let mut d = long("d1", 24, "design");
+        (d["question_id"], d["options"]) = (json!("q-d1"), json!([]));
+        let mut s = set("d1", "claude-ask", 1, false);
+        let mut recs = s["recommendations"].take();
+        let mut w = open(cx, "lateanswers", look, full, vec![question("d0")], vec![]);
+        w.asks(d.clone(), s.clone());
+        w.here();
+        settle(&mut w);
+        let was = w.at("words").expect("the text").size.height;
+        for o in recs[0]["options"].as_array_mut().unwrap() {
+            o["why"] = json!("It is what the last three were, and nobody had to change a thing for it.");
+        }
+        s["recommendations"] = recs;
+        w.asks(d, s);
+        settle(&mut w);
+        let news = w.at("card-news").expect("nothing says that they came").center();
+        w.click(news, 1, 0);
+        settle(&mut w);
+        let list = w.panel.read_with(w.cx, |p, _| p.kept.list_bounds()).expect("the list");
+        assert!(w.at("words").expect("the text").size.height < was, "{full}: they need no more room");
+        assert!(w.at("answer-d1-1").expect("the second answer").bottom() <= list.bottom(), "{full}: out of view");
+    }
+}
+
+/// Page Down goes on through the answers when the text is at its end, and stays there; Page Up comes back the same way.
+#[gpui::test]
+fn page_down_goes_on_through_the_answers(cx: &mut TestAppContext) {
+    for (look, full) in NEW {
+        let mut d = long("d1", 24, "design");
+        let one = d["options"][0].clone();
+        d["options"] = (0..7).map(|i| { let mut o = one.clone(); (o["label"], o["why"]) = (json!(format!("Way {i}")), json!("It is what the last three were, and nobody had to change a thing for it. ".repeat(3))); o }).collect();
+        let mut w = open(cx, "pagelist", look, full, vec![d], vec![]);
+        settle(&mut w);
+        let list = w.panel.read_with(w.cx, |p, _| p.kept.list_bounds()).expect("the list");
+        let top = w.at("words").expect("the text").top();
+        assert!(w.at("answer-d1-6").expect("the last answer").bottom() > list.bottom(), "{full}: it is all there");
+        for _ in 0..16 {
+            w.key("pagedown");
+        }
+        for _ in 0..3 {
+            w.draw();
+        }
+        assert!(w.at("answer-d1-6").expect("the last answer").bottom() <= list.bottom() + px(0.5), "{full}: it is pulled back");
+        for _ in 0..16 {
+            let (there, was) = (w.at("words").expect("the text").top() >= list.top(), at(&mut w).0);
+            w.key("pageup");
+            assert!(there || at(&mut w).0 == was, "{full}: the text goes by out of view");
+        }
+        assert!(at(&mut w).0 == 0.0 && (w.at("words").expect("the text").top() - top).abs() < px(0.6), "{full}");
+    }
+}
+
+/// Where no card is drawn the page keys aren't the card's. (The small panel has no other view.)
+#[gpui::test]
+fn page_keys_are_the_cards_only_where_it_is(cx: &mut TestAppContext) {
+    for (look, full) in NEW.into_iter().filter(|(_, full)| *full) {
+        let mut w = open(cx, "pageelsewhere", look, full, vec![long("d1", 24, "design")], vec![]);
+        settle(&mut w);
+        assert!(at(&mut w).1 > 0.0, "it all fits");
+        w.panel.update(w.cx, |p, cx| p.nav_to(crate::orb::nav::Scope::Settings, cx));
+        w.draw();
+        assert!(w.at("words").is_none(), "the card is still there");
+        // (As from a text field there: only one that has the keyboard sends these keys on.)
+        let panel = w.panel.clone();
+        w.cx.update(|window, cx| panel.update(cx, |p, cx| p.page_key(true, window, cx)));
+        w.draw();
+        assert_eq!(at(&mut w).0, 0.0, "the text goes on, out of view");
+    }
+}
+
+/// How far the list went for a field goes with its card: the next one stands where it would without it.
+#[gpui::test]
+fn the_next_card_isnt_moved_for_the_field_before(cx: &mut TestAppContext) {
+    for (look, full) in NEW {
+        let mut d = long(&format!("before{full}"), 24, "design");
+        let id = d["id"].as_str().unwrap().to_string();
+        let one = d["options"][0].clone();
+        d["options"] = (0..7).map(|i| { let mut o = one.clone(); (o["label"], o["why"]) = (json!(format!("Way {i}")), json!("It is what the last three were, and nobody had to change a thing for it. ".repeat(3))); o }).collect();
+        let rest: Vec<Value> = (2..14).map(|n| question(&format!("d{n}"))).collect();
+        let mut w = open(cx, "nextcard", look, full, std::iter::once(d).chain(rest.clone()).collect(), vec![]);
+        w.here();
+        let panel = w.panel.clone();
+        w.cx.update(|window, cx| panel.update(cx, |p, cx| p.open_other(&id, 0, "", window, cx)));
+        for _ in 0..4 {
+            w.draw();
+        }
+        assert!(w.panel.read_with(w.cx, |p, _| p.kept.went()) < -20.0, "{full}: the list stood still");
+        let (open, went) = w.first_drawn(rest, |p| (p.on_screen().cloned(), p.kept.went()));
+        assert_eq!((open.as_deref(), went), (Some("d2"), 0.0), "{full}: it still goes for the field of the card before");
+        let was = w.answer("d2");
+        for _ in 0..3 {
+            w.draw();
+            assert_eq!(w.answer("d2"), was, "{full}: it moved by itself");
+        }
+        let list = w.panel.read_with(w.cx, |p, _| p.kept.list_bounds()).expect("the list");
+        assert!(w.at("dismiss-d2").expect("its x").top() < list.top() + px(40.0), "{full}: not from its first line");
     }
 }
 
